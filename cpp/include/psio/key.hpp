@@ -34,6 +34,7 @@
 // the same adapter impl in both slots.
 
 #include <psio/cpo.hpp>
+#include <psio/chrono.hpp>
 #include <psio/detail/variant_util.hpp>
 #include <psio/error.hpp>
 #include <psio/ext_int.hpp>
@@ -260,6 +261,8 @@ namespace psio {
             else
                s.write(tmp.data(), tmp.size());
          }
+         else if constexpr (::psio::detail::chrono_enabled_v<T>)
+            encode_value(::psio::detail::chrono_projection_t<T>::count(v), s);
          else if constexpr (std::is_same_v<T, std::string>)
          {
             append_escaped(s, v.data(), v.size());
@@ -342,6 +345,8 @@ namespace psio {
          using U = std::remove_cvref_t<T>;
          if constexpr (::psio::format_should_dispatch_adapter_v<::psio::key, U>)
             return std::nullopt;  // adapter bytes aren't known until encode
+         else if constexpr (::psio::detail::chrono_enabled_v<U>)
+            return key_fixed_size<::psio::detail::chrono_rep_t<U>>();
          else if constexpr (std::is_same_v<U, bool>)
             return std::size_t{1};
          else if constexpr (std::is_same_v<U, ::psio::uint256>)
@@ -515,6 +520,9 @@ namespace psio {
             pos += A::packsize(v);
             return v;
          }
+         else if constexpr (::psio::detail::chrono_enabled_v<T>)
+            return ::psio::detail::chrono_projection_t<T>::make(
+               decode_value<::psio::detail::chrono_rep_t<T>>(src, pos));
          else if constexpr (std::is_same_v<T, std::string>)
          {
             return read_escaped(src, pos);

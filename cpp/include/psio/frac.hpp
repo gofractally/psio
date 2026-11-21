@@ -27,6 +27,7 @@
 //     whose fixed region exceeds 64 KiB
 
 #include <psio/cpo.hpp>
+#include <psio/chrono.hpp>
 #include <psio/detail/unaligned_iter.hpp>
 #include <psio/detail/validate_depth.hpp>
 #include <psio/detail/variant_util.hpp>
@@ -88,6 +89,11 @@ namespace psio {
       struct is_fixed<T> : std::true_type
       {
       };
+      template <typename T>
+         requires(::psio::detail::chrono_enabled_v<T> &&
+                  !::psio::has_adapter_v<T, ::psio::binary_category>)
+      struct is_fixed<T> : is_fixed<::psio::detail::chrono_rep_t<T>> {};
+
       template <typename T, std::size_t N>
       struct is_fixed<std::array<T, N>> : is_fixed<T>
       {
@@ -148,7 +154,7 @@ namespace psio {
          ::psio::has_adapter_v<T, ::psio::binary_category>;
 
       template <Record T>
-         requires(!has_binary_adapter_v<T>)
+         requires(!has_binary_adapter_v<T> && !::psio::detail::chrono_enabled_v<T>)
       struct is_fixed<T> : std::bool_constant<::psio::is_dwnc_v<T> && record_all_fixed<T>()>
       {
       };
@@ -285,6 +291,8 @@ namespace psio {
          else if constexpr (std::is_same_v<T, ::psio::uint128> ||
                             std::is_same_v<T, ::psio::int128>)
             return 16;
+         else if constexpr (::psio::detail::chrono_enabled_v<T>)
+            return fixed_size_of<::psio::detail::chrono_rep_t<T>>();
          else if constexpr (std::is_arithmetic_v<T>)
             return sizeof(T);
          else if constexpr (is_bitvector<T>::value)
@@ -436,6 +444,7 @@ namespace psio {
                is_fixed_v<E> && Record<E> &&
                ::psio::is_dwnc_v<E> &&
                std::is_trivially_copyable_v<E> &&
+                          !::psio::detail::contains_chrono_storage_v<E> &&
                fixed_size_of<E>() == sizeof(E);
             if constexpr (is_arith || is_memcpy_record)
             {
@@ -457,6 +466,7 @@ namespace psio {
             // the in-place header walker for the general case.
             if constexpr (::psio::is_dwnc_v<T> &&
                           std::is_trivially_copyable_v<T> &&
+                          !::psio::detail::contains_chrono_storage_v<T> &&
                           is_fixed_v<T>)
                if constexpr (fixed_size_of<T>() == sizeof(T))
             {
@@ -586,7 +596,9 @@ namespace psio {
             return;
          }
 
-         if constexpr (std::is_same_v<T, bool>)
+         if constexpr (::psio::detail::chrono_enabled_v<T>)
+            encode_value<W>(::psio::detail::chrono_projection_t<T>::count(v), s);
+         else if constexpr (std::is_same_v<T, bool>)
             s.write(v ? '\x01' : '\x00');
          else if constexpr (std::is_same_v<T, ::psio::uint256>)
             s.write(v.limb, 32);
@@ -625,6 +637,7 @@ namespace psio {
                is_fixed_v<E> && Record<E> &&
                ::psio::is_dwnc_v<E> &&
                std::is_trivially_copyable_v<E> &&
+                          !::psio::detail::contains_chrono_storage_v<E> &&
                fixed_size_of<E>() == sizeof(E);
             if constexpr (is_arith || is_memcpy_record)
             {
@@ -776,6 +789,7 @@ namespace psio {
             // No header for DWNC; wire bytes == memory bytes.
             if constexpr (::psio::is_dwnc_v<T> &&
                           std::is_trivially_copyable_v<T> &&
+                          !::psio::detail::contains_chrono_storage_v<T> &&
                           is_fixed_v<T>)
                if constexpr (fixed_size_of<T>() == sizeof(T))
             {
@@ -1198,6 +1212,7 @@ namespace psio {
          constexpr bool is_memcpy_record =
             is_fixed_v<T> && Record<T> && ::psio::is_dwnc_v<T> &&
             std::is_trivially_copyable_v<T> &&
+                          !::psio::detail::contains_chrono_storage_v<T> &&
             fixed_size_of<T>() == sizeof(T);
          if constexpr (is_arith || is_memcpy_record)
          {
@@ -1285,7 +1300,10 @@ namespace psio {
                std::span<const char>(src.data() + pos, end - pos));
          }
 
-         if constexpr (std::is_same_v<T, bool>)
+         if constexpr (::psio::detail::chrono_enabled_v<T>)
+            return ::psio::detail::chrono_projection_t<T>::make(
+               decode_value<W, ::psio::detail::chrono_rep_t<T>>(src, pos, end));
+         else if constexpr (std::is_same_v<T, bool>)
             return static_cast<unsigned char>(src[pos]) != 0;
          else if constexpr (std::is_same_v<T, ::psio::uint256>)
          {
@@ -1419,6 +1437,7 @@ namespace psio {
             // No u16 header for DWNC, so wire == sizeof(T) bytes.
             if constexpr (::psio::is_dwnc_v<T> &&
                           std::is_trivially_copyable_v<T> &&
+                          !::psio::detail::contains_chrono_storage_v<T> &&
                           is_fixed_v<T>)
                if constexpr (fixed_size_of<T>() == sizeof(T))
             {
@@ -1757,6 +1776,9 @@ namespace psio {
          {
             return codec_ok();
          }
+         else if constexpr (::psio::detail::chrono_enabled_v<T>)
+            return validate_value<W, ::psio::detail::chrono_rep_t<T>>(
+               src, pos, end, depth, strict);
          else if constexpr (std::is_same_v<T, bool>)
          {
             if (avail < 1)
@@ -1853,6 +1875,7 @@ namespace psio {
                // is the whole structural validation.
                constexpr bool memcpy_layout =
                   Record<E> && std::is_trivially_copyable_v<E> &&
+                          !::psio::detail::contains_chrono_storage_v<E> &&
                   fixed_size_of<E>() == sizeof(E);
                if constexpr (Record<E> && !memcpy_layout)
                {
@@ -1950,6 +1973,7 @@ namespace psio {
                // walks every element and pays N× the per-element cost.
                constexpr bool memcpy_layout =
                   Record<E> && std::is_trivially_copyable_v<E> &&
+                          !::psio::detail::contains_chrono_storage_v<E> &&
                   fixed_size_of<E>() == sizeof(E);
                if constexpr (Record<E> && !memcpy_layout)
                {

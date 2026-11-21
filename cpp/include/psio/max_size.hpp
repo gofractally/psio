@@ -24,6 +24,7 @@
 // slack rather than making width selection depend on its own result.
 
 #include <psio/adapter.hpp>
+#include <psio/chrono.hpp>
 #include <psio/annotate.hpp>
 #include <psio/ext_int.hpp>
 #include <psio/reflect.hpp>
@@ -109,6 +110,8 @@ namespace psio {
          using U = std::remove_cvref_t<T>;
          if constexpr (::psio::has_adapter_v<U, ::psio::binary_category>)
             return false;
+         else if constexpr (::psio::detail::chrono_enabled_v<U>)
+            return fixed_payload<::psio::detail::chrono_rep_t<U>>();
          else if constexpr (std::is_arithmetic_v<U> || std::is_enum_v<U> ||
                             std::is_same_v<U, ::psio::uint128> ||
                             std::is_same_v<U, ::psio::int128> ||
@@ -183,6 +186,8 @@ namespace psio {
          using U = std::remove_cvref_t<T>;
          if constexpr (::psio::has_adapter_v<U, ::psio::binary_category>)
             return std::nullopt;
+         else if constexpr (::psio::detail::chrono_enabled_v<U>)
+            return max_bare<::psio::detail::chrono_rep_t<U>>();
          else if constexpr (std::is_same_v<U, bool>) return 1;
          else if constexpr (std::is_same_v<U, ::psio::uint256>) return 32;
          else if constexpr (std::is_same_v<U, ::psio::uint128> ||

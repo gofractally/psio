@@ -34,6 +34,11 @@
 
 namespace psio::view_layout {
 
+   template <std::size_t W>
+   struct has_chrono_support<::psio::pssz_<W>> : std::true_type {};
+   template <>
+   struct has_chrono_support<::psio::pssz> : std::true_type {};
+
    namespace detail_pssz {
 
       // Shared helpers parameterized on the explicit offset width W.

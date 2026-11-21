@@ -29,6 +29,7 @@
 
 #include <psio/adapter.hpp>
 #include <psio/buffer.hpp>
+#include <psio/chrono.hpp>
 #include <psio/shapes.hpp>
 #include <psio/storage.hpp>
 
@@ -91,6 +92,11 @@ namespace psio {
 
       template <typename Fmt>
       struct traits;  // specialized per format
+
+      // Wire formats opt in explicitly. Native object-memory spans must not
+      // be interpreted as a chrono Rep's serialized representation.
+      template <typename Fmt>
+      struct has_chrono_support : std::false_type {};
 
       template <typename Fmt, typename = void>
       struct has_vector_support : std::false_type {};
@@ -183,6 +189,30 @@ namespace psio {
          if (data_.size() >= sizeof(T))
             std::memcpy(&out, data_.data(), sizeof(T));
          return out;
+      }
+   };
+
+   // Chrono remains outside Primitive: memcpy of its object representation
+   // is not a wire contract. Reuse the format's typed scalar decode instead.
+   template <typename T, typename Fmt, storage Store>
+      requires(::psio::detail::chrono_enabled_v<T> &&
+               view_layout::has_chrono_support<Fmt>::value &&
+               !::psio::format_should_dispatch_adapter_v<Fmt, T>)
+   class view<T, Fmt, Store>
+   {
+      std::span<const char> data_;
+     public:
+      using element_type = T;
+      using format_type = Fmt;
+      static constexpr storage storage_kind = Store;
+      view() = default;
+      explicit view(std::span<const char> bytes) noexcept : data_(bytes) {}
+      view(std::span<const char> bytes, std::span<const char>) noexcept : data_(bytes) {}
+      std::span<const char> _psio_data() const noexcept { return data_; }
+      T get() const noexcept
+      {
+         if (data_.size() < sizeof(::psio::detail::chrono_rep_t<T>)) return T{};
+         return ::psio::decode<T>(Fmt{}, data_);
       }
    };
 
