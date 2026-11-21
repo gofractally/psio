@@ -6,6 +6,10 @@ template<typename F,typename T> void emit(const char* name,const T& value) {
  const bool invalid=std::string_view(name)=="node_depth_65_reject";
  auto bytes=[&] { if(invalid) return invalid_depth_bytes<F::offset_width>(32);return psio::encode(F{},value); }();
  if(invalid) {auto status=psio::detail::pssz_impl::check_encode_depth<F::offset_width>(value);if(status.ok()) std::abort();}
+ if(!invalid) {
+  std::vector<char> checked;auto checked_status=psio::encode_pssz_checked(F{},value,checked);
+  if(!checked_status.ok() || checked!=bytes) std::abort();
+ }
  auto status=psio::validate<T>(F{},bytes);
  std::cout<<"{\"name\":\""<<name<<"\",\"profile\":\"pssz"<<F::offset_width*8<<"\",\"expected_accept\":"<<(status.ok()?"true":"false")<<",\"hex\":\"";
  for(unsigned char c:bytes) std::cout<<std::hex<<std::setw(2)<<std::setfill('0')<<unsigned(c);

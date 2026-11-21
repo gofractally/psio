@@ -161,6 +161,15 @@ namespace psio {
       template <typename T>
       inline constexpr bool is_psio_box_v = is_psio_box<T>::value;
 
+      template <typename T> struct storage_projection { static constexpr bool enabled = false; };
+      template <typename E, std::size_t N> struct storage_projection<::psio::bounded<E, N>>
+      { using inner = std::vector<E>; static constexpr bool enabled = true; static constexpr auto bound = N; };
+      template <std::size_t N> struct storage_projection<::psio::utf8_string<N>>
+      { using inner = std::string; static constexpr bool enabled = true; static constexpr auto bound = N; };
+      template <std::size_t N> struct storage_projection<::psio::byte_array<N>>
+      { using inner = std::array<std::uint8_t, N>; static constexpr bool enabled = true; static constexpr auto bound = N; };
+      template <typename T> inline constexpr bool storage_projected_v = storage_projection<T>::enabled;
+
       // ── Shape classification (same as SSZ) ────────────────────────────────
 
       template <typename T>
@@ -185,6 +194,9 @@ namespace psio {
       struct is_fixed<::psio::bitvector<N>> : std::true_type
       {
       };
+
+      template <std::size_t N>
+      struct is_fixed<::psio::byte_array<N>> : std::true_type {};
 
       // 128 / 256-bit integers — fixed-width raw LE bytes.
       template <>
@@ -336,7 +348,9 @@ namespace psio {
       template <typename T>
       constexpr std::size_t fixed_size_of() noexcept
       {
-         if constexpr (is_psio_box_v<T>)
+         if constexpr (storage_projected_v<T>)
+            return fixed_size_of<typename storage_projection<T>::inner>();
+         else if constexpr (is_psio_box_v<T>)
             return fixed_size_of<typename is_psio_box<T>::elem>();
          else if constexpr (std::is_same_v<T, bool>)
             return 1;
@@ -431,7 +445,9 @@ namespace psio {
       template <std::size_t W, typename T>
       consteval bool positive_min_size()
       {
-         if constexpr (is_psio_box_v<T>)
+         if constexpr (storage_projected_v<T>)
+            return positive_min_size<W, typename storage_projection<T>::inner>();
+         else if constexpr (is_psio_box_v<T>)
             return positive_min_size<W, typename is_psio_box<T>::elem>();
          else if constexpr (::psio::format_should_dispatch_adapter_v<::psio::pssz, T>)
             return false; // An adapter without a minimum-size contract may encode empty.
@@ -532,6 +548,158 @@ namespace psio {
          return codec_ok();
       }
 
+      // Fallible preflight computes the exact output size while checking the
+      // same node, pruning and offset rules used by the writer. It runs before
+      // allocation or publishing any bytes to a caller-owned destination.
+      inline bool add_encoded_size(std::size_t& size, std::size_t amount) noexcept
+      {
+         if (amount > std::numeric_limits<std::size_t>::max() - size) return false;
+         size += amount;
+         return true;
+      }
+
+      template <std::size_t W, typename T>
+      codec_status measure_checked(const T& value, std::size_t& size, std::size_t depth = 0)
+      {
+         if (depth > kMaxValidationDepth)
+            return codec_fail("pssz: max depth exceeded", 0, "pssz");
+         constexpr auto max_offset = std::numeric_limits<typename width_info<W>::offset_t>::max();
+         size = 0;
+         auto status = [&]() -> codec_status {
+            if constexpr (::psio::format_should_dispatch_adapter_v<::psio::pssz, T>)
+            {
+               using Proj = ::psio::adapter<std::remove_cvref_t<T>, ::psio::binary_category>;
+               size = Proj::packsize(value);
+            }
+            else if constexpr (storage_projected_v<T>)
+            {
+               if (value.size() > storage_projection<T>::bound)
+                  return codec_fail("pssz: bounded wrapper count exceeded", 0, "pssz");
+               return measure_checked<W>(value.storage(), size, depth);
+            }
+            else if constexpr (is_psio_box_v<T>)
+            {
+               if (!value.value) return codec_fail("pssz: null Box", 0, "pssz");
+               return measure_checked<W>(*value.value, size, depth);
+            }
+            else if constexpr (std::is_same_v<T, std::string>)
+            {
+               size = value.size();
+               return ::psio::utf8_spec::validate({value.data(), value.size()});
+            }
+            else if constexpr (is_std_optional_v<T>)
+            {
+               if (value)
+               {
+                  auto st = measure_checked<W>(*value, size, depth + 1);
+                  if (!st.ok()) return st;
+               }
+               if constexpr (!positive_min_size<W, typename T::value_type>())
+                  if (!add_encoded_size(size, 1)) return codec_fail("pssz: size overflow", 0, "pssz");
+            }
+            else if constexpr (is_std_variant_v<T>)
+            {
+               auto st = std::visit([&](const auto& item) { return measure_checked<W>(item, size, depth + 1); }, value);
+               if (!st.ok()) return st;
+               if (!add_encoded_size(size, 1)) return codec_fail("pssz: size overflow", 0, "pssz");
+            }
+            else if constexpr (is_std_array_v<T> || is_std_vector_v<T>)
+            {
+               using E = typename T::value_type;
+               if constexpr (is_std_vector_v<T> && is_fixed_v<E>)
+                  if constexpr (fixed_size_of<E>() == 0)
+                     if (!value.empty()) return codec_fail("pssz: nonempty zero-stride list", 0, "pssz");
+               if constexpr (!is_fixed_v<E>)
+               {
+                  if (value.size() > std::numeric_limits<std::size_t>::max() / W)
+                     return codec_fail("pssz: list table size overflow", 0, "pssz");
+                  size = value.size() * W;
+               }
+               for (const auto& item : value)
+               {
+                  if constexpr (!is_fixed_v<E>)
+                     if (size > max_offset) return codec_fail("pssz: offset exceeds selected width", 0, "pssz");
+                  std::size_t child = 0;
+                  auto st = measure_checked<W, E>(item, child, depth + 1);
+                  if (!st.ok()) return st;
+                  if constexpr (is_fixed_v<E>)
+                     if (child != fixed_size_of<E>()) return codec_fail("pssz: fixed element size mismatch", 0, "pssz");
+                  if (!add_encoded_size(size, child)) return codec_fail("pssz: size overflow", 0, "pssz");
+               }
+            }
+            else if constexpr (Record<T>)
+            {
+               using R = record_traits<T>;
+               return [&]<std::size_t... Is>(std::index_sequence<Is...> seq) -> codec_status {
+                  constexpr auto layout = record_layout<W, T>(seq);
+                  const auto count = emitted_field_count(value);
+                  std::array<std::size_t, R::member_count> children{};
+                  codec_status st;
+                  (([&] {
+                     if (!st.ok() || Is >= count) return;
+                     if (!add_encoded_size(size, layout[Is].fixed_size))
+                     { st = codec_fail("pssz: record fixed region overflow", 0, "pssz"); return; }
+                     using F = typename R::template member_type<Is>;
+                     using eff = typename record_member_annotations<T, Is>::value_t;
+                     if constexpr (::psio::has_as_override_v<eff>)
+                     {
+                        if (depth == kMaxValidationDepth)
+                           st = codec_fail("pssz: max depth exceeded", 0, "pssz");
+                        else
+                        {
+                           using Proj = ::psio::adapter<std::remove_cvref_t<F>, ::psio::adapter_tag_of_t<eff>>;
+                           children[Is] = Proj::packsize(record_member<Is>(value));
+                        }
+                     }
+                     else st = measure_checked<W>(record_member<Is>(value), children[Is], depth + 1);
+                  }()), ...);
+                  if (!st.ok()) return st;
+                  if constexpr (!::psio::is_dwnc_v<T>)
+                     if (size > max_offset) return codec_fail("pssz: record header exceeds selected width", 0, "pssz");
+                  for (std::size_t index = 0; index < count; ++index)
+                  {
+                     if (!layout[index].variable)
+                     {
+                        if (children[index] != layout[index].fixed_size)
+                           return codec_fail("pssz: fixed field size mismatch", 0, "pssz");
+                     }
+                     else
+                     {
+                        if (size > max_offset) return codec_fail("pssz: offset exceeds selected width", 0, "pssz");
+                        if (!add_encoded_size(size, children[index])) return codec_fail("pssz: size overflow", 0, "pssz");
+                     }
+                  }
+                  if constexpr (!::psio::is_dwnc_v<T>)
+                     if (!add_encoded_size(size, W)) return codec_fail("pssz: size overflow", 0, "pssz");
+                  return codec_ok();
+               }(std::make_index_sequence<R::member_count>{});
+            }
+            else if constexpr (is_bitlist_v<T>)
+            {
+               if (value.size() > T::max_size_value)
+                  return codec_fail("pssz: bitlist bit_count exceeds bound", 0, "pssz");
+               size = value.size() / 8 + 1;
+            }
+            else if constexpr (is_bitvector_v<T>)
+            {
+               size = fixed_size_of<T>();
+               if constexpr (T::size_value % 8 != 0)
+                  if ((value.data()[size - 1] >> (T::size_value % 8)) != 0)
+                     return codec_fail("pssz: nonzero unused bitvector bits", 0, "pssz");
+            }
+            else if constexpr (is_fixed_v<T>)
+               size = fixed_size_of<T>();
+            else
+               return codec_fail("pssz: unsupported type in checked encode", 0, "pssz");
+            return codec_ok();
+         }();
+         if (!status.ok()) return status;
+         constexpr auto cap = ::psio::max_dynamic_data_v<T>;
+         if constexpr (cap.has_value())
+            if (size > *cap) return codec_fail("pssz: encoded size exceeds maxDynamicData cap", 0, "pssz");
+         return codec_ok();
+      }
+
       // ── Sizing ────────────────────────────────────────────────────────────
       //
       // For pSSZ, offsets cost W bytes. The shape remains the same as SSZ.
@@ -546,6 +714,8 @@ namespace psio {
                                           ::psio::binary_category>;
             return Proj::packsize(v);
          }
+         else if constexpr (storage_projected_v<T>)
+            return size_of_v<W>(v.storage());
          else if constexpr (is_psio_box_v<T>)
             return size_of_v<W>(*v.value);
          else if constexpr (is_fixed_v<T>)
@@ -644,11 +814,15 @@ namespace psio {
       using sink_t = std::vector<char>;
 
       template <std::size_t W, typename Sink>
-      void write_offset(Sink& s, std::size_t pos, std::size_t value)
+      void write_offset(Sink& s, std::size_t pos, std::size_t value, codec_status* error = nullptr)
       {
          using O = typename width_info<W>::offset_t;
+         if (error && !error->ok()) return;
          if (value > std::numeric_limits<O>::max())
+         {
+            if (error) { *error = codec_fail("pssz: offset exceeds selected width", 0, "pssz"); return; }
             ::psio::codec_abort(codec_error{"pssz: offset exceeds selected width", 0, "pssz"});
+         }
          O ov   = static_cast<O>(value);
          s.rewrite(pos, &ov, W);
       }
@@ -669,8 +843,9 @@ namespace psio {
       // output buffer via size_of_v then walks once with
       // fast_buf_stream — same algorithm v1's convert_to_pssz uses.
       template <std::size_t W, typename T, typename Sink>
-      void encode_value(const T& v, Sink& s)
+      void encode_value(const T& v, Sink& s, codec_status* error = nullptr)
       {
+         if (error && !error->ok()) return;
          // Adapter dispatch must be the FIRST branch of the if-else
          // chain — separating it from the chain leaves the trailing
          // `else { static_assert(sizeof(T)==0, ...) }` instantiated for
@@ -686,11 +861,20 @@ namespace psio {
                                              ::psio::binary_category>;
             sink_t tmp;
             Proj::encode(v, tmp);
+            if (error)
+            {
+               if (tmp.size() != Proj::packsize(v))
+               { *error = codec_fail("pssz: adapter size mismatch", 0, "pssz"); return; }
+               *error = Proj::validate(tmp);
+               if (!error->ok()) return;
+            }
             s.write(tmp.data(), tmp.size());
          }
+         else if constexpr (storage_projected_v<T>)
+            encode_value<W>(v.storage(), s, error);
          else if constexpr (is_psio_box_v<T>)
          {
-            encode_value<W>(*v.value, s);
+            encode_value<W>(*v.value, s, error);
             return;
          }
          else if constexpr (std::is_same_v<T, bool>)
@@ -709,7 +893,7 @@ namespace psio {
             if constexpr (is_fixed_v<E>)
             {
                for (const auto& x : v)
-                  encode_value<W>(x, s);
+                  encode_value<W>(x, s, error);
             }
             else
             {
@@ -718,8 +902,8 @@ namespace psio {
                for (std::size_t i = 0; i < N; ++i)
                {
                   write_offset<W>(s, table + i * W,
-                                  s.written() - table);
-                  encode_value<W>(v[i], s);
+                                  s.written() - table, error);
+                  encode_value<W>(v[i], s, error);
                }
             }
          }
@@ -742,7 +926,7 @@ namespace psio {
                else
                {
                   for (const auto& x : v)
-                     encode_value<W>(x, s);
+                     encode_value<W>(x, s, error);
                }
             }
             else
@@ -753,8 +937,8 @@ namespace psio {
                for (std::size_t i = 0; i < n; ++i)
                {
                   write_offset<W>(s, table + i * W,
-                                  s.written() - table);
-                  encode_value<W>(v[i], s);
+                                  s.written() - table, error);
+                  encode_value<W>(v[i], s, error);
                }
             }
          }
@@ -771,7 +955,7 @@ namespace psio {
             if constexpr (positive_min_size<W, V>())
             {
                if (v.has_value())
-                  encode_value<W>(*v, s);
+                  encode_value<W>(*v, s, error);
                // None → no bytes appended.
             }
             else
@@ -779,7 +963,7 @@ namespace psio {
                if (v.has_value())
                {
                   s.write('\x01');
-                  encode_value<W>(*v, s);
+                  encode_value<W>(*v, s, error);
                }
                else
                {
@@ -828,7 +1012,7 @@ namespace psio {
                           "pssz variant selector is u8 (≤ 256 alternatives)");
             s.write(static_cast<char>(v.index()));
             std::visit(
-               [&](const auto& alt) { encode_value<W>(alt, s); }, v);
+               [&](const auto& alt) { encode_value<W>(alt, s, error); }, v);
          }
          else if constexpr (Record<T>)
          {
@@ -873,7 +1057,7 @@ namespace psio {
                (
                   ([&]
                    {
-                      if (Is >= count) return;
+                      if (Is >= count || (error && !error->ok())) return;
                       using F = typename R::template member_type<Is>;
                       const auto& fref =
                          record_member<Is>(v);
@@ -906,7 +1090,7 @@ namespace psio {
                             {
                                sink_t tmp;
                                ::psio::vector_stream vs{tmp};
-                               encode_value<W>(fref, vs);
+                               encode_value<W>(fref, vs, error);
                                s.rewrite(fixed_cursor, tmp.data(),
                                          tmp.size());
                             }
@@ -915,7 +1099,7 @@ namespace psio {
                          {
                             sink_t tmp;
                             ::psio::vector_stream vs{tmp};
-                            encode_value<W>(fref, vs);
+                            encode_value<W>(fref, vs, error);
                             s.rewrite(fixed_cursor, tmp.data(),
                                       tmp.size());
                          }
@@ -924,7 +1108,7 @@ namespace psio {
                       else
                       {
                          write_offset<W>(s, fixed_cursor,
-                                         s.written() - container_start);
+                                         s.written() - container_start, error);
                          fixed_cursor += W;
                          if constexpr (override_v)
                          {
@@ -933,11 +1117,18 @@ namespace psio {
                                std::remove_cvref_t<F>, Tag>;
                             sink_t tmp;
                             Proj::encode(fref, tmp);
+                            if (error)
+                            {
+                               if (tmp.size() != Proj::packsize(fref))
+                               { *error = codec_fail("pssz: adapter size mismatch", 0, "pssz"); return; }
+                               *error = Proj::validate(tmp);
+                               if (!error->ok()) return;
+                            }
                             s.write(tmp.data(), tmp.size());
                          }
                          else
                          {
-                            encode_value<W>(fref, s);
+                            encode_value<W>(fref, s, error);
                          }
                       }
                    }()),
@@ -1215,6 +1406,8 @@ namespace psio {
             return Proj::decode(
                std::span<const char>(src.data() + pos, end - pos));
          }
+         else if constexpr (storage_projected_v<T>)
+            return T{decode_value<W, typename storage_projection<T>::inner>(src, pos, end)};
          else if constexpr (is_psio_box_v<T>)
          {
             using E = typename is_psio_box<T>::elem;
@@ -1547,6 +1740,8 @@ namespace psio {
       {
          if (pos > end || end > src.size())
             return codec_fail("pssz: value span out of bounds", 0, "pssz");
+         if (auto status = check_max_dynamic<T>(src.subspan(pos, end - pos)); !status.ok())
+            return status;
          if (depth > kMaxValidationDepth)
             return codec_fail("pssz: max depth exceeded",
                               static_cast<std::uint32_t>(pos), "pssz");
@@ -1558,6 +1753,27 @@ namespace psio {
             return Proj::validate(std::span<const char>(
                src.data() + pos,
                (end > pos) ? (end - pos) : 0));
+         }
+         else if constexpr (storage_projected_v<T>)
+         {
+            using Inner = typename storage_projection<T>::inner;
+            auto status = validate_value<W, Inner>(src, pos, end, depth, has_unknown);
+            if (!status.ok()) return status;
+            std::size_t count = end - pos;
+            if constexpr (is_std_vector_v<Inner>)
+            {
+               using E = typename Inner::value_type;
+               if constexpr (is_fixed_v<E>)
+               {
+                  if constexpr (fixed_size_of<E>() == 0) count = 0;
+                  else count /= fixed_size_of<E>();
+               }
+               else count = pos == end ? 0 : read_offset<W>(src, pos) / W;
+            }
+            else if constexpr (is_std_array_v<Inner>) count = std::tuple_size_v<Inner>;
+            if (count > storage_projection<T>::bound)
+               return codec_fail("pssz: bounded wrapper count exceeded", 0, "pssz");
+            return codec_ok();
          }
          else if constexpr (is_psio_box_v<T>)
             return validate_value<W, typename is_psio_box<T>::elem>(src, pos, end, depth, has_unknown);
@@ -1771,9 +1987,9 @@ namespace psio {
       friend void tag_invoke(decltype(::psio::encode), pssz_<W>,
                              const T& v, std::vector<char>& sink)
       {
-         auto status = detail::pssz_impl::check_encode_depth<W>(v);
+         std::size_t total = 0;
+         auto status = detail::pssz_impl::measure_checked<W>(v, total);
          if (!status.ok()) ::psio::codec_abort(status.error());
-         const std::size_t total = detail::pssz_impl::size_of_v<W>(v);
          detail::pssz_impl::enforce_max_dynamic<T>(total);
          const std::size_t orig = sink.size();
          sink.resize(orig + total);
@@ -1785,9 +2001,9 @@ namespace psio {
       friend std::vector<char> tag_invoke(decltype(::psio::encode),
                                           pssz_<W>, const T& v)
       {
-         auto status = detail::pssz_impl::check_encode_depth<W>(v);
+         std::size_t total = 0;
+         auto status = detail::pssz_impl::measure_checked<W>(v, total);
          if (!status.ok()) ::psio::codec_abort(status.error());
-         const std::size_t total = detail::pssz_impl::size_of_v<W>(v);
          detail::pssz_impl::enforce_max_dynamic<T>(total);
          std::vector<char> out(total);
          ::psio::fast_buf_stream fbs(out.data(), total);
@@ -1864,9 +2080,9 @@ namespace psio {
                              const T& v, std::vector<char>& sink)
       {
          constexpr std::size_t W = auto_pssz_width_v<T>;
-         auto status = detail::pssz_impl::check_encode_depth<W>(v);
+         std::size_t total = 0;
+         auto status = detail::pssz_impl::measure_checked<W>(v, total);
          if (!status.ok()) ::psio::codec_abort(status.error());
-         const std::size_t total = detail::pssz_impl::size_of_v<W>(v);
          detail::pssz_impl::enforce_max_dynamic<T>(total);
          const std::size_t orig = sink.size();
          sink.resize(orig + total);
@@ -1879,9 +2095,9 @@ namespace psio {
                                           pssz, const T& v)
       {
          constexpr std::size_t W = auto_pssz_width_v<T>;
-         auto status = detail::pssz_impl::check_encode_depth<W>(v);
+         std::size_t total = 0;
+         auto status = detail::pssz_impl::measure_checked<W>(v, total);
          if (!status.ok()) ::psio::codec_abort(status.error());
-         const std::size_t total = detail::pssz_impl::size_of_v<W>(v);
          detail::pssz_impl::enforce_max_dynamic<T>(total);
          std::vector<char> out(total);
          ::psio::fast_buf_stream fbs(out.data(), total);
@@ -1946,6 +2162,38 @@ namespace psio {
             detail::pssz_impl::decode_value<W, T>(bytes, 0, bytes.size()));
       }
    };
+
+   template <typename T, std::size_t W>
+   [[nodiscard]] codec_status encode_pssz_checked(
+      pssz_<W>, const T& value, std::vector<char>& destination)
+   {
+#if defined(PSIO_EXCEPTIONS_ENABLED) && PSIO_EXCEPTIONS_ENABLED
+      try
+#endif
+      {
+         std::size_t size = 0;
+         auto status = detail::pssz_impl::measure_checked<W>(value, size);
+         if (!status.ok()) return status;
+         if (size > destination.max_size() - destination.size())
+            return codec_fail("pssz: destination size overflow", 0, "pssz");
+         std::vector<char> encoded;
+         encoded.reserve(size);
+         ::psio::vector_stream stream(encoded);
+         detail::pssz_impl::encode_value<W>(value, stream, &status);
+         if (!status.ok()) return status;
+         if (encoded.size() != size)
+            return codec_fail("pssz: checked encoding size mismatch", 0, "pssz");
+         destination.insert(destination.end(), encoded.begin(), encoded.end());
+         return codec_ok();
+      }
+#if defined(PSIO_EXCEPTIONS_ENABLED) && PSIO_EXCEPTIONS_ENABLED
+      catch (...) { return codec_fail("pssz: checked encoding failed", 0, "pssz"); }
+#endif
+   }
+
+   template <typename T>
+   [[nodiscard]] codec_status encode_pssz_checked(pssz, const T& value, std::vector<char>& destination)
+   { return encode_pssz_checked(pssz_<auto_pssz_width_v<T>>{}, value, destination); }
 
    template <typename T, std::size_t W>
    [[nodiscard]] codec_status validate_pssz_compatible(

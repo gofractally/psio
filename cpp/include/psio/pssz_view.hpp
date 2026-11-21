@@ -361,6 +361,56 @@ namespace psio {
       }
    };
 
+   template <typename T, std::size_t N, typename Fmt, storage Store>
+      requires detail::is_pssz_format_v<Fmt>
+   class view<std::array<T, N>, Fmt, Store>
+   {
+      std::span<const char> data_;
+      using child_format = view_layout::nested_format_t<Fmt, std::array<T, N>>;
+      static constexpr auto W = child_format::offset_width;
+    public:
+      using element_type = std::array<T, N>;
+      using format_type = Fmt;
+      static constexpr storage storage_kind = Store;
+      view() = default;
+      explicit view(std::span<const char> s) noexcept : data_(s) {}
+      view(std::span<const char> s, std::span<const char>) noexcept : data_(s) {}
+      std::span<const char> _psio_data() const noexcept { return data_; }
+      std::size_t size() const noexcept { return N; }
+      bool empty() const noexcept { return N == 0; }
+      view<T, child_format, Store> operator[](std::size_t index) const noexcept
+      {
+         if (index >= N) return {};
+         using namespace ::psio::detail::pssz_impl;
+         if constexpr (is_fixed_v<T>)
+         {
+            constexpr auto stride = fixed_size_of<T>();
+            return view<T, child_format, Store>{data_.subspan(index * stride, stride)};
+         }
+         else
+         {
+            const auto begin = read_offset<W>(data_, index * W);
+            const auto end = index + 1 == N ? data_.size() : read_offset<W>(data_, (index + 1) * W);
+            return view<T, child_format, Store>{data_.subspan(begin, end - begin)};
+         }
+      }
+      auto at(std::size_t index) const noexcept { return (*this)[index]; }
+   };
+
+   template <typename T, typename Fmt, storage Store>
+      requires (detail::is_pssz_format_v<Fmt> && detail::pssz_impl::storage_projected_v<T>)
+   class view<T, Fmt, Store>
+      : public view<typename detail::pssz_impl::storage_projection<T>::inner,
+                    view_layout::nested_format_t<Fmt, T>, Store>
+   {
+      using Base = view<typename detail::pssz_impl::storage_projection<T>::inner,
+                        view_layout::nested_format_t<Fmt, T>, Store>;
+    public:
+      using Base::Base;
+      using element_type = T;
+      using format_type = Fmt;
+   };
+
    template <typename T, typename Fmt, storage Store>
       requires detail::is_pssz_format_v<Fmt>
    class view<schema_types::Box<T>, Fmt, Store> : public view<T, Fmt, Store>
