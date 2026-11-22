@@ -10,6 +10,7 @@
 #include <psio/key.hpp>
 #include <psio/pssz.hpp>
 #include <psio/reflect.hpp>
+#include <psio/schema_builder.hpp>
 #include <psio/time.hpp>
 
 #include <chrono>
@@ -147,6 +148,18 @@ namespace tk_conf
                       milliseconds, microseconds, nanoseconds, minutes32, Stamps, Event, Account,
                       KEmpty, KShard, KAccount, KStrU8, KStrStr, KBytes, KList, KOptStr, KStrList,
                       KInts, KFloats, KTime, KArray, KVariant, KNested>>{});
+   }
+
+   // The Schema IR of every fixture type, each under its fixture id. (Also
+   // recorded, as text, by conformance/schema-json-vectors.json.)
+   inline const psio::Schema& fixture_schema()
+   {
+      static const psio::Schema schema = [] {
+         psio::SchemaBuilder builder;
+         for_each_type([&]<typename T>(std::type_identity<T>) { builder.insert<T>(type_id<T>()); });
+         return std::move(builder).build();
+      }();
+      return schema;
    }
 
    // Composite key types: the ones with key-prefix rows.
