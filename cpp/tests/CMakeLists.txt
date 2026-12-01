@@ -668,6 +668,13 @@ add_test(NAME psio_json_value_noexceptions_test COMMAND psio_json_value_noexcept
 # Run-time schema comparison (pssz_ir_compare.hpp): equivalent / evolves_from
 # over the Schema IR, the twin of the compile-time psio::pssz_evolves_from.
 psio_add_test(psio_pssz_ir_compare_tests pssz_ir_compare_tests.cpp)
+# Deeply nested and recursive types: the comparison keeps the nodes it is
+# inside of on the heap, so its stack does not grow with the nesting (a
+# psibase service has 8 KB of stack; gofractally/psibase#2340). One of the
+# tests runs it on a thread with a 16 KB stack.
+psio_add_test(psio_pssz_ir_compare_depth_tests pssz_ir_compare_depth_tests.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(psio_pssz_ir_compare_depth_tests PRIVATE Threads::Threads)
 add_executable(psio_pssz_ir_compare_noexceptions_test pssz_ir_compare_noexceptions.cpp)
 target_include_directories(psio_pssz_ir_compare_noexceptions_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_compile_features(psio_pssz_ir_compare_noexceptions_test PRIVATE cxx_std_23)
