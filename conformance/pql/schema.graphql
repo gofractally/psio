@@ -1,0 +1,60 @@
+scalar Filter
+
+scalar Color
+
+scalar UInt64
+
+scalar Int64
+
+type Query {
+  item(id: Int!): Item
+  items(filter: Filter!): [Item!]!
+  search(text: String!): [SearchResult!]!
+  page(first: Int): ItemConnection!
+  maybe(fail: Boolean!): Item
+  matrix: [[Item]!]!
+  scale(by: Float!, color: Color): Float!
+  big(n: UInt64!, m: Int64!): String!
+  count: Int!
+}
+
+type Item {
+  id: Int!
+  name: String!
+  color: Color!
+  tags: [String!]!
+  weight: Float!
+  ratio: Float!
+  big: UInt64!
+  neg: Int64!
+  note: String
+}
+
+type Shop {
+  title: String!
+  items: [Item!]!
+}
+
+type ItemConnection {
+  edges: [ItemEdge!]!
+  pageInfo: PageInfo!
+  nodes: [Item!]!
+}
+
+type ItemEdge {
+  node: Item!
+  cursor: String!
+}
+
+type PageInfo {
+  hasPreviousPage: Boolean!
+  hasNextPage: Boolean!
+  startCursor: String
+  endCursor: String
+}
+
+type Mutation {
+  bump(by: Int!): Int!
+}
+
+union SearchResult = Item | Shop

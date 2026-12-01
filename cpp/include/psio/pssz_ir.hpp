@@ -1859,6 +1859,21 @@ template <std::size_t W> class Codec
       return width_of(*type, out);
    }
 
+   // What a reader that walks the bytes itself (pssz_transcode.hpp) needs of
+   // a type besides its width: its place in a record or list (`fixed`: its
+   // `size` bytes inline, else an offset slot; `optional`: a record may
+   // prune it), and whether an optional of it has a selector byte. They are
+   // the codec's own rules (layout, can_be_empty), for a type that
+   // metadata() accepted.
+   codec_status layout_of(const schema_types::AnyType &type, Layout &out) const
+   {
+      return layout(type, out);
+   }
+   codec_status optional_selector(const schema_types::AnyType &inner, bool &out) const
+   {
+      return can_be_empty(inner, out);
+   }
+
    codec_status metadata(const schema_types::AnyType &root) const
    {
       PSIO_PSSZ_IR_TRY(ir_version());

@@ -104,6 +104,15 @@ export interface PsszDecodeOptions {
    */
   rejectUnknown?: boolean;
 }
+export interface PsszToJsonOptions extends PsszDecodeOptions {
+  /**
+   * Write an `untagged` variant even when a reader could not tell its
+   * alternatives apart by the kind of JSON value (default: such a variant
+   * is refused, as `jsonToValue` could not read the text back). For text
+   * that is write-only, as a GraphQL response is (Rust `JsonTranscoder`).
+   */
+  ambiguousUntagged?: boolean;
+}
 export type PsszKeyValidation = { ok: true } | { ok: false; error: PsszError };
 /** The outcome of `PsszSchema.validate()`. */
 export type PsszSchemaValidation = { ok: true } | { ok: false; error: PsszError };
@@ -396,12 +405,12 @@ export class PsszType<T = unknown, V = unknown> {
   }
 
   /** PSSZ bytes (fully validated) -> JSON / I-JSON text. */
-  psszToJson(bytes: Uint8Array, format: JsonFormat = 'ijson', options?: PsszDecodeOptions): string {
+  psszToJson(bytes: Uint8Array, format: JsonFormat = 'ijson', options?: PsszToJsonOptions): string {
     // The decode runs the handlers' checks; the writer need not repeat them.
     // A json value is carried as its text: every number as it was written.
     return validating(() => {
       const ctx: DecodeContext = { allowUnknown: !options?.rejectUnknown, hasUnknown: false, jsonText: true };
-      return valueToJson(this.codec, this.ref, format, this.read(asBytes(bytes), ctx), false);
+      return valueToJson(this.codec, this.ref, format, this.read(asBytes(bytes), ctx), false, options?.ambiguousUntagged ?? false);
     });
   }
 }

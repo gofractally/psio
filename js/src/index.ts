@@ -35,6 +35,7 @@ export {
   type PsszCustomHandlers,
   type PsszNestedBytes,
   type PsszDecodeOptions,
+  type PsszToJsonOptions,
   type PsszValidation,
   type PsszSchemaInput,
   type PsszTypeInput,
@@ -58,6 +59,9 @@ export {
   type VariantValue,
   type BitsValue,
 } from './pssz.js';
+
+// PSSZ bytes straight to JSON / I-JSON text: a type prepared once, for many values.
+export { PsszJsonTranscoder } from './pssz-transcode.js';
 
 export {
   // Typed definitions: declare a type, get its Schema IR and a typed codec
@@ -144,3 +148,66 @@ export { PJSON_WIRE_REVISION, pjsonEncode, pjsonEncodeChecked, pjsonDecode, pjso
 
 // Formats as values: code generic over the format (psio#18).
 export { formats, type Format, type FormatType, type FormatValidation } from './format.js';
+
+// pql: a GraphQL query as bytes. The client side: query text -> pql against a
+// service's published schema, and the PSSZ answer -> the GraphQL JSON response
+// (the port of the client of Rust psio::graphql).
+export {
+  parseGraphql,
+  GraphqlParseError,
+  type GraphqlPos,
+  type GraphqlDocument,
+  type GraphqlOperation,
+  type GraphqlOperationKind,
+  type GraphqlVariableDef,
+  type GraphqlTypeExpr,
+  type GraphqlFragment,
+  type GraphqlSelection,
+  type GraphqlField,
+  type GraphqlFragmentSpread,
+  type GraphqlInlineFragment,
+  type GraphqlArgument,
+  type GraphqlDirective,
+  type GraphqlValue,
+} from './graphql-parser.js';
+
+export {
+  loadSchema,
+  compileQuery,
+  compileDocument,
+  readAnswer,
+  deriveResponseType,
+  requestError,
+  pqlFold,
+  pqlMemberSignature,
+  pqlSchemaHash,
+  PQL_SIGNATURE_START,
+  PQL_TYPENAME_SIGNATURE,
+  PqlSchema,
+  PqlClient,
+  PqlError,
+  PqlSchemaError,
+  PqlCompileError,
+  PqlAnswerError,
+  type PqlSchemaValue,
+  type PqlObjectType,
+  type PqlUnionType,
+  type PqlField,
+  type PqlFieldType,
+  type PqlArg,
+  type PqlQuery,
+  type PqlVariables,
+  type PqlCompileOptions,
+  type PqlReadOptions,
+  type PqlPost,
+  type PqlTransport,
+  type PqlClientOptions,
+  type PqlRunOptions,
+  type PqlOutcome,
+} from './pql.js';
+
+// Introspection (`__schema`, `__type`), answered from the published schema.
+export { isIntrospection, introspect } from './pql-introspection.js';
+
+// A schema as SDL, and a compiled query back as GraphQL text.
+export { toSdl, toGraphql, PqlTextError } from './pql-text.js';

@@ -200,6 +200,7 @@ pub use psio_macros::Key;
 // The attribute `#[psio::interface]`; the module of the same name has the
 // traits it implements.
 pub use psio_macros::interface;
+pub use psio_macros::{graphql_object, GraphqlObject, GraphqlUnion};
 
 // The helper names, one set per format (docs/helpers.md): `to_F`,
 // `try_to_F`, `to_F_into`, `from_F`, `from_F_trusted`, `validate_F`,
@@ -302,6 +303,7 @@ pub use hex::{
     HexError,
 };
 pub mod json;
+pub mod graphql;
 #[cfg(feature = "async-graphql")]
 pub mod graphql_scalars;
 pub mod key;

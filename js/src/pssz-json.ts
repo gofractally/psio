@@ -1326,7 +1326,7 @@ function fail(message: string): never {
 }
 
 // Quotes and escapes `s`. `nonchar` also refuses Unicode noncharacters.
-function writeString(out: string[], s: string, nonchar: boolean): void {
+export function writeString(out: string[], s: string, nonchar: boolean): void {
   if (!wellFormed(s)) fail('json: string is not valid UTF-8');
   let text = '"';
   let run = 0;
@@ -1357,6 +1357,8 @@ function writeString(out: string[], s: string, nonchar: boolean): void {
 
 class Writer {
   readonly out: string[] = [];
+  /** Write an untagged variant a reader could not tell the alternatives of apart. */
+  ambiguousUntagged = false;
   /**
    * Whether the handlers' `check` runs on the values written (false for a
    * value that was just decoded with the same registry).
@@ -1642,7 +1644,7 @@ class Writer {
             }
             node.untaggedOk = ok;
           }
-          if (!node.untaggedOk) fail(UNTAGGED_AMBIGUOUS);
+          if (!node.untaggedOk && !this.ambiguousUntagged) fail(UNTAGGED_AMBIGUOUS);
           return this.write(member.text, v.value, 'natural', n + 1);
         }
         if (this.ijson) {
@@ -1695,9 +1697,18 @@ class Writer {
  * value's custom types before any text is returned (`checks` false: the
  * value was just decoded with the same registry).
  */
-export function valueToJson(codec: Codec, node: Node, format: JsonFormat, value: unknown, checks = true): string {
+export function valueToJson(
+  codec: Codec, node: Node, format: JsonFormat, value: unknown, checks = true,
+  /**
+   * Write an `untagged` variant whose alternatives a reader could not tell
+   * apart (text that is only ever read by its consumer, never back into the
+   * type: a GraphQL response).
+   */
+  ambiguousUntagged = false,
+): string {
   const writer = new Writer(format === 'ijson', codec);
   writer.checks = checks;
+  writer.ambiguousUntagged = ambiguousUntagged;
   writer.write(node, value, 'natural', 0);
   return writer.out.join('');
 }

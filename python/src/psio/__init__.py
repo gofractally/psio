@@ -21,7 +21,7 @@ See ``python/README.md``.  (Import the names you use: ``from psio import *`` wou
 ``max``, ``min`` and ``sorted``.)
 """
 
-from . import formats, ir
+from . import formats, ir, pql
 from .annotations import (  # noqa: F401
     Annotated, DurationMs, DurationNs, DurationSec, DurationUs, RawString, TimePointMs, TimePointNs,
     TimePointSec, TimePointUs, alt, array, at, bitlist, bitvector, bounded, boxed, char, custom, default, deprecated,
@@ -43,6 +43,7 @@ from .ir import IR_VERSION  # noqa: F401
 from ._names import is_hash_name, method_to_number, name_to_number, number_to_method, number_to_name  # noqa: F401
 from .schema import Handler, Schema, SchemaInterface, SchemaMethod, SchemaType, Status, key_prefix_upper_bound, trusted  # noqa: F401
 from ._time import time_point_from_iso, time_point_to_iso  # noqa: F401
+from .transcode import PsszJsonTranscoder  # noqa: F401
 from .typed import arguments, codec, from_text, invariant, record, schema_of, to_text, transparent  # noqa: F401
 from .typed import Builder as SchemaBuilder  # noqa: F401
 from .typed import enum_type as enum  # noqa: F401
@@ -53,7 +54,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "formats",
-    "ir", "interface", "SchemaMethod", "Annotated", "Bits", "DecodeError", "DurationMs", "DurationNs", "DurationSec", "DurationUs",
+    "ir", "pql", "interface", "SchemaMethod", "Annotated", "Bits", "DecodeError", "DurationMs", "DurationNs", "DurationSec", "DurationUs",
     "EncodeError", "Handler", "IR_VERSION", "Interface", "InternalError", "JsonError", "ListView", "Method", "NaN",
     "PsioError", "RawString", "RecordView", "Schema", "SchemaError", "SchemaType", "Some", "Status", "TimePointMs",
     "TimePointNs", "TimePointSec", "TimePointUs", "TupleView", "Variant", "VariantView", "View", "alt",
@@ -69,4 +70,5 @@ __all__ = [
     "u16", "u256", "u32", "u64", "u8", "utf8", "validate_ijson", "validate_json", "validate_key", "validate_pssz",
     "sorted", "unique", "unique_keys", "is_hash_name", "method_to_number", "name_to_number", "number_to_method",
     "number_to_name", "untagged", "SchemaBuilder", "JsonValue", "JsonNumber", "evolves_from", "equivalent", "Compatibility", "SchemaInterface",
+    "PsszJsonTranscoder",
 ]

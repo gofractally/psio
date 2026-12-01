@@ -1,0 +1,422 @@
+// pql-text.ts — a schema and a compiled query, back as text.
+//
+// Both are client-side and need nothing but a `PqlSchema` (the port of
+// rust/psio/src/graphql/text.rs):
+//
+// * `toGraphql` writes the GraphQL text of a compiled query: the slots of its
+//   pql become field names again, its response keys become aliases, and its
+//   argument values become literals. Compiling that text gives the same pql
+//   and the same keys, so a query that was stored or sent as bytes can be
+//   shown, logged or edited.
+// * `toSdl` writes the schema in GraphQL's schema definition language.
+//
+// pql and keys may come from anywhere, so every unit, heap offset and schema
+// index is checked, and nesting is bounded: `toGraphql` throws a
+// `PqlTextError` and nothing else.
+
+import { PqlError, pqlArgCodec, type PqlArg, type PqlField, type PqlFieldType, type PqlQuery, type PqlSchema } from './pql.js';
+import { customScalars } from './pql-introspection.js';
+import type { PsszCustomHandlers } from './pssz.js';
+
+const SET = 0x1000;
+const ARGS = 0x2000;
+const ON = 0x4000;
+const TYPENAME = 0x0fff;
+
+/** What stands for a type index that is not in the schema. */
+const INVALID_TYPE = '__Invalid';
+/**
+ * The deepest nesting of selection sets and type conditions `toGraphql`
+ * follows. The compiler nests selection sets 33 deep at most, each possibly
+ * under a type condition; garbled pql can claim more.
+ */
+const MAX_NESTING = 72;
+const MALFORMED = 'malformed pql';
+const NAME = /^[_A-Za-z][_0-9A-Za-z]*$/;
+
+/** pql (or its keys) that is not a well-formed query against the schema. */
+export class PqlTextError extends PqlError {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'PqlTextError';
+  }
+}
+
+function fail(message: string, cause?: unknown): never {
+  throw new PqlTextError(message, cause === undefined ? undefined : { cause });
+}
+
+const objectName = (schema: PqlSchema, index: number): string => schema.objects[index]?.name ?? INVALID_TYPE;
+const unionName = (schema: PqlSchema, index: number): string => schema.unions[index]?.name ?? INVALID_TYPE;
+
+// ── SDL ─────────────────────────────────────────────────────────────────────
+
+/** A field's type as GraphQL writes it: non-null unless it is an `Option`, and the same for the elements of a list. */
+function sdlType(schema: PqlSchema, ty: PqlFieldType): string {
+  let out = '';
+  // The closers of the lists that are open, outermost first.
+  const closers: string[] = [];
+  let nullable = false;
+  for (;;) {
+    if (ty.type === 'Option') {
+      nullable = true;
+      ty = ty.value;
+    } else if (ty.type === 'List') {
+      out += '[';
+      closers.push(nullable ? ']' : ']!');
+      nullable = false;
+      ty = ty.value;
+    } else {
+      out +=
+        ty.type === 'Leaf' ? ty.value.name : ty.type === 'Object' ? objectName(schema, ty.value) : unionName(schema, ty.value);
+      if (!nullable) out += '!';
+      break;
+    }
+  }
+  return out + closers.reverse().join('');
+}
+
+/**
+ * The schema in GraphQL's schema definition language.
+ *
+ * In order: a `schema { .. }` block when the roots are not the types named
+ * `Query` and `Mutation`; a `scalar` for each leaf name GraphQL does not
+ * define, in order of first use; each object type in schema order with its
+ * fields in slot order (hidden slots are left out); each union. The text
+ * depends on the schema alone, so equal schemas give equal text.
+ */
+export function toSdl(schema: PqlSchema): string {
+  const out: string[] = [];
+  const query = objectName(schema, schema.query);
+  const mutation = schema.mutation === null ? null : objectName(schema, schema.mutation);
+  // Without a `schema` block the roots are found by name, so one is needed
+  // when a root has another name, and when a type that is not the mutation
+  // root is named `Mutation`.
+  const byName =
+    query === 'Query' &&
+    (mutation !== null ? mutation === 'Mutation' : !schema.objects.some((object) => object.name === 'Mutation'));
+  if (!byName) {
+    out.push('schema {\n  query: ', query);
+    if (mutation !== null) out.push('\n  mutation: ', mutation);
+    out.push('\n}\n\n');
+  }
+  for (const scalar of customScalars(schema)) out.push('scalar ', scalar, '\n\n');
+  for (const object of schema.objects) {
+    out.push('type ', object.name);
+    const fields = object.slots.filter((f): f is PqlField => f !== null);
+    if (fields.length === 0) {
+      // `type X {}` is not SDL; a type with no fields is written bare.
+      out.push('\n\n');
+      continue;
+    }
+    out.push(' {\n');
+    for (const field of fields) {
+      out.push('  ', field.name);
+      if (field.args.length > 0)
+        out.push('(', field.args.map((arg) => `${arg.name}: ${arg.type_name}${arg.optional ? '' : '!'}`).join(', '), ')');
+      out.push(': ', sdlType(schema, field.ty), '\n');
+    }
+    out.push('}\n\n');
+  }
+  for (const union of schema.unions) {
+    out.push('union ', union.name);
+    union.members.forEach((member, i) => out.push(i === 0 ? ' = ' : ' | ', objectName(schema, member)));
+    out.push('\n\n');
+  }
+  // One newline at the end, not two.
+  let text = out.join('');
+  while (text.endsWith('\n\n')) text = text.slice(0, -1);
+  return text;
+}
+
+// ── pql to GraphQL ──────────────────────────────────────────────────────────
+
+/**
+ * JSON text as a GraphQL value. The two differ in one place: the names of an
+ * object's members are not quoted in GraphQL. Everything else (numbers,
+ * strings and their escapes, `true` / `false` / `null`, lists) is copied.
+ * A scan with a stack, not a recursive parser.
+ */
+function graphqlValue(json: string, out: string[]): void {
+  const inObject: boolean[] = [];
+  let keyNext = false;
+  let at = 0;
+  while (at < json.length) {
+    const c = json[at];
+    if (c === '"') {
+      const start = at++;
+      for (;;) {
+        if (at >= json.length) fail('an argument value that is not JSON');
+        if (json[at] === '\\') at += 2;
+        else if (json[at] === '"') break;
+        else at += 1;
+      }
+      at += 1;
+      const text = json.slice(start, at);
+      if (keyNext) {
+        const name = text.slice(1, -1);
+        if (!NAME.test(name)) fail(`an argument has a member named ${text}, which GraphQL cannot write`);
+        out.push(name);
+        keyNext = false;
+      } else out.push(text);
+    } else if (c === '{' || c === '[') {
+      inObject.push(c === '{');
+      keyNext = c === '{';
+      out.push(c);
+      at += 1;
+    } else if (c === '}' || c === ']') {
+      inObject.pop();
+      keyNext = false;
+      out.push(c);
+      at += 1;
+    } else if (c === ',') {
+      keyNext = inObject[inObject.length - 1] === true;
+      out.push(', ');
+      at += 1;
+    } else if (c === ':') {
+      out.push(': ');
+      at += 1;
+    } else {
+      // A number or a word: up to the next structural character.
+      const start = at;
+      while (at < json.length && !'"{}[],:'.includes(json[at])) at += 1;
+      out.push(json.slice(start, at).trim());
+    }
+  }
+}
+
+function compositeOf(ty: PqlFieldType): { type: 'Object' | 'Union'; value: number } | null {
+  for (;;) {
+    if (ty.type === 'Leaf') return null;
+    if (ty.type === 'Object' || ty.type === 'Union') return ty;
+    ty = ty.value;
+  }
+}
+
+class Writer {
+  readonly out: string[] = [];
+  key = 0;
+
+  constructor(
+    private readonly schema: PqlSchema,
+    private readonly units: Uint8Array,
+    private readonly heap: Uint8Array,
+    private readonly keys: readonly string[],
+    private readonly handlers: PsszCustomHandlers | undefined,
+  ) {}
+
+  /** The unit at `at`, which must be inside the set that ends at `end`. */
+  private unit(at: number, end: number): number {
+    if (at >= end || 2 * at + 2 > this.units.length) fail(MALFORMED);
+    return this.units[2 * at] | (this.units[2 * at + 1] << 8);
+  }
+
+  private indent(depth: number): void {
+    this.out.push('  '.repeat(depth));
+  }
+
+  /** Writes the next response key as an alias, unless it is `name`. */
+  private alias(name: string): void {
+    if (this.key >= this.keys.length) fail('fewer keys than fields');
+    const key = this.keys[this.key++];
+    if (key !== name) {
+      if (typeof key !== 'string' || !NAME.test(key)) fail(`the response key ${JSON.stringify(key)} is not a GraphQL name`);
+      this.out.push(key, ': ');
+    }
+  }
+
+  /** The selection set `[begin, end)` on an object type, as `{ ... }`. */
+  set(objectIndex: number, begin: number, end: number, depth: number): void {
+    if (depth > MAX_NESTING) fail('selection sets nested too deeply');
+    if (begin >= end) fail('an empty selection set');
+    const object = this.schema.objects[objectIndex];
+    if (!object) fail(MALFORMED);
+    this.out.push('{\n');
+    let at = begin;
+    while (at < end) {
+      const unit = this.unit(at++, end);
+      if (unit & 0xc000) fail(MALFORMED);
+      this.indent(depth + 1);
+      if ((unit & 0x0fff) === TYPENAME) {
+        if (unit & (SET | ARGS)) fail(MALFORMED);
+        this.alias('__typename');
+        this.out.push('__typename\n');
+        continue;
+      }
+      const field = object.slots[unit & 0x0fff];
+      if (!field) fail('no such field');
+      this.alias(field.name);
+      this.out.push(field.name);
+      const child = compositeOf(field.ty);
+      if ((child !== null) !== ((unit & SET) !== 0)) fail('a selection set exactly where a field is an object');
+      const length = unit & SET ? this.unit(at++, end) : 0;
+      if (unit & ARGS) at = this.arguments(field, at, end);
+      else if (field.args.some((arg) => !arg.optional)) fail('a required argument is missing');
+      if (length > end - at) fail('a selection set longer than its parent');
+      if (child) {
+        this.out.push(' ');
+        if (child.type === 'Object') this.set(child.value, at, at + length, depth + 1);
+        else this.union(child.value, at, at + length, depth + 1);
+      }
+      at += length;
+      this.out.push('\n');
+    }
+    this.indent(depth);
+    this.out.push('}');
+  }
+
+  /**
+   * The selection `[begin, end)` on a union: one `... on Member { ... }` per
+   * block. The compiler copies what was selected on the union itself
+   * (`__typename`) into every member, so writing each member's set in full
+   * says the same thing.
+   */
+  private union(unionIndex: number, begin: number, end: number, depth: number): void {
+    if (depth > MAX_NESTING) fail('selection sets nested too deeply');
+    if (begin >= end) fail('an empty selection set');
+    const union = this.schema.unions[unionIndex];
+    if (!union) fail(MALFORMED);
+    this.out.push('{\n');
+    let last = -1;
+    let at = begin;
+    while (at < end) {
+      const unit = this.unit(at++, end);
+      const index = unit & 0x0fff;
+      if ((unit & 0xf000) !== ON || index <= last) fail('a union needs one type condition per member, in order');
+      last = index;
+      if (index >= union.members.length) fail('no such member of the union');
+      const member = union.members[index];
+      const length = this.unit(at++, end);
+      if (length > end - at) fail('a selection set longer than its parent');
+      const described = this.schema.objects[member];
+      if (!described) fail(MALFORMED);
+      this.indent(depth + 1);
+      this.out.push('... on ', described.name, ' ');
+      this.set(member, at, at + length, depth + 1);
+      this.out.push('\n');
+      at += length;
+    }
+    this.indent(depth);
+    this.out.push('}');
+  }
+
+  /** The argument units at `at`, as `(name: value, ...)`; returns the unit after them. */
+  private arguments(field: PqlField, at: number, end: number): number {
+    const given = new Set<number>();
+    this.out.push('(');
+    for (;;) {
+      const unit = this.unit(at++, end);
+      const index = (unit >> 10) & 31;
+      const arg = field.args[index];
+      if (!arg) fail('no such argument');
+      if (given.has(index)) fail('an argument given twice');
+      if (given.size > 0) this.out.push(', ');
+      given.add(index);
+      this.out.push(arg.name, ': ');
+      switch ((unit >> 8) & 3) {
+        case 0:
+          // The compiler puts a value in the unit only for an integer
+          // type; for any other the text would not compile.
+          if (!this.codec(arg).smallInt) fail('an immediate for an argument that is not an integer');
+          this.out.push(String(unit & 0xff));
+          break;
+        case 1:
+          this.heapValue(arg, this.unit(at++, end));
+          break;
+        case 2:
+          if (!arg.optional) fail('null for an argument that is not optional');
+          this.out.push('null');
+          break;
+        default:
+          fail(MALFORMED);
+      }
+      if (unit & 0x8000) break;
+    }
+    if (field.args.some((arg, index) => !arg.optional && !given.has(index))) fail('a required argument is missing');
+    this.out.push(')');
+    return at;
+  }
+
+  private codec(arg: PqlArg) {
+    try {
+      return pqlArgCodec(this.schema, arg, this.handlers);
+    } catch (e) {
+      fail(e instanceof Error ? e.message : String(e), e);
+    }
+  }
+
+  /**
+   * The value at `offset` in the heap — the PSSZ of the argument's type,
+   * after a u16 byte count unless the type has a fixed size — as a GraphQL
+   * literal.
+   */
+  private heapValue(arg: PqlArg, offset: number): void {
+    const outside = 'an argument value outside the heap';
+    const codec = this.codec(arg);
+    const heap = this.heap;
+    let start = offset;
+    let size = codec.size;
+    if (!codec.fixed) {
+      if (offset + 2 > heap.length) fail(outside);
+      size = heap[offset] | (heap[offset + 1] << 8);
+      start = offset + 2;
+    }
+    if (start + size > heap.length) fail(outside);
+    let json: string;
+    try {
+      // (Fields the schema does not know cannot be written as text: refused.)
+      json = codec.type.psszToJson(heap.slice(start, start + size), 'ijson', { rejectUnknown: true });
+    } catch (e) {
+      fail(`an argument value that is not valid: ${e instanceof Error ? e.message : String(e)}`, e);
+    }
+    graphqlValue(json, this.out);
+  }
+}
+
+/**
+ * The GraphQL text of a compiled query.
+ *
+ * Compiling the result with `compileQuery` against the same `schema` (and
+ * `handlers`, and no variables) gives the same `pql`, byte for byte, and the
+ * same `keys`, for any `query` the compiler produced. A response key is
+ * written as an alias only where it differs from the field's name; a
+ * mutation starts with `mutation`; what is selected on a union is written as
+ * `... on Member { ... }` for each member; an argument value in the heap is
+ * decoded with the schema and written as a literal.
+ *
+ * Fragments, variables and directives are not recovered: the compiler
+ * resolved them, and pql does not hold them.
+ *
+ * `query.pql` and `query.keys` need not come from the compiler: anything
+ * that is not a well-formed query against `schema` throws a `PqlTextError`.
+ */
+export function toGraphql(
+  schema: PqlSchema, query: Pick<PqlQuery, 'pql' | 'keys'>, options?: { handlers?: PsszCustomHandlers },
+): string {
+  try {
+    const pql = query?.pql;
+    const keys = query?.keys;
+    if (!(pql instanceof Uint8Array) || !Array.isArray(keys)) fail('not a pql query');
+    if (pql.length < 8 || pql[0] !== 0x70 || pql[1] !== 1 || pql[3] !== 0) fail('not a pql query');
+    const unitCount = pql[4] | (pql[5] << 8);
+    const heapBytes = pql[6] | (pql[7] << 8);
+    const unitsEnd = 8 + 2 * unitCount;
+    if (pql.length !== unitsEnd + heapBytes) fail('the size does not match the header');
+    let root: number;
+    let prefix = '';
+    if (pql[2] === 0) root = schema.query;
+    else if (pql[2] === 1) {
+      if (schema.mutation === null) fail('a mutation for a schema that has none');
+      root = schema.mutation;
+      prefix = 'mutation ';
+    } else fail('not a pql query');
+    const writer = new Writer(schema, pql.subarray(8, unitsEnd), pql.subarray(unitsEnd), keys, options?.handlers);
+    writer.out.push(prefix);
+    writer.set(root, 0, unitCount, 0);
+    if (writer.key !== keys.length) fail('more keys than fields');
+    return writer.out.join('');
+  } catch (e) {
+    if (e instanceof PqlTextError) throw e;
+    throw new PqlTextError(`${MALFORMED}: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+  }
+}

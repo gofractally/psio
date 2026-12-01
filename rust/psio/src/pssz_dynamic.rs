@@ -90,6 +90,7 @@ use std::collections::{HashMap, HashSet};
 
 mod compare;
 pub mod json;
+pub mod transcode;
 mod key;
 pub use compare::{
     argument_list, equivalent, equivalent_func, equivalent_interface, equivalent_schema,

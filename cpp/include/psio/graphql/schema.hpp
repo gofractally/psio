@@ -68,6 +68,11 @@
 #include <variant>
 #include <vector>
 
+namespace psio
+{
+   struct pssz;  // (pssz.hpp)
+}
+
 namespace psio::graphql
 {
    inline constexpr std::uint32_t nil = 0xFFFFFFFFu;
@@ -389,6 +394,24 @@ namespace psio::graphql
       std::string_view key{};
    };
 
+   // A stored value as a source: the bytes of a T in format Fmt (a table
+   // row), which nobody has looked at. A resolver returns it — or an
+   // optional, a range, a connection of it — where it would return a T or a
+   // psio::view of one; the field is published as a T.
+   //
+   // It differs from the view in when the bytes are examined. A psio::view
+   // of a record compares the record's header where it is constructed, in
+   // the resolver, and fails there (psio::codec_abort) on bytes that are
+   // not a frame; `stored` holds the bytes until a query reads them. The
+   // pql service (pql.hpp "Stored rows") then refuses the query when they
+   // are not a T, and reads nothing outside them; the text engine reads
+   // them through the view.
+   template <typename T, typename Fmt = ::psio::pssz>
+   struct stored
+   {
+      std::span<const char> bytes;
+   };
+
    namespace detail
    {
       namespace ji = ::psio::detail::json_impl;
@@ -408,6 +431,11 @@ namespace psio::graphql
       struct logical<buffer<T, F, St>>
       {
          using type = T;
+      };
+      // (What a view of the same bytes is.)
+      template <typename T, typename F>
+      struct logical<stored<T, F>> : logical<view<T, F, storage::const_borrow>>
+      {
       };
       // std::reference_wrapper<T> is a T that is not copied (a row source
       // over values in memory yields these).
@@ -462,6 +490,16 @@ namespace psio::graphql
       inline constexpr bool is_buffer_v = false;
       template <typename T, typename F, storage St>
       inline constexpr bool is_buffer_v<buffer<T, F, St>> = true;
+      template <typename S>
+      inline constexpr bool is_stored_v = false;
+      template <typename T, typename F>
+      inline constexpr bool is_stored_v<stored<T, F>> = true;
+      // The view of a stored value's bytes.
+      template <typename T, typename F>
+      view<T, F, storage::const_borrow> as_view(const stored<T, F>& s)
+      {
+         return view<T, F, storage::const_borrow>{s.bytes};
+      }
 
       // ── Shapes ───────────────────────────────────────────────────────────
       template <typename T>
@@ -653,6 +691,12 @@ namespace psio::graphql
             else
                compose_name<element_source_t<L>>(out);
             out.add("List");
+         }
+         else if constexpr (shape_of<L>() == shape::result)
+         {
+            // A value or an error is nullable, and named as an optional is.
+            out.add("Optional");
+            compose_name<std::remove_cvref_t<decltype(*std::declval<const L&>())>>(out);
          }
          else
             out.add(named_type_name<L>());

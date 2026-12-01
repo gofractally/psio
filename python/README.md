@@ -1095,6 +1095,47 @@ Custom types are served by a handler registry, as in JavaScript and Rust:
 require_handlers=False)`; `nested_bytes="opaque"` reads every nested value
 as its bytes.
 
+## A pql client (GraphQL over PSSZ)
+
+`psio.pql` is the client side of pql, the binary form of a GraphQL query
+(the Rust reference is `rust/psio/src/graphql`): query text is compiled
+against the schema a service publishes, and its PSSZ answer is written as the
+standard GraphQL JSON response.
+
+```text
+schema = psio.pql.load_schema(schema_bytes)                 # what the service publishes
+query = psio.pql.compile_query(schema, text, variables={"id": 5}, handlers=None)
+answer = send(query.request)                                # the signature (u64) and the pql bytes
+text = psio.pql.read_answer(schema, query, answer)          # '{"data":{...}}', keys in query order
+
+client = psio.pql.PqlClient(post)                           # post("schema", b"") / post("query", body) -> bytes
+text = client.graphql("{ item(id: 3) { id name } }")
+```
+
+`psio.pql.parse_graphql(text)` is the parser alone. A query that does not
+compile is a `PqlCompileError` (`message`, `line`, `column`), an answer that
+cannot be read a `PqlAnswerError`; both are `PsioError`s. Custom scalars take
+the `handlers` of the schema-driven codec. An introspection query
+(`psio.pql.is_introspection(text)`) is answered from the schema, by
+`psio.pql.introspect(schema, text)` and by the client, without asking the
+service. `psio.pql.to_sdl(schema)` is the schema in GraphQL's schema
+definition language, and `psio.pql.to_graphql(schema, query)` the GraphQL
+text of a compiled query (compiling it gives the same bytes). Subscriptions
+and the service side are not here.
+`tests/test_pql.py` replays `conformance/pql` and the Rust and C++ fixtures
+byte for byte.
+
+`read_answer` writes the response data with a `psio.PsszJsonTranscoder`, which
+the query holds: `psio.PsszJsonTranscoder(schema.type(...), "ijson")` reads a
+type once, and its `to_json(data)` then writes JSON / I-JSON text straight
+from PSSZ bytes, with no value tree in between. The text and the bytes it
+refuses are those of `SchemaType.pssz_to_json`; what it does not write
+itself (maps, bit types, nested values, capped records, ...) it gives to that
+codec, node by node (`.nodes` counts both). `tests/test_transcode.py` holds
+the two against each other, and `bench/bench_pql_transcode.py` times them
+(about 3x to 4x on the recorded answers; less where a handler's own text takes
+the time).
+
 ## Errors
 
 Every entry point raises a `psio.PsioError` subclass and nothing else for bad

@@ -372,7 +372,7 @@ namespace psio::graphql
       {
          using U = std::remove_cv_t<S>;
          using L = logical_t<U>;
-         if constexpr (is_buffer_v<U>)
+         if constexpr (is_buffer_v<U> || is_stored_v<U>)
          {
             auto v = as_view(s);
             return write_id(e, v, f);
@@ -494,7 +494,7 @@ namespace psio::graphql
       {
          using U = std::remove_cv_t<S>;
          using L = logical_t<U>;
-         if constexpr (is_buffer_v<U>)
+         if constexpr (is_buffer_v<U> || is_stored_v<U>)
          {
             auto v = as_view(s);
             return write(e, v, f, set);

@@ -221,3 +221,34 @@ pub fn interface(args: TokenStream, item: TokenStream) -> TokenStream {
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
+
+mod graphql_macro;
+
+/// The fields of a struct as a GraphQL object type (`psio::graphql`):
+/// `#[graphql(skip)]`, `#[graphql(name = "..")]`, `#[graphql(complex)]`.
+#[proc_macro_derive(GraphqlObject, attributes(graphql, pql))]
+pub fn derive_graphql_object(input: TokenStream) -> TokenStream {
+    graphql_macro::derive(syn::parse_macro_input!(input as syn::DeriveInput))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// The `&self` methods of an inherent `impl` block as GraphQL fields with
+/// arguments (`psio::graphql`). `#[psio::graphql_object]`: the block is the
+/// whole object type; `#[psio::graphql_object(complex)]`: it adds methods to
+/// a type that derives `GraphqlObject` with `#[graphql(complex)]`.
+#[proc_macro_attribute]
+pub fn graphql_object(args: TokenStream, item: TokenStream) -> TokenStream {
+    graphql_macro::object(args.into(), syn::parse_macro_input!(item as syn::ItemImpl))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// An enum of object types as a GraphQL union (`psio::graphql`): each
+/// variant holds one object type.
+#[proc_macro_derive(GraphqlUnion, attributes(graphql, pql))]
+pub fn derive_graphql_union(input: TokenStream) -> TokenStream {
+    graphql_macro::derive_union(syn::parse_macro_input!(input as syn::DeriveInput))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}

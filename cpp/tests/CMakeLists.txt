@@ -1257,6 +1257,34 @@ set_tests_properties(psio_spec_ssz_tests PROPERTIES
 # target's PUBLIC interface.
 psio_add_test(psio_psch_tests psch_tests.cpp)
 
+# schema_flat — prototype flat, read-in-place encoding of the Schema IR.
+psio_add_test(psio_schema_flat_tests schema_flat_tests.cpp)
+
+# pql: a compiled GraphQL query answered in PSSZ; the protocol the Rust
+# library speaks (fixtures shared with rust/psio/tests).
+psio_add_test(psio_graphql_pql_tests graphql_pql_tests.cpp)
+target_compile_definitions(psio_graphql_pql_tests PRIVATE
+   PSIO_PQL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../../rust/psio/tests/fixtures")
+
+# What a pql request must not be able to do: argument values outside their
+# type, answers over the limit, a mutation run in part.
+psio_add_test(psio_graphql_pql_hardening_tests graphql_pql_hardening_tests.cpp)
+
+# The pql client: text compiled against a published schema's bytes, checked
+# against the recorded conformance corpora.
+psio_add_test(psio_graphql_pql_client_tests graphql_pql_client_tests.cpp)
+target_compile_definitions(psio_graphql_pql_client_tests PRIVATE
+   PSIO_PQL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../../rust/psio/tests/fixtures"
+   PSIO_PQL_CONFORMANCE="${CMAKE_CURRENT_SOURCE_DIR}/../../conformance/pql")
+
+# PSSZ bytes straight to JSON text (pssz_transcode.hpp), against the
+# schema-driven codec: over the shared PSSZ vectors and the pql corpora.
+psio_add_test(psio_pssz_transcode_tests pssz_transcode_tests.cpp)
+target_compile_definitions(psio_pssz_transcode_tests PRIVATE
+   PSIO_PSSZ_VECTORS="${PSIO_PSSZ_VECTORS}"
+   PSIO_PQL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../../rust/psio/tests/fixtures"
+   PSIO_PQL_CONFORMANCE="${CMAKE_CURRENT_SOURCE_DIR}/../../conformance/pql")
+
 psio_add_test(psio_wit_owned_tests wit_owned_tests.cpp)
 
 # psio::key: tuples, composite-key helpers (key_prefix / key_prefix_upper_bound),

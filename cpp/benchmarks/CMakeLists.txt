@@ -254,6 +254,29 @@ target_link_libraries(psio_bench_psch PRIVATE psio)
 target_compile_features(psio_bench_psch PRIVATE cxx_std_23)
 target_compile_options(psio_bench_psch PRIVATE -O3 -DNDEBUG)
 
+# schema_flat prototype: size and bytes-to-answer time against the IR as PSSZ.
+add_executable(psio_bench_schema_flat bench_schema_flat.cpp)
+target_link_libraries(psio_bench_schema_flat PRIVATE psio)
+target_compile_features(psio_bench_schema_flat PRIVATE cxx_std_23)
+target_compile_options(psio_bench_schema_flat PRIVATE -O3 -DNDEBUG)
+
+# A pql answer to GraphQL JSON: the schema-driven codec against the transcoder
+# prepared once per query (pssz_transcode.hpp), on recorded answers.
+add_executable(psio_bench_pql_transcode bench_pql_transcode.cpp)
+target_link_libraries(psio_bench_pql_transcode PRIVATE psio)
+target_compile_features(psio_bench_pql_transcode PRIVATE cxx_std_23)
+target_compile_options(psio_bench_pql_transcode PRIVATE -O3 -DNDEBUG)
+target_compile_definitions(psio_bench_pql_transcode PRIVATE
+   PSIO_PQL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../../rust/psio/tests/fixtures"
+   PSIO_PQL_CONFORMANCE="${CMAKE_CURRENT_SOURCE_DIR}/../../conformance/pql")
+
+# A pql answer from stored rows: decoded first, against answered from as
+# they are (psio::graphql::stored, pql.hpp "Stored rows").
+add_executable(psio_bench_pql_views bench_pql_views.cpp)
+target_link_libraries(psio_bench_pql_views PRIVATE psio)
+target_compile_features(psio_bench_pql_views PRIVATE cxx_std_23)
+target_compile_options(psio_bench_pql_views PRIVATE -O2 -DNDEBUG)
+
 # Typed JSON / I-JSON text: decode per syntax layer (hand-written lexer,
 # simdjson on-demand) and encode, on five shapes. The header of the source
 # says how the "before" numbers are produced from the previous commit.

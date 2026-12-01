@@ -1,0 +1,107 @@
+[
+  {
+    "graphql": "{\n  item(id: 3) {\n    id\n    name\n    color\n    tags\n    weight\n    ratio\n    big\n    neg\n    note\n  }\n}",
+    "name": "scalars and flatten",
+    "request": "2ccfb4182b0dc9bb700100000c000000003009000380000001000200030004000500060007000900"
+  },
+  {
+    "graphql": "{\n  item(id: 4) {\n    id\n    note\n  }\n}",
+    "name": "a pruned trailing null",
+    "request": "12da72fa7fa30178700100000500000000300200048000000900"
+  },
+  {
+    "graphql": "{\n  item(id: 400) {\n    id\n  }\n}",
+    "name": "a null object",
+    "request": "061e80d8123b5c8470010000050004000030010000810000000090010000"
+  },
+  {
+    "graphql": "{\n  a: item(id: 1) {\n    n: name\n  }\n  b: item(id: 2) {\n    name\n    id\n  }\n}",
+    "name": "aliases and a repeated field",
+    "request": "e8e861630a6a886a7001000009000000003001000180010000300200028001000000"
+  },
+  {
+    "graphql": "{\n  items(filter: {min: 1, tags: [], color: \"RED\"}) {\n    id\n    color\n  }\n}",
+    "name": "an input object and an enum",
+    "request": "9a2199712416742c700100000600130001300200008100000000020011000c000000010000000c0000000c00000000"
+  },
+  {
+    "graphql": "{\n  items(filter: {min: 4, tags: [\"t0\", \"t1\"], color: null}) {\n    id\n    tags\n  }\n}",
+    "name": "a list in an input object",
+    "request": "a0ad8e5553ed64937001000006001a000130020000810000000003001800080000000400000008000000080000000a00000074307431"
+  },
+  {
+    "graphql": "{\n  a: scale(by: 1.5)\n  b: scale(by: 2, color: \"GREEN\")\n}",
+    "name": "floats and an optional enum",
+    "request": "576f9c4d55487a2f700100000800110006200081000006200001080000851000000000000000f83f000000000000004001"
+  },
+  {
+    "graphql": "{\n  big(n: \"18446744073709551615\", m: \"-9007199254740993\")\n}",
+    "name": "wide integers",
+    "request": "4e6146039ba7a076700100000500100007200001000000850800ffffffffffffffffffffffffffffdfff"
+  },
+  {
+    "graphql": "{\n  big(n: 7, m: 255)\n}",
+    "name": "small integers in the unit",
+    "request": "4e6146039ba7a076700100000300000007200700ff84"
+  },
+  {
+    "graphql": "{\n  __typename\n  search(text: \"x\") {\n    ... on Item {\n      __typename\n      id\n    }\n    ... on Shop {\n      __typename\n      title\n      items {\n        id\n        __typename\n      }\n    }\n  }\n}",
+    "name": "a union and __typename",
+    "request": "8dadb1e1a07c2b6a7001000011000300ff0f02300c000081000000400200ff0f000001400600ff0f0000011002000000ff0f010078"
+  },
+  {
+    "graphql": "{\n  search(text: \"y\") {\n    ... on Shop {\n      title\n    }\n  }\n}",
+    "name": "a union member nothing is selected on",
+    "request": "d149a5ebad3a59cb70010000070003000230030000810000014001000000010079"
+  },
+  {
+    "graphql": "{\n  search(text: \"z\") {\n    ... on Item {\n      __typename\n      id\n      name\n    }\n    ... on Shop {\n      __typename\n    }\n  }\n}",
+    "name": "fragments on a union and its member",
+    "request": "336adc85f92daf09700100000c000300023008000081000000400300ff0f0000010001400100ff0f01007a"
+  },
+  {
+    "graphql": "{\n  page(first: 2) {\n    edges {\n      cursor\n      node {\n        id\n      }\n    }\n    nodes {\n      name\n    }\n    pageInfo {\n      hasNextPage\n      endCursor\n    }\n  }\n}",
+    "name": "a connection",
+    "request": "e7d3e08356ad3c40700100001000000003300d0002800010040001000010010000000210010001000110020001000300"
+  },
+  {
+    "graphql": "{\n  page(first: 0) {\n    nodes {\n      id\n    }\n    pageInfo {\n      startCursor\n      endCursor\n    }\n  }\n}",
+    "name": "an empty page",
+    "request": "c75a67ccf70f4cc1700100000a0000000330070000800210010000000110020002000300"
+  },
+  {
+    "graphql": "{\n  ok: maybe(fail: false) {\n    id\n  }\n  bad: maybe(fail: true) {\n    id\n  }\n  matrix {\n    id\n  }\n}",
+    "name": "field errors with paths",
+    "request": "f1029e1a505fcedd700100000d00020004300100008100000000043001000081010000000510010000000001"
+  },
+  {
+    "graphql": "{\n  item(id: 5) {\n    id\n    note\n  }\n  scale(by: 2.5)\n}",
+    "name": "variables, defaults and directives",
+    "request": "04edddf41cfe14747001000008000800003002000580000009000620008100000000000000000440"
+  },
+  {
+    "graphql": "{\n  items(filter: {min: 2, tags: [], color: \"GREEN\"}) {\n    id\n  }\n}",
+    "name": "a variable for an input object",
+    "request": "65447774a1396bfc70010000050013000130010000810000000011000c000000020000000c0000000c00000001"
+  },
+  {
+    "graphql": "{\n  a: page(first: null) {\n    nodes {\n      id\n    }\n  }\n  b: scale(by: 3, color: null)\n}",
+    "name": "a null argument",
+    "request": "952223b4e9c60c11700100000a00080003300300008202100100000006200001000000860000000000000840"
+  },
+  {
+    "graphql": "mutation {\n  a: bump(by: 2)\n  b: bump(by: 3)\n}",
+    "name": "a mutation",
+    "request": "4549b19b0442214370010100040000000020028000200380"
+  },
+  {
+    "graphql": "{\n  count\n}",
+    "name": "a query after it",
+    "request": "235dbdf894592ac270010000010000000800"
+  },
+  {
+    "graphql": "{\n  item(id: 7) {\n    id\n    name\n    color\n  }\n}",
+    "name": "an inline fragment and a merged field",
+    "request": "875dba4487bac1647001000006000000003003000780000001000200"
+  }
+]

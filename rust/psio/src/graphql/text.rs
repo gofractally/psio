@@ -1,0 +1,566 @@
+//! A schema and a compiled query, back as text.
+//!
+//! Both are client-side and need nothing but a [`GqlSchema`]:
+//!
+//! * [`to_graphql`] writes the GraphQL text of a compiled [`Query`]: the
+//!   slots of its pql become field names again, its response keys become
+//!   aliases, and its argument values become literals. Compiling that text
+//!   gives the same pql and the same keys, so a query that was stored or
+//!   sent as bytes can be shown, logged or edited.
+//! * [`to_sdl`] writes the schema in GraphQL's schema definition language.
+//!
+//! Neither panics on any input: pql and keys may come from anywhere, so
+//! every unit, heap offset and schema index is checked, and nesting is
+//! bounded.
+
+use super::compile::Query;
+use super::exec::{ARGS, ON, SET, TYPENAME};
+use super::schema::{Field, FieldType, GqlSchema};
+use crate::pssz::dynamic::json::{pssz_to_json, pssz_to_json_with, CustomHandlers};
+use crate::pssz::Pssz;
+use crate::pssz_schema_ir::AnyValue;
+use crate::IJson;
+
+/// The scalars GraphQL itself defines: a schema uses them without declaring them.
+pub(super) const BUILT_IN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
+
+/// What stands for a type index that is not in the schema. A schema built by
+/// [`schema_of`](super::schema_of) has none; one decoded from bytes might.
+pub(super) const INVALID_TYPE: &str = "__Invalid";
+
+/// The deepest nesting of selection sets and type conditions [`to_graphql`]
+/// follows. The compiler nests selection sets 33 deep at most, each possibly
+/// under a type condition; garbled pql can claim more (a few units per
+/// level), and the walk is recursive, so it stops here.
+const MAX_NESTING: usize = 72;
+
+/// `[_A-Za-z][_0-9A-Za-z]*`
+fn is_name(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    matches!(bytes.next(), Some(b) if b == b'_' || b.is_ascii_alphabetic())
+        && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+pub(super) fn object_name(schema: &GqlSchema, index: u32) -> &str {
+    schema.objects.get(index as usize).map_or(INVALID_TYPE, |object| object.name.as_str())
+}
+
+pub(super) fn union_name(schema: &GqlSchema, index: u32) -> &str {
+    schema.unions.get(index as usize).map_or(INVALID_TYPE, |union| union.name.as_str())
+}
+
+/// The named type of an argument's GraphQL type: `String` of `[String!]`.
+pub(super) fn arg_named_type(type_name: &str) -> &str {
+    type_name.trim_matches(|c: char| matches!(c, '[' | ']' | '!') || c.is_whitespace())
+}
+
+/// The scalars of a schema that GraphQL does not define: the distinct leaf
+/// names of its fields and arguments, in the order they first appear.
+pub(super) fn custom_scalars(schema: &GqlSchema) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::new();
+    // Whether `name` is a scalar to declare that is not in `names` yet.
+    let is_new = |name: &str, names: &[&str]| {
+        !name.is_empty()
+            && !BUILT_IN_SCALARS.contains(&name)
+            && !names.contains(&name)
+            && !schema.objects.iter().any(|object| object.name == name)
+            && !schema.unions.iter().any(|union| union.name == name)
+    };
+    for field in schema.objects.iter().flat_map(|object| object.slots.iter().flatten()) {
+        // A loop, not recursion: a decoded schema may wrap a type any number of times.
+        let mut ty = &field.ty;
+        while let FieldType::Option(inner) | FieldType::List(inner) = ty {
+            ty = inner;
+        }
+        if let FieldType::Leaf { name, .. } = ty {
+            if is_new(name, &names) {
+                names.push(name);
+            }
+        }
+        for arg in &field.args {
+            let name = arg_named_type(&arg.type_name);
+            if is_new(name, &names) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+// ── SDL ─────────────────────────────────────────────────────────────────────
+
+/// A field's type as GraphQL writes it: non-null unless it is an `Option`,
+/// and the same for the elements of a list.
+fn sdl_type(schema: &GqlSchema, mut ty: &FieldType, out: &mut String) {
+    // The closers of the lists that are open, outermost first.
+    let mut closers: Vec<&str> = Vec::new();
+    let mut nullable = false;
+    loop {
+        let name = match ty {
+            FieldType::Option(inner) => {
+                nullable = true;
+                ty = inner;
+                continue;
+            }
+            FieldType::List(inner) => {
+                out.push('[');
+                closers.push(if nullable { "]" } else { "]!" });
+                nullable = false;
+                ty = inner;
+                continue;
+            }
+            FieldType::Leaf { name, .. } => name.as_str(),
+            FieldType::Object(index) => object_name(schema, *index),
+            FieldType::Union(index) => union_name(schema, *index),
+        };
+        out.push_str(name);
+        if !nullable {
+            out.push('!');
+        }
+        break;
+    }
+    for closer in closers.iter().rev() {
+        out.push_str(closer);
+    }
+}
+
+/// The schema in GraphQL's schema definition language.
+///
+/// In order: a `schema { .. }` block when the roots are not the types named
+/// `Query` and `Mutation`; a `scalar` for each leaf name GraphQL does not
+/// define, in order of first use; each object type in schema order with its
+/// fields in slot order (hidden slots are left out); each union. The text
+/// depends on the schema alone, so equal schemas give equal text.
+pub fn to_sdl(schema: &GqlSchema) -> String {
+    let mut out = String::new();
+    let query = object_name(schema, schema.query);
+    let mutation = schema.mutation.map(|index| object_name(schema, index));
+    // Without a `schema` block the roots are found by name, so one is needed
+    // when a root has another name, and when a type that is not the mutation
+    // root is named `Mutation`.
+    let by_name = query == "Query"
+        && match mutation {
+            Some(name) => name == "Mutation",
+            None => !schema.objects.iter().any(|object| object.name == "Mutation"),
+        };
+    if !by_name {
+        out.push_str("schema {\n  query: ");
+        out.push_str(query);
+        if let Some(mutation) = mutation {
+            out.push_str("\n  mutation: ");
+            out.push_str(mutation);
+        }
+        out.push_str("\n}\n\n");
+    }
+    for scalar in custom_scalars(schema) {
+        out.push_str("scalar ");
+        out.push_str(scalar);
+        out.push_str("\n\n");
+    }
+    for object in &schema.objects {
+        out.push_str("type ");
+        out.push_str(&object.name);
+        if object.slots.iter().flatten().next().is_none() {
+            // `type X {}` is not SDL; a type with no fields is written bare.
+            out.push_str("\n\n");
+            continue;
+        }
+        out.push_str(" {\n");
+        for field in object.slots.iter().flatten() {
+            out.push_str("  ");
+            out.push_str(&field.name);
+            if !field.args.is_empty() {
+                out.push('(');
+                for (i, arg) in field.args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&arg.name);
+                    out.push_str(": ");
+                    out.push_str(&arg.type_name);
+                    if !arg.optional {
+                        out.push('!');
+                    }
+                }
+                out.push(')');
+            }
+            out.push_str(": ");
+            sdl_type(schema, &field.ty, &mut out);
+            out.push('\n');
+        }
+        out.push_str("}\n\n");
+    }
+    for union in &schema.unions {
+        out.push_str("union ");
+        out.push_str(&union.name);
+        for (i, member) in union.members.iter().enumerate() {
+            out.push_str(if i == 0 { " = " } else { " | " });
+            out.push_str(object_name(schema, *member));
+        }
+        out.push_str("\n\n");
+    }
+    // One newline at the end, not two.
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    out
+}
+
+// ── pql to GraphQL ──────────────────────────────────────────────────────────
+
+/// JSON text as a GraphQL value. The two differ in one place: the names of
+/// an object's members are not quoted in GraphQL. Everything else (numbers,
+/// strings and their escapes, `true` / `false` / `null`, lists) is copied.
+///
+/// A scan with a stack, not a recursive parser: `json` is well formed (it
+/// comes from the PSSZ decoder), and if it somehow is not, the result is
+/// text the GraphQL parser refuses, not a panic here.
+fn graphql_value(json: &str, out: &mut String) -> Result<(), String> {
+    let malformed = || String::from("an argument value that is not JSON");
+    let bytes = json.as_bytes();
+    let mut in_object: Vec<bool> = Vec::new();
+    let mut key_next = false;
+    let mut at = 0;
+    while let Some(byte) = bytes.get(at) {
+        match byte {
+            b'"' => {
+                let start = at;
+                at += 1;
+                loop {
+                    match bytes.get(at) {
+                        None => return Err(malformed()),
+                        Some(b'\\') => at += 2,
+                        Some(b'"') => break,
+                        Some(_) => at += 1,
+                    }
+                }
+                at += 1;
+                let text = json.get(start..at).ok_or_else(malformed)?;
+                if key_next {
+                    let name = &text[1..text.len() - 1];
+                    if !is_name(name) {
+                        return Err(format!("an argument has a member named {text}, which GraphQL cannot write"));
+                    }
+                    out.push_str(name);
+                    key_next = false;
+                } else {
+                    out.push_str(text);
+                }
+            }
+            b'{' | b'[' => {
+                in_object.push(*byte == b'{');
+                key_next = *byte == b'{';
+                out.push(char::from(*byte));
+                at += 1;
+            }
+            b'}' | b']' => {
+                in_object.pop();
+                key_next = false;
+                out.push(char::from(*byte));
+                at += 1;
+            }
+            b',' => {
+                key_next = in_object.last() == Some(&true);
+                out.push_str(", ");
+                at += 1;
+            }
+            b':' => {
+                out.push_str(": ");
+                at += 1;
+            }
+            _ => {
+                // A number or a word: up to the next structural character.
+                let start = at;
+                while bytes.get(at).is_some_and(|b| !matches!(b, b'"' | b'{' | b'}' | b'[' | b']' | b',' | b':')) {
+                    at += 1;
+                }
+                out.push_str(json.get(start..at).ok_or_else(malformed)?.trim());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Composite {
+    Object(u32),
+    Union(u32),
+}
+
+fn composite_of(mut ty: &FieldType) -> Option<Composite> {
+    loop {
+        match ty {
+            FieldType::Leaf { .. } => return None,
+            FieldType::Object(index) => return Some(Composite::Object(*index)),
+            FieldType::Union(index) => return Some(Composite::Union(*index)),
+            FieldType::Option(inner) | FieldType::List(inner) => ty = inner,
+        }
+    }
+}
+
+const MALFORMED: &str = "malformed pql";
+
+struct Writer<'a> {
+    schema: &'a GqlSchema,
+    units: &'a [u8],
+    heap: &'a [u8],
+    keys: &'a [String],
+    key: usize,
+    handlers: Option<&'a CustomHandlers>,
+    out: String,
+}
+
+impl<'a> Writer<'a> {
+    /// The unit at `*at`, which must be inside the set that ends at `end`.
+    fn next(&self, at: &mut usize, end: usize) -> Result<u16, String> {
+        if *at >= end {
+            return Err(MALFORMED.into());
+        }
+        let bytes = self.units.get(2 * *at..2 * *at + 2).ok_or(MALFORMED)?;
+        *at += 1;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn indent(&mut self, depth: usize) {
+        for _ in 0..depth {
+            self.out.push_str("  ");
+        }
+    }
+
+    /// Writes the next response key as an alias, unless it is `name`.
+    fn alias(&mut self, name: &str) -> Result<(), String> {
+        let key = self.keys.get(self.key).ok_or("fewer keys than fields")?;
+        self.key += 1;
+        if key != name {
+            if !is_name(key) {
+                return Err(format!("the response key {key:?} is not a GraphQL name"));
+            }
+            self.out.push_str(key);
+            self.out.push_str(": ");
+        }
+        Ok(())
+    }
+
+    /// The selection set `[begin, end)` on an object type, as `{ ... }`.
+    fn set(&mut self, object: u32, begin: usize, end: usize, depth: usize) -> Result<(), String> {
+        if depth > MAX_NESTING {
+            return Err("selection sets nested too deeply".into());
+        }
+        if begin >= end {
+            return Err("an empty selection set".into());
+        }
+        let schema = self.schema;
+        let object = schema.objects.get(object as usize).ok_or(MALFORMED)?;
+        self.out.push_str("{\n");
+        let mut at = begin;
+        while at < end {
+            let unit = self.next(&mut at, end)?;
+            if unit & 0xC000 != 0 {
+                return Err(MALFORMED.into());
+            }
+            self.indent(depth + 1);
+            if unit & 0x0FFF == TYPENAME {
+                if unit & (SET | ARGS) != 0 {
+                    return Err(MALFORMED.into());
+                }
+                self.alias("__typename")?;
+                self.out.push_str("__typename\n");
+                continue;
+            }
+            let field = object.slots.get(usize::from(unit & 0x0FFF)).and_then(Option::as_ref).ok_or("no such field")?;
+            self.alias(&field.name)?;
+            self.out.push_str(&field.name);
+            let child = composite_of(&field.ty);
+            if child.is_some() != (unit & SET != 0) {
+                return Err("a selection set exactly where a field is an object".into());
+            }
+            let length = if unit & SET != 0 { usize::from(self.next(&mut at, end)?) } else { 0 };
+            if unit & ARGS != 0 {
+                self.arguments(field, &mut at, end)?;
+            } else if field.args.iter().any(|arg| !arg.optional) {
+                return Err("a required argument is missing".into());
+            }
+            if length > end - at {
+                return Err("a selection set longer than its parent".into());
+            }
+            match child {
+                Some(Composite::Object(index)) => {
+                    self.out.push(' ');
+                    self.set(index, at, at + length, depth + 1)?;
+                }
+                Some(Composite::Union(index)) => {
+                    self.out.push(' ');
+                    self.union(index, at, at + length, depth + 1)?;
+                }
+                None => (),
+            }
+            at += length;
+            self.out.push('\n');
+        }
+        self.indent(depth);
+        self.out.push('}');
+        Ok(())
+    }
+
+    /// The selection `[begin, end)` on a union: one `... on Member { ... }`
+    /// per block. The compiler copies what was selected on the union itself
+    /// (`__typename`) into every member, so writing each member's set in
+    /// full says the same thing.
+    fn union(&mut self, union: u32, begin: usize, end: usize, depth: usize) -> Result<(), String> {
+        if depth > MAX_NESTING {
+            return Err("selection sets nested too deeply".into());
+        }
+        if begin >= end {
+            return Err("an empty selection set".into());
+        }
+        let schema = self.schema;
+        let union = schema.unions.get(union as usize).ok_or(MALFORMED)?;
+        self.out.push_str("{\n");
+        let mut last: Option<usize> = None;
+        let mut at = begin;
+        while at < end {
+            let unit = self.next(&mut at, end)?;
+            let index = usize::from(unit & 0x0FFF);
+            if unit & 0xF000 != ON || last.is_some_and(|last| index <= last) {
+                return Err("a union needs one type condition per member, in order".into());
+            }
+            last = Some(index);
+            let member = *union.members.get(index).ok_or("no such member of the union")?;
+            let length = usize::from(self.next(&mut at, end)?);
+            if length > end - at {
+                return Err("a selection set longer than its parent".into());
+            }
+            self.indent(depth + 1);
+            self.out.push_str("... on ");
+            self.out.push_str(&schema.objects.get(member as usize).ok_or(MALFORMED)?.name);
+            self.out.push(' ');
+            self.set(member, at, at + length, depth + 1)?;
+            self.out.push('\n');
+            at += length;
+        }
+        self.indent(depth);
+        self.out.push('}');
+        Ok(())
+    }
+
+    /// The argument units at `*at`, as `(name: value, ...)`.
+    fn arguments(&mut self, field: &'a Field, at: &mut usize, end: usize) -> Result<(), String> {
+        let schema = self.schema;
+        let mut given = 0u32;
+        self.out.push('(');
+        loop {
+            let unit = self.next(at, end)?;
+            let index = (unit >> 10) & 31;
+            let arg = field.args.get(usize::from(index)).ok_or("no such argument")?;
+            if given & (1 << index) != 0 {
+                return Err("an argument given twice".into());
+            }
+            if given != 0 {
+                self.out.push_str(", ");
+            }
+            given |= 1 << index;
+            self.out.push_str(&arg.name);
+            self.out.push_str(": ");
+            match (unit >> 8) & 3 {
+                0 => {
+                    // The compiler puts a value in the unit only for an
+                    // integer type; for any other the text would not compile.
+                    let wire = schema.ir.wire(&arg.ty).map_err(|e| e.to_string())?;
+                    if !matches!(&wire.value, AnyValue::Int(int) if int.bits >= 8 && int.bits <= 64) {
+                        return Err("an immediate for an argument that is not an integer".into());
+                    }
+                    self.out.push_str(&(unit & 0xFF).to_string());
+                }
+                1 => {
+                    let offset = usize::from(self.next(at, end)?);
+                    self.heap_value(&arg.ty, offset)?;
+                }
+                2 if arg.optional => self.out.push_str("null"),
+                2 => return Err("null for an argument that is not optional".into()),
+                _ => return Err(MALFORMED.into()),
+            }
+            if unit & 0x8000 != 0 {
+                break;
+            }
+        }
+        if field.args.iter().enumerate().any(|(index, arg)| !arg.optional && given & (1 << index) == 0) {
+            return Err("a required argument is missing".into());
+        }
+        self.out.push(')');
+        Ok(())
+    }
+
+    /// The value at `offset` in the heap — the PSSZ of `ty`, after a u16
+    /// byte count unless the type has a fixed size — as a GraphQL literal.
+    fn heap_value(&mut self, ty: &crate::pssz_schema_ir::AnyType, offset: usize) -> Result<(), String> {
+        let outside = "an argument value outside the heap";
+        let schema = self.schema;
+        let layout = crate::pssz::dynamic::layout::<Pssz>(&schema.ir, ty).map_err(|e| e.to_string())?;
+        let bytes = if layout.fixed {
+            let end = offset.checked_add(layout.size).ok_or(outside)?;
+            self.heap.get(offset..end).ok_or(outside)?
+        } else {
+            let count = self.heap.get(offset..offset + 2).ok_or(outside)?;
+            let start = offset + 2;
+            self.heap.get(start..start + usize::from(u16::from_le_bytes([count[0], count[1]]))).ok_or(outside)?
+        };
+        let decoded = match self.handlers {
+            Some(handlers) => pssz_to_json_with::<IJson>(&schema.ir, ty, bytes, handlers),
+            None => pssz_to_json::<IJson>(&schema.ir, ty, bytes),
+        };
+        let (json, has_unknown) = decoded.map_err(|e| format!("an argument value that is not valid: {e}"))?;
+        if has_unknown {
+            // Fields the schema does not know cannot be written as text.
+            return Err("an argument value with fields its type does not have".into());
+        }
+        graphql_value(&json, &mut self.out)
+    }
+}
+
+/// The GraphQL text of a compiled query.
+///
+/// Compiling the result with [`Query::new`] against the same `schema` (and
+/// `handlers`, and no variables) gives the same `pql`, byte for byte, and
+/// the same `keys`, for any `query` the compiler produced. A response key is
+/// written as an alias only where it differs from the field's name; a
+/// mutation starts with `mutation`; what is selected on a union is written
+/// as `... on Member { ... }` for each member; an argument value in the heap
+/// is decoded with the schema and written as a literal.
+///
+/// Fragments, variables and directives are not recovered: the compiler
+/// resolved them, and pql does not hold them.
+///
+/// `query.pql` and `query.keys` need not come from the compiler: anything
+/// that is not a well-formed query against `schema` is an `Err`.
+pub fn to_graphql(schema: &GqlSchema, query: &Query, handlers: Option<&CustomHandlers>) -> Result<String, String> {
+    let pql = query.pql.as_slice();
+    if pql.len() < 8 || pql[0] != b'p' || pql[1] != 1 || pql[3] != 0 {
+        return Err("not a pql query".into());
+    }
+    let unit_count = usize::from(u16::from_le_bytes([pql[4], pql[5]]));
+    let heap_bytes = usize::from(u16::from_le_bytes([pql[6], pql[7]]));
+    let units_end = 8 + 2 * unit_count;
+    if pql.len() != units_end + heap_bytes {
+        return Err("the size does not match the header".into());
+    }
+    let (root, prefix) = match (pql[2], schema.mutation) {
+        (0, _) => (schema.query, ""),
+        (1, Some(mutation)) => (mutation, "mutation "),
+        (1, None) => return Err("a mutation for a schema that has none".into()),
+        _ => return Err("not a pql query".into()),
+    };
+    let mut writer = Writer {
+        schema,
+        units: &pql[8..units_end],
+        heap: &pql[units_end..],
+        keys: &query.keys,
+        key: 0,
+        handlers,
+        out: String::from(prefix),
+    };
+    writer.set(root, 0, unit_count, 0)?;
+    if writer.key != query.keys.len() {
+        return Err("more keys than fields".into());
+    }
+    Ok(writer.out)
+}

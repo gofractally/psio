@@ -91,6 +91,13 @@ macro_rules! async_graphql_scalar {
             }
         }
     };
+    // `pql` at the end also makes it the same scalar for a query sent as pql
+    // (`psio::graphql`): the type's PSSZ on the wire, this name in the
+    // schema. The type must then have a PSSZ encoding.
+    ($ty:ty, $name:literal, pql) => {
+        $crate::async_graphql_scalar!($ty, $name);
+        $crate::graphql_scalar!($ty as $name);
+    };
 }
 
 fn unit_name<U: Unit>(prefix: &str, ratio_prefix: &str) -> String {
