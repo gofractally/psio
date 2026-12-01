@@ -512,6 +512,33 @@ template <std::size_t W> class Codec
    // Option, and so selects that list's offset-table width. Set around the
    // member's call by encode_members / decode_members, taken by the callee.
    mutable std::optional<std::uint64_t> position_count;
+   // layout()'s own stack: one frame per fixed-layout record or array whose
+   // layout waits for a member's. A member of the codec so that the storage
+   // is reused; a call uses the frames above those it found.
+   struct LayoutFrame
+   {
+      const std::vector<schema_types::Member> *members;  // a record's
+      const schema_types::Array *array;                  // or an array
+      std::size_t next;                                  // the member to lay out next
+      Layout total;                                      // the record so far
+      std::size_t n;                                     // the depth of the node
+   };
+   mutable std::vector<LayoutFrame> layout_frames;
+
+   // Restores `path` (the types a walk is inside of) to the length it had,
+   // however the walk is left.
+   struct PathFloor
+   {
+      std::vector<const schema_types::AnyType *> &path;
+      std::size_t size;
+      ~PathFloor() { path.resize(size); }
+      PathFloor(std::vector<const schema_types::AnyType *> &path, std::size_t size)
+          : path(path), size(size)
+      {
+      }
+      PathFloor(const PathFloor &) = delete;
+      PathFloor &operator=(const PathFloor &) = delete;
+   };
 
    static Bound bound_add(Bound a, Bound b)
    {
@@ -575,259 +602,402 @@ template <std::size_t W> class Codec
    codec_status fixed_payload(const schema_types::AnyType &input, bool &out,
                               std::vector<const schema_types::AnyType *> &active) const
    {
-      const schema_types::AnyType *type;
-      PSIO_PSSZ_IR_TRY(resolve(input, type));
-      out = false;
-      if (std::find(active.begin(), active.end(), type) != active.end())
-         return codec_ok();
-      active.push_back(type);
-      auto status = std::visit(
-          [&](const auto &t) -> codec_status
-          {
-             using T = std::decay_t<decltype(t)>;
-             if constexpr (std::is_same_v<T, schema_types::Int> ||
-                           std::is_same_v<T, schema_types::Float>)
-                out = true;
-             else if constexpr (std::is_same_v<T, schema_types::Array>)
-             {
-                const schema_types::AnyType *child;
-                PSIO_PSSZ_IR_TRY(inner(t.type, child));
-                return fixed_payload(*child, out, active);
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Custom>)
-             {
-                if (t.id == "bool" || t.id == "char" || t.id == "bitvector")
-                   out = true;
-                else if (byte_adapter_id(t.id))
-                {
-                   const schema_types::AnyType *child;
-                   PSIO_PSSZ_IR_TRY(inner(t.type, child));
-                   if (std::holds_alternative<schema_types::Array>(child->value))
-                      return fixed_payload(*child, out, active);
-                }
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Struct> ||
-                                std::is_same_v<T, schema_types::Object>)
-             {
-                if constexpr (std::is_same_v<T, schema_types::Object>)
-                   if (!dwnc(t.attributes))
+      // The walk keeps its own stack (the native stack does not grow with
+      // the nesting of the type): one frame per node whose answer waits for
+      // a node beneath it. `active` holds the types of those nodes.
+      struct Frame
+      {
+         // A record: its members, the next one, and whether all so far are
+         // fixed payloads. Null: the node is whatever the node beneath it is.
+         const std::vector<schema_types::Member> *members;
+         std::size_t next;
+         bool all;
+      };
+      std::vector<Frame> frames;
+      PathFloor floor{active, active.size()};
+      const schema_types::AnyType *at = &input;
+      bool result = false;
+      while (true)
+      {
+         if (at)
+         {
+            const schema_types::AnyType *type;
+            PSIO_PSSZ_IR_TRY(resolve(*at, type));
+            at = nullptr;
+            result = false;
+            if (std::find(active.begin(), active.end(), type) == active.end())
+            {
+               // `below`: the node is what that one is.
+               const schema_types::AnyType *below = nullptr;
+               const std::vector<schema_types::Member> *members = nullptr;
+               PSIO_PSSZ_IR_TRY(std::visit(
+                   [&](const auto &t) -> codec_status
+                   {
+                      using T = std::decay_t<decltype(t)>;
+                      if constexpr (std::is_same_v<T, schema_types::Int> ||
+                                    std::is_same_v<T, schema_types::Float>)
+                         result = true;
+                      else if constexpr (std::is_same_v<T, schema_types::Array>)
+                         PSIO_PSSZ_IR_TRY(inner(t.type, below));
+                      else if constexpr (std::is_same_v<T, schema_types::Custom>)
+                      {
+                         if (t.id == "bool" || t.id == "char" || t.id == "bitvector")
+                            result = true;
+                         else if (byte_adapter_id(t.id))
+                         {
+                            const schema_types::AnyType *child;
+                            PSIO_PSSZ_IR_TRY(inner(t.type, child));
+                            if (std::holds_alternative<schema_types::Array>(child->value))
+                               below = child;
+                         }
+                      }
+                      else if constexpr (std::is_same_v<T, schema_types::Struct> ||
+                                         std::is_same_v<T, schema_types::Object>)
+                      {
+                         if constexpr (std::is_same_v<T, schema_types::Object>)
+                            if (!dwnc(t.attributes))
+                               return codec_ok();
+                         members = &t.members;
+                      }
                       return codec_ok();
-                out = true;
-                for (const auto &member : t.members)
-                {
-                   const schema_types::AnyType *child;
-                   PSIO_PSSZ_IR_TRY(inner(member.type, child));
-                   bool fixed;
-                   PSIO_PSSZ_IR_TRY(fixed_payload(*child, fixed, active));
-                   out = out && fixed;
-                }
-             }
-             return codec_ok();
-          },
-          type->value);
-      active.pop_back();
-      return status;
+                   },
+                   type->value));
+               if (below || members)
+               {
+                  active.push_back(type);
+                  frames.push_back({members, 0, true});
+                  at = below;
+               }
+            }
+            if (at)
+               continue;
+         }
+         // `result` is the answer of a finished node (or a record's frame
+         // was pushed just now): the node above goes on.
+         while (true)
+         {
+            if (frames.empty())
+            {
+               out = result;
+               return codec_ok();
+            }
+            Frame &frame = frames.back();
+            if (frame.members)
+            {
+               if (frame.next > 0)
+                  frame.all = frame.all && result;
+               if (frame.next < frame.members->size())
+               {
+                  PSIO_PSSZ_IR_TRY(inner((*frame.members)[frame.next++].type, at));
+                  break;
+               }
+               result = frame.all;
+            }
+            frames.pop_back();
+            active.pop_back();
+         }
+      }
    }
    // The bound max_size.hpp infers: max_field_with_annots<T>(annots) when
    // `reserve_cap` (a child reserves its declared cap in full), max_bare<T>()
    // for the type's own width. `annotation` is the member's lengthBound; it
    // reaches a string or list through Option. A recursive type is unbounded.
+   //
+   // The walk keeps its own stack on the heap: the native stack does not grow
+   // with the nesting of the type (a service has a few KB of it).
    codec_status bound_of(const schema_types::AnyType &input, const LengthBound *annotation,
                          bool reserve_cap, Bound &out,
                          std::vector<const schema_types::AnyType *> &active) const
    {
-      const schema_types::AnyType *type;
-      bool boxed = false;
-      PSIO_PSSZ_IR_TRY(resolve(input, type, &boxed));
-      out.reset();
-      // A boxed value has no inferred bound (max_size.hpp has none for Box).
-      if (boxed)
-         return codec_ok();
-      if (std::find(active.begin(), active.end(), type) != active.end())
-         return codec_ok();
-      if (reserve_cap)
+      // One frame per node whose bound waits for the bound of a node
+      // beneath it; `active` holds the types of those nodes.
+      struct Frame
       {
-         std::optional<std::uint64_t> cap;
-         PSIO_PSSZ_IR_TRY(cap_of(*type, cap));
-         if (cap)
+         enum class Kind : std::uint8_t
          {
-            if (*cap <= std::numeric_limits<std::size_t>::max())
-               out = static_cast<std::size_t>(*cap);
-            return codec_ok();
+            option,    // the payload, and one selector byte
+            elements,  // `count` elements
+            record,    // Struct / Object: `members`
+            tuple,     // Tuple: `elements`
+            variant,   // Variant: `members`
+         };
+         Kind kind;
+         const std::vector<schema_types::Member> *members = nullptr;
+         const std::vector<schema_types::Box<schema_types::AnyType>> *elements = nullptr;
+         std::size_t next = 0;     // the member to bound next
+         std::uint64_t count = 0;  // elements: how many; record / tuple: slots
+         Bound total = 0;          // record / tuple: the sum; variant: the widest
+         // The resolved type of the child being bounded.
+         const schema_types::AnyType *child = nullptr;
+      };
+      std::vector<Frame> frames;
+      PathFloor floor{active, active.size()};
+      // The node to bound next, with the lengthBound that reaches it.
+      const schema_types::AnyType *at = &input;
+      std::optional<LengthBound> reaching;
+      if (annotation)
+         reaching = *annotation;
+      bool reserve = reserve_cap;
+      Bound result;
+      auto fixed_child = [&](const schema_types::AnyType &child, bool &fixed) -> codec_status
+      {
+         std::vector<const schema_types::AnyType *> fresh;
+         return fixed_payload(child, fixed, fresh);
+      };
+      while (true)
+      {
+         if (at)
+         {
+            const schema_types::AnyType *type;
+            bool boxed = false;
+            PSIO_PSSZ_IR_TRY(resolve(*at, type, &boxed));
+            at = nullptr;
+            result.reset();
+            // A boxed value has no inferred bound (max_size.hpp has none for
+            // Box); neither has a recursive type.
+            bool done = boxed || std::find(active.begin(), active.end(), type) != active.end();
+            if (!done && reserve)
+            {
+               std::optional<std::uint64_t> cap;
+               PSIO_PSSZ_IR_TRY(cap_of(*type, cap));
+               if (cap)
+               {
+                  if (*cap <= std::numeric_limits<std::size_t>::max())
+                     result = static_cast<std::size_t>(*cap);
+                  done = true;
+               }
+            }
+            if (!done)
+            {
+               // The node either has its bound now (`result`), or waits for
+               // a node beneath it (`wait`, and `at` unless it is a record,
+               // tuple or variant, which take their members one by one).
+               std::optional<Frame> wait;
+               // N elements, each its reserved payload, and the offset table
+               // when they are not inline fixed payloads.
+               auto elements = [&](const schema_types::Box<schema_types::AnyType> &box,
+                                   std::uint64_t count) -> codec_status
+               {
+                  if (count == 0)
+                  {
+                     result = 0;
+                     return codec_ok();
+                  }
+                  Frame frame{Frame::Kind::elements};
+                  PSIO_PSSZ_IR_TRY(inner(box, frame.child));
+                  frame.count = count;
+                  wait = frame;
+                  // (the unresolved type: a box on the way must be seen)
+                  at = box.get();
+                  reaching.reset();
+                  return codec_ok();
+               };
+               auto sequence = [&](const schema_types::AnyType &container) -> codec_status
+               {
+                  if (auto list = std::get_if<schema_types::List>(&container.value))
+                  {
+                     if (reaching && reaching->count())
+                        return elements(list->type, *reaching->count());
+                     return codec_ok();
+                  }
+                  if (auto list = std::get_if<schema_types::BoundedList>(&container.value))
+                     return elements(list->type, list->maxCount);
+                  if (auto array = std::get_if<schema_types::Array>(&container.value))
+                     return elements(array->type, array->len);
+                  return codec_ok();
+               };
+               PSIO_PSSZ_IR_TRY(std::visit(
+                   [&](const auto &t) -> codec_status
+                   {
+                      using T = std::decay_t<decltype(t)>;
+                      if constexpr (std::is_same_v<T, schema_types::Int>)
+                      {
+                         std::size_t size;
+                         PSIO_PSSZ_IR_TRY(int_size(t, size));
+                         result = size;
+                      }
+                      else if constexpr (std::is_same_v<T, schema_types::Float>)
+                      {
+                         std::size_t size;
+                         PSIO_PSSZ_IR_TRY(float_size(t, size));
+                         result = size;
+                      }
+                      else if constexpr (std::is_same_v<T, schema_types::List> ||
+                                         std::is_same_v<T, schema_types::BoundedList> ||
+                                         std::is_same_v<T, schema_types::Array>)
+                         return sequence(*type);
+                      else if constexpr (std::is_same_v<T, schema_types::Option>)
+                      {
+                         // One selector byte is reserved for every optional.
+                         // The member's lengthBound reaches the payload.
+                         Frame frame{Frame::Kind::option};
+                         PSIO_PSSZ_IR_TRY(inner(t.type, frame.child));
+                         wait = frame;
+                         at = t.type.get();
+                      }
+                      else if constexpr (std::is_same_v<T, schema_types::Custom>)
+                      {
+                         if (t.id == "bool" || t.id == "char")
+                            result = 1;
+                         else if (byte_adapter_id(t.id))
+                         {
+                            const schema_types::AnyType *child;
+                            PSIO_PSSZ_IR_TRY(inner(t.type, child));
+                            return sequence(*child);
+                         }
+                         else if (assoc_id(t.id))
+                         {
+                            // A map / set is bounded as the list of its entries.
+                            AssocShape shape;
+                            PSIO_PSSZ_IR_TRY(assoc_shape(t, shape));
+                            return sequence(*shape.list);
+                         }
+                         else if (t.id == "bitvector" || t.id == "bitlist")
+                         {
+                            // ceil(N / 8) bytes; a bitlist one more for its delimiter.
+                            std::size_t count;
+                            bool list;
+                            PSIO_PSSZ_IR_TRY(bit_shape(t, count, list));
+                            result = bound_add(Bound{count / 8 + (count % 8 ? 1 : 0)},
+                                               Bound{list ? 1u : 0u});
+                         }
+                      }
+                      else if constexpr (std::is_same_v<T, schema_types::Struct> ||
+                                         std::is_same_v<T, schema_types::Object>)
+                      {
+                         bool stable = true;
+                         if constexpr (std::is_same_v<T, schema_types::Object>)
+                            stable = dwnc(t.attributes);
+                         // The header (extensible records), and one slot per
+                         // variable member.
+                         Frame frame{Frame::Kind::record};
+                         frame.members = &t.members;
+                         frame.count = stable ? 0 : 1;
+                         wait = frame;
+                      }
+                      else if constexpr (std::is_same_v<T, schema_types::Nested>)
+                      {
+                         // No bound of its own; a member lengthBound bounds its bytes.
+                         if (reaching && reaching->count() &&
+                             *reaching->count() <= std::numeric_limits<std::size_t>::max())
+                            result = static_cast<std::size_t>(*reaching->count());
+                      }
+                      else if constexpr (std::is_same_v<T, schema_types::Tuple>)
+                      {
+                         // The extensible positional record of its members: the
+                         // header, then per member its reserved payload and, when
+                         // it is not an inline fixed payload, an offset slot.
+                         Frame frame{Frame::Kind::tuple};
+                         frame.elements = &t.members;
+                         frame.count = 1;
+                         wait = frame;
+                      }
+                      else if constexpr (std::is_same_v<T, schema_types::Variant>)
+                      {
+                         // One selector byte, then the widest alternative's payload.
+                         Frame frame{Frame::Kind::variant};
+                         frame.members = &t.members;
+                         wait = frame;
+                      }
+                      return codec_ok();
+                   },
+                   type->value));
+               if (wait)
+               {
+                  active.push_back(type);
+                  frames.push_back(*wait);
+                  reserve = true;
+               }
+            }
+            if (at)
+               continue;
+         }
+         // `result` is the bound of a finished node (or the frame of a
+         // record, tuple or variant was pushed just now): the node above
+         // goes on.
+         while (true)
+         {
+            if (frames.empty())
+            {
+               out = result;
+               return codec_ok();
+            }
+            Frame &frame = frames.back();
+            switch (frame.kind)
+            {
+            case Frame::Kind::option:
+               result = bound_add(result, 1);
+               break;
+            case Frame::Kind::elements:
+            {
+               bool fixed;
+               PSIO_PSSZ_IR_TRY(fixed_child(*frame.child, fixed));
+               result = bound_multiply(frame.count, result);
+               if (!fixed)
+                  result = fit(frame.count, result);
+               break;
+            }
+            case Frame::Kind::record:
+            case Frame::Kind::tuple:
+            {
+               if (frame.next > 0)
+               {
+                  bool fixed;
+                  PSIO_PSSZ_IR_TRY(fixed_child(*frame.child, fixed));
+                  if (!fixed)
+                     ++frame.count;
+                  frame.total = bound_add(frame.total, result);
+               }
+               const std::size_t size =
+                   frame.members ? frame.members->size() : frame.elements->size();
+               if (frame.next < size)
+               {
+                  reaching.reset();
+                  if (frame.members)
+                  {
+                     const auto &member = (*frame.members)[frame.next++];
+                     PSIO_PSSZ_IR_TRY(inner(member.type, frame.child));
+                     PSIO_PSSZ_IR_TRY(parse_length_bound(member.attributes, reaching));
+                     at = member.type.get();
+                  }
+                  else
+                  {
+                     const auto &member = (*frame.elements)[frame.next++];
+                     PSIO_PSSZ_IR_TRY(inner(member, frame.child));
+                     at = member.get();
+                  }
+               }
+               else
+                  result = record_fit(frame.count, frame.total);
+               break;
+            }
+            case Frame::Kind::variant:
+            {
+               if (frame.next > 0)
+               {
+                  if (!result || !frame.total)
+                     frame.total.reset();
+                  else if (*result > *frame.total)
+                     frame.total = result;
+               }
+               if (frame.next < frame.members->size())
+               {
+                  const auto &member = (*frame.members)[frame.next++];
+                  PSIO_PSSZ_IR_TRY(inner(member.type, frame.child));
+                  reaching.reset();
+                  at = member.type.get();
+               }
+               else
+                  result = bound_add(frame.total, 1);
+               break;
+            }
+            }
+            if (at)
+               break;
+            frames.pop_back();
+            active.pop_back();
          }
       }
-      active.push_back(type);
-      // N elements, each its reserved payload, and the offset table when
-      // they are not inline fixed payloads.
-      auto elements = [&](const schema_types::Box<schema_types::AnyType> &box,
-                          std::uint64_t count) -> codec_status
-      {
-         if (count == 0)
-         {
-            out = 0;
-            return codec_ok();
-         }
-         const schema_types::AnyType *child;
-         PSIO_PSSZ_IR_TRY(inner(box, child));
-         Bound element;
-         // (the unresolved type: a box on the way must be seen)
-         PSIO_PSSZ_IR_TRY(bound_of(*box.get(), nullptr, true, element, active));
-         bool fixed;
-         std::vector<const schema_types::AnyType *> fresh;
-         PSIO_PSSZ_IR_TRY(fixed_payload(*child, fixed, fresh));
-         out = bound_multiply(count, element);
-         if (!fixed)
-            out = fit(count, out);
-         return codec_ok();
-      };
-      auto sequence = [&](const schema_types::AnyType &container) -> codec_status
-      {
-         if (auto list = std::get_if<schema_types::List>(&container.value))
-         {
-            if (annotation && annotation->count())
-               return elements(list->type, *annotation->count());
-            return codec_ok();
-         }
-         if (auto list = std::get_if<schema_types::BoundedList>(&container.value))
-            return elements(list->type, list->maxCount);
-         if (auto array = std::get_if<schema_types::Array>(&container.value))
-            return elements(array->type, array->len);
-         return codec_ok();
-      };
-      auto status = std::visit(
-          [&](const auto &t) -> codec_status
-          {
-             using T = std::decay_t<decltype(t)>;
-             if constexpr (std::is_same_v<T, schema_types::Int>)
-             {
-                std::size_t size;
-                PSIO_PSSZ_IR_TRY(int_size(t, size));
-                out = size;
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Float>)
-             {
-                std::size_t size;
-                PSIO_PSSZ_IR_TRY(float_size(t, size));
-                out = size;
-             }
-             else if constexpr (std::is_same_v<T, schema_types::List> ||
-                                std::is_same_v<T, schema_types::BoundedList> ||
-                                std::is_same_v<T, schema_types::Array>)
-                return sequence(*type);
-             else if constexpr (std::is_same_v<T, schema_types::Option>)
-             {
-                // One selector byte is reserved for every optional.
-                const schema_types::AnyType *child;
-                PSIO_PSSZ_IR_TRY(inner(t.type, child));
-                PSIO_PSSZ_IR_TRY(bound_of(*t.type.get(), annotation, true, out, active));
-                out = bound_add(out, 1);
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Custom>)
-             {
-                if (t.id == "bool" || t.id == "char")
-                   out = 1;
-                else if (byte_adapter_id(t.id))
-                {
-                   const schema_types::AnyType *child;
-                   PSIO_PSSZ_IR_TRY(inner(t.type, child));
-                   return sequence(*child);
-                }
-                else if (assoc_id(t.id))
-                {
-                   // A map / set is bounded as the list of its entries.
-                   AssocShape shape;
-                   PSIO_PSSZ_IR_TRY(assoc_shape(t, shape));
-                   return sequence(*shape.list);
-                }
-                else if (t.id == "bitvector" || t.id == "bitlist")
-                {
-                   // ceil(N / 8) bytes; a bitlist one more for its delimiter.
-                   std::size_t count;
-                   bool list;
-                   PSIO_PSSZ_IR_TRY(bit_shape(t, count, list));
-                   out = bound_add(Bound{count / 8 + (count % 8 ? 1 : 0)}, Bound{list ? 1u : 0u});
-                }
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Struct> ||
-                                std::is_same_v<T, schema_types::Object>)
-             {
-                bool stable = true;
-                if constexpr (std::is_same_v<T, schema_types::Object>)
-                   stable = dwnc(t.attributes);
-                // The header (extensible records), and one slot per
-                // variable member.
-                std::uint64_t slots = stable ? 0 : 1;
-                Bound total = 0;
-                for (const auto &member : t.members)
-                {
-                   const schema_types::AnyType *child;
-                   PSIO_PSSZ_IR_TRY(inner(member.type, child));
-                   std::optional<LengthBound> bound;
-                   PSIO_PSSZ_IR_TRY(parse_length_bound(member.attributes, bound));
-                   Bound payload;
-                   PSIO_PSSZ_IR_TRY(
-                       bound_of(*member.type.get(), bound ? &*bound : nullptr, true, payload,
-                                active));
-                   bool fixed;
-                   std::vector<const schema_types::AnyType *> fresh;
-                   PSIO_PSSZ_IR_TRY(fixed_payload(*child, fixed, fresh));
-                   if (!fixed)
-                      ++slots;
-                   total = bound_add(total, payload);
-                }
-                out = record_fit(slots, total);
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Nested>)
-             {
-                // No bound of its own; a member lengthBound bounds its bytes.
-                if (annotation && annotation->count() &&
-                    *annotation->count() <= std::numeric_limits<std::size_t>::max())
-                   out = static_cast<std::size_t>(*annotation->count());
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Tuple>)
-             {
-                // The extensible positional record of its members: the
-                // header, then per member its reserved payload and, when
-                // it is not an inline fixed payload, an offset slot.
-                std::uint64_t slots = 1;
-                Bound total = 0;
-                for (const auto &member : t.members)
-                {
-                   const schema_types::AnyType *child;
-                   PSIO_PSSZ_IR_TRY(inner(member, child));
-                   Bound payload;
-                   PSIO_PSSZ_IR_TRY(bound_of(*member.get(), nullptr, true, payload, active));
-                   bool fixed;
-                   std::vector<const schema_types::AnyType *> fresh;
-                   PSIO_PSSZ_IR_TRY(fixed_payload(*child, fixed, fresh));
-                   if (!fixed)
-                      ++slots;
-                   total = bound_add(total, payload);
-                }
-                out = record_fit(slots, total);
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Variant>)
-             {
-                // One selector byte, then the widest alternative's payload.
-                Bound widest = 0;
-                for (const auto &member : t.members)
-                {
-                   const schema_types::AnyType *alternative;
-                   PSIO_PSSZ_IR_TRY(inner(member.type, alternative));
-                   Bound payload;
-                   PSIO_PSSZ_IR_TRY(bound_of(*member.type.get(), nullptr, true, payload, active));
-                   if (!payload || !widest)
-                      widest.reset();
-                   else if (*payload > *widest)
-                      widest = payload;
-                }
-                out = bound_add(widest, 1);
-             }
-             return codec_ok();
-          },
-          type->value);
-      active.pop_back();
-      return status;
    }
    // The width of a record's header and slots, or of a list / array offset
    // table. Explicit profile: W. Automatic: the type's own (see the header):
@@ -1288,19 +1458,7 @@ template <std::size_t W> class Codec
    codec_status record_layout(const std::vector<schema_types::Member> &members, Layout &out,
                               std::size_t n) const
    {
-      out = {true, 0, false};
-      for (const auto &member : members)
-      {
-         const schema_types::AnyType *type;
-         PSIO_PSSZ_IR_TRY(inner(member.type, type));
-         Layout child;
-         PSIO_PSSZ_IR_TRY(layout(*type, child, n + 1));
-         out.fixed = out.fixed && child.fixed;
-         PSIO_PSSZ_IR_TRY(add(out.size, child.size));
-      }
-      if (!out.fixed)
-         out.size = 0;
-      return codec_ok();
+      return layout_from(nullptr, &members, out, n);
    }
    codec_status primitive_adapter(const schema_types::Custom &custom, std::uint32_t bits) const
    {
@@ -1345,183 +1503,259 @@ template <std::size_t W> class Codec
    }
    codec_status layout(const schema_types::AnyType &input, Layout &out, std::size_t n = 0) const
    {
-      PSIO_PSSZ_IR_TRY(depth(n));
-      const schema_types::AnyType *type;
-      PSIO_PSSZ_IR_TRY(resolve(input, type));
-      out = {};
-      return std::visit(
-          [&](const auto &t) -> codec_status
-          {
-             using T = std::decay_t<decltype(t)>;
-             if constexpr (std::is_same_v<T, schema_types::Int>)
-             {
-                out.fixed = true;
-                return int_size(t, out.size);
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Float>)
-             {
-                out.fixed = true;
-                return float_size(t, out.size);
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Option>)
-             {
-                out.optional = true;
-                return codec_ok();
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Array>)
-             {
-                const schema_types::AnyType *child;
-                PSIO_PSSZ_IR_TRY(inner(t.type, child));
-                PSIO_PSSZ_IR_TRY(layout(*child, out, n + 1));
-                out.optional = false;
-                if (out.fixed)
+      return layout_from(&input, nullptr, out, n);
+   }
+   // The layout of `start` at depth `n`, or, when `record` is given, of a
+   // fixed-layout record with those members at depth `n`. The walk keeps
+   // its own stack (layout_frames): the native stack does not grow with the
+   // nesting of the type. No more than kMaxValidationDepth + 1 frames are
+   // live: depth() refuses a node beneath that.
+   codec_status layout_from(const schema_types::AnyType *start,
+                            const std::vector<schema_types::Member> *record, Layout &out,
+                            std::size_t n) const
+   {
+      auto &frames = layout_frames;
+      struct Floor
+      {
+         std::vector<LayoutFrame> &frames;
+         std::size_t size;
+         ~Floor() { frames.erase(frames.begin() + static_cast<std::ptrdiff_t>(size), frames.end()); }
+      } floor{frames, frames.size()};
+      const schema_types::AnyType *at = start;
+      if (record)
+         frames.push_back({record, nullptr, 0, {true, 0, false}, n});
+      Layout result;
+      while (true)
+      {
+         if (at)
+         {
+            PSIO_PSSZ_IR_TRY(depth(n));
+            const schema_types::AnyType *type;
+            PSIO_PSSZ_IR_TRY(resolve(*at, type));
+            at = nullptr;
+            result = {};
+            PSIO_PSSZ_IR_TRY(std::visit(
+                [&](const auto &t) -> codec_status
                 {
-                   if (t.len > std::numeric_limits<std::size_t>::max() ||
-                       (out.size && t.len > std::numeric_limits<std::size_t>::max() / out.size))
-                      return fail("pssz IR: array size overflow");
-                   out.size *= static_cast<std::size_t>(t.len);
-                }
-                return codec_ok();
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Struct>)
-             {
-                return record_layout(t.members, out, n);
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Object>)
-             {
-                return dwnc(t.attributes) ? record_layout(t.members, out, n) : codec_ok();
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Tuple> ||
-                                std::is_same_v<T, schema_types::List> ||
-                                std::is_same_v<T, schema_types::BoundedList> ||
-                                std::is_same_v<T, schema_types::Variant>)
-             {
-                return codec_ok();
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Custom>)
-             {
-                if (t.id == "bool" || t.id == "char")
-                {
-                   PSIO_PSSZ_IR_TRY(primitive_adapter(t, t.id == "bool" ? 1 : 8));
-                   out = {true, 1, false};
-                   return codec_ok();
-                }
-                if (t.id == "bitvector" || t.id == "bitlist")
-                {
-                   std::size_t count;
-                   bool list;
-                   PSIO_PSSZ_IR_TRY(bit_shape(t, count, list));
-                   out = {!list, list ? 0 : packed_byte_count(count), false};
-                   return codec_ok();
-                }
-                if (byte_adapter_id(t.id))
-                {
-                   const schema_types::AnyType *child;
-                   PSIO_PSSZ_IR_TRY(inner(t.type, child));
-                   return layout(*child, out, n + 1);
-                }
-                if (assoc_id(t.id))
-                {
-                   // A list: variable size.
-                   AssocShape shape;
-                   return assoc_shape(t, shape);
-                }
-                return fail("pssz IR: unsupported custom adapter");
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Nested>)
-             {
-                // A byte list: variable-size.
-                return t.type.get() ? codec_ok() : fail("pssz IR: null schema box");
-             }
-             else
-                return fail("pssz IR: unsupported resource or schema type");
-          },
-          type->value);
+                   using T = std::decay_t<decltype(t)>;
+                   if constexpr (std::is_same_v<T, schema_types::Int>)
+                   {
+                      result.fixed = true;
+                      return int_size(t, result.size);
+                   }
+                   else if constexpr (std::is_same_v<T, schema_types::Float>)
+                   {
+                      result.fixed = true;
+                      return float_size(t, result.size);
+                   }
+                   else if constexpr (std::is_same_v<T, schema_types::Option>)
+                   {
+                      result.optional = true;
+                      return codec_ok();
+                   }
+                   else if constexpr (std::is_same_v<T, schema_types::Array>)
+                   {
+                      // The element's layout, `len` times (below).
+                      PSIO_PSSZ_IR_TRY(inner(t.type, at));
+                      frames.push_back({nullptr, &t, 0, {}, n});
+                      ++n;
+                      return codec_ok();
+                   }
+                   else if constexpr (std::is_same_v<T, schema_types::Struct>)
+                   {
+                      frames.push_back({&t.members, nullptr, 0, {true, 0, false}, n});
+                      return codec_ok();
+                   }
+                   else if constexpr (std::is_same_v<T, schema_types::Object>)
+                   {
+                      if (dwnc(t.attributes))
+                         frames.push_back({&t.members, nullptr, 0, {true, 0, false}, n});
+                      return codec_ok();
+                   }
+                   else if constexpr (std::is_same_v<T, schema_types::Tuple> ||
+                                      std::is_same_v<T, schema_types::List> ||
+                                      std::is_same_v<T, schema_types::BoundedList> ||
+                                      std::is_same_v<T, schema_types::Variant>)
+                   {
+                      return codec_ok();
+                   }
+                   else if constexpr (std::is_same_v<T, schema_types::Custom>)
+                   {
+                      if (t.id == "bool" || t.id == "char")
+                      {
+                         PSIO_PSSZ_IR_TRY(primitive_adapter(t, t.id == "bool" ? 1 : 8));
+                         result = {true, 1, false};
+                         return codec_ok();
+                      }
+                      if (t.id == "bitvector" || t.id == "bitlist")
+                      {
+                         std::size_t count;
+                         bool list;
+                         PSIO_PSSZ_IR_TRY(bit_shape(t, count, list));
+                         result = {!list, list ? 0 : packed_byte_count(count), false};
+                         return codec_ok();
+                      }
+                      if (byte_adapter_id(t.id))
+                      {
+                         // The layout of the container, one node deeper.
+                         PSIO_PSSZ_IR_TRY(inner(t.type, at));
+                         ++n;
+                         return codec_ok();
+                      }
+                      if (assoc_id(t.id))
+                      {
+                         // A list: variable size.
+                         AssocShape shape;
+                         return assoc_shape(t, shape);
+                      }
+                      return fail("pssz IR: unsupported custom adapter");
+                   }
+                   else if constexpr (std::is_same_v<T, schema_types::Nested>)
+                   {
+                      // A byte list: variable-size.
+                      return t.type.get() ? codec_ok() : fail("pssz IR: null schema box");
+                   }
+                   else
+                      return fail("pssz IR: unsupported resource or schema type");
+                },
+                type->value));
+            if (at)
+               continue;
+         }
+         // `result` is the layout of a finished node (or a record's frame
+         // was pushed just now): the node above goes on.
+         while (true)
+         {
+            if (frames.size() == floor.size)
+            {
+               out = result;
+               return codec_ok();
+            }
+            LayoutFrame &frame = frames.back();
+            if (frame.array)
+            {
+               result.optional = false;
+               if (result.fixed)
+               {
+                  const auto len = frame.array->len;
+                  if (len > std::numeric_limits<std::size_t>::max() ||
+                      (result.size && len > std::numeric_limits<std::size_t>::max() / result.size))
+                     return fail("pssz IR: array size overflow");
+                  result.size *= static_cast<std::size_t>(len);
+               }
+            }
+            else
+            {
+               if (frame.next > 0)
+               {
+                  frame.total.fixed = frame.total.fixed && result.fixed;
+                  PSIO_PSSZ_IR_TRY(add(frame.total.size, result.size));
+               }
+               if (frame.next < frame.members->size())
+               {
+                  PSIO_PSSZ_IR_TRY(inner((*frame.members)[frame.next++].type, at));
+                  n = frame.n + 1;
+                  break;
+               }
+               if (!frame.total.fixed)
+                  frame.total.size = 0;
+               result = frame.total;
+            }
+            frames.pop_back();
+         }
+      }
    }
    codec_status can_be_empty(const schema_types::AnyType &input, bool &out, std::size_t n = 0) const
    {
-      PSIO_PSSZ_IR_TRY(depth(n));
-      const schema_types::AnyType *type;
-      PSIO_PSSZ_IR_TRY(resolve(input, type));
-      out = false;
-      return std::visit(
-          [&](const auto &t) -> codec_status
-          {
-             using T = std::decay_t<decltype(t)>;
-             if constexpr (std::is_same_v<T, schema_types::List> ||
-                           std::is_same_v<T, schema_types::BoundedList> ||
-                           std::is_same_v<T, schema_types::Nested>)
+      // An Option or a byte adapter asks the node beneath it: a loop, one
+      // node deeper each time, that remembers whether the answer is to be
+      // negated (once per Option passed).
+      const schema_types::AnyType *at = &input;
+      bool negate = false;
+      while (at)
+      {
+         PSIO_PSSZ_IR_TRY(depth(n));
+         const schema_types::AnyType *type;
+         PSIO_PSSZ_IR_TRY(resolve(*at, type));
+         at = nullptr;
+         out = false;
+         PSIO_PSSZ_IR_TRY(std::visit(
+             [&](const auto &t) -> codec_status
              {
-                out = true;
-                return codec_ok();
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Option>)
-             {
-                const schema_types::AnyType *child;
-                PSIO_PSSZ_IR_TRY(inner(t.type, child));
-                PSIO_PSSZ_IR_TRY(can_be_empty(*child, out, n + 1));
-                out = !out;
-                return codec_ok();
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Array>)
-             {
-                if (!t.len)
+                using T = std::decay_t<decltype(t)>;
+                if constexpr (std::is_same_v<T, schema_types::List> ||
+                              std::is_same_v<T, schema_types::BoundedList> ||
+                              std::is_same_v<T, schema_types::Nested>)
                 {
                    out = true;
                    return codec_ok();
                 }
-                const schema_types::AnyType *child;
-                PSIO_PSSZ_IR_TRY(inner(t.type, child));
-                Layout info;
-                PSIO_PSSZ_IR_TRY(layout(*child, info, n + 1));
-                out = info.fixed && info.size == 0;
-                return codec_ok();
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Struct> ||
-                                std::is_same_v<T, schema_types::Object>)
-             {
-                if constexpr (std::is_same_v<T, schema_types::Object>)
-                   if (!dwnc(t.attributes))
-                      return codec_ok();
-                Layout info;
-                PSIO_PSSZ_IR_TRY(record_layout(t.members, info, n));
-                out = info.fixed && info.size == 0;
-                return codec_ok();
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Custom>)
-             {
-                if (t.id == "bool" || t.id == "char")
-                   return primitive_adapter(t, t.id == "bool" ? 1 : 8);
-                if (t.id == "bitvector" || t.id == "bitlist")
+                else if constexpr (std::is_same_v<T, schema_types::Option>)
                 {
-                   std::size_t count;
-                   bool list;
-                   PSIO_PSSZ_IR_TRY(bit_shape(t, count, list));
-                   out = !list && !count;
+                   PSIO_PSSZ_IR_TRY(inner(t.type, at));
+                   negate = !negate;
                    return codec_ok();
                 }
-                if (byte_adapter_id(t.id))
+                else if constexpr (std::is_same_v<T, schema_types::Array>)
                 {
+                   if (!t.len)
+                   {
+                      out = true;
+                      return codec_ok();
+                   }
                    const schema_types::AnyType *child;
                    PSIO_PSSZ_IR_TRY(inner(t.type, child));
-                   return can_be_empty(*child, out, n + 1);
-                }
-                if (assoc_id(t.id))
-                {
-                   out = true;
+                   Layout info;
+                   PSIO_PSSZ_IR_TRY(layout(*child, info, n + 1));
+                   out = info.fixed && info.size == 0;
                    return codec_ok();
                 }
-                return fail("pssz IR: unsupported optional adapter");
-             }
-             else if constexpr (std::is_same_v<T, schema_types::Int> ||
-                                std::is_same_v<T, schema_types::Float> ||
-                                std::is_same_v<T, schema_types::Tuple> ||
-                                std::is_same_v<T, schema_types::Variant>)
-                return codec_ok();
-             else
-                return fail("pssz IR: unsupported optional inner schema");
-          },
-          type->value);
+                else if constexpr (std::is_same_v<T, schema_types::Struct> ||
+                                   std::is_same_v<T, schema_types::Object>)
+                {
+                   if constexpr (std::is_same_v<T, schema_types::Object>)
+                      if (!dwnc(t.attributes))
+                         return codec_ok();
+                   Layout info;
+                   PSIO_PSSZ_IR_TRY(record_layout(t.members, info, n));
+                   out = info.fixed && info.size == 0;
+                   return codec_ok();
+                }
+                else if constexpr (std::is_same_v<T, schema_types::Custom>)
+                {
+                   if (t.id == "bool" || t.id == "char")
+                      return primitive_adapter(t, t.id == "bool" ? 1 : 8);
+                   if (t.id == "bitvector" || t.id == "bitlist")
+                   {
+                      std::size_t count;
+                      bool list;
+                      PSIO_PSSZ_IR_TRY(bit_shape(t, count, list));
+                      out = !list && !count;
+                      return codec_ok();
+                   }
+                   if (byte_adapter_id(t.id))
+                      return inner(t.type, at);
+                   if (assoc_id(t.id))
+                   {
+                      out = true;
+                      return codec_ok();
+                   }
+                   return fail("pssz IR: unsupported optional adapter");
+                }
+                else if constexpr (std::is_same_v<T, schema_types::Int> ||
+                                   std::is_same_v<T, schema_types::Float> ||
+                                   std::is_same_v<T, schema_types::Tuple> ||
+                                   std::is_same_v<T, schema_types::Variant>)
+                   return codec_ok();
+                else
+                   return fail("pssz IR: unsupported optional inner schema");
+             },
+             type->value));
+         ++n;
+      }
+      if (negate)
+         out = !out;
+      return codec_ok();
    }
    static codec_status read_offset(std::span<const char> bytes, std::size_t at, std::size_t w,
                                    std::size_t &out)

@@ -23,6 +23,13 @@
 // Nothing here throws; the result is a value. Both work in a build without
 // exceptions (a wasm guest).
 //
+// The stack a comparison uses does not depend on the types: the nodes it is
+// inside of are kept on the heap, here and in the codec walks it runs per
+// node (pssz_ir.hpp: layout, the inferred bound, the key check). A guest
+// with a stack of a few KB compares types of any nesting. Types nested more
+// than 512 deep are refused ("malformed-schema", "type nesting too deep"),
+// by counting.
+//
 // ── What is compared ─────────────────────────────────────────────────────
 //
 // The two types are compared as RESOLVED types, node by node, in the
@@ -161,6 +168,7 @@
 #include <psio/pssz_ir.hpp>
 
 #include <deque>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -204,7 +212,10 @@ class Comparer
    std::string path;
    // Synthesized argument lists: alive (and at one address) for the walk.
    std::deque<AnyType> made;
-   std::size_t nesting = 0;
+   // How deep a type may nest: a pair beneath this many is refused. The walk
+   // keeps the pairs it is inside of on the heap (walk()), so the limit is
+   // reached by counting and not by running out of stack.
+   static constexpr std::size_t max_nesting = 512;
 
    struct Pos
    {
@@ -551,16 +562,83 @@ class Comparer
       return "." + std::to_string(i);
    }
 
-   bool record(const Peeled &a, const Peeled &b, const Pos &pa, const Pos &pb, bool exact)
+   // ── The walk's own stack ──────────────────────────────────────────────
+   //
+   // walk() does not call itself: a pair of types whose comparison waits for
+   // a pair beneath it is a Frame in a vector, so the native stack a
+   // comparison uses does not depend on how deep the types nest (a wasm
+   // service has a few KB of it).
+
+   // A pair of types to compare, at the positions that hold them.
+   struct Visit
    {
-      const RecordShape sa = record_shape(*a.wire), sb = record_shape(*b.wire);
+      const AnyType *a = nullptr, *b = nullptr;
+      Pos pa, pb;
+      bool exact = false;
+   };
+   // A record being compared member by member.
+   struct RecordState
+   {
+      RecordShape a, b;
+      const AnyType *wire_a = nullptr;
+      std::size_t count = 0;  // the members both have
+      std::optional<std::uint64_t> cap_a, cap_b, fields_a, fields_b;
+   };
+   // A map / set whose key types are being compared.
+   struct KeyState
+   {
+      Codec<0>::AssocShape a, b;
+      const char *what = nullptr;
+      bool map = false;
+   };
+   struct Frame
+   {
+      enum class Kind : std::uint8_t
+      {
+         last,     // the pair beneath is the last thing to compare
+         key,      // the pair beneath is the key of a map / set
+         variant,  // the alternatives, one by one
+         record,   // the members, one by one
+      };
+      Kind kind = Kind::last;
+      bool exact = false;
+      std::size_t path_size = 0;  // the length of `path` at this pair
+      std::size_t next = 0;       // variant / record: the member to compare next
+      // The cap the parts of this pair lie beneath.
+      std::optional<std::uint64_t> cap_a, cap_b;
+      const schema_types::Variant *variant_a = nullptr, *variant_b = nullptr;
+      std::unique_ptr<KeyState> key;
+      std::unique_ptr<RecordState> record;
+   };
+   Frame &push(std::vector<Frame> &frames, Frame::Kind kind, bool exact, const Pos &below_a,
+               const Pos &below_b)
+   {
+      Frame &frame = frames.emplace_back();
+      frame.kind = kind;
+      frame.exact = exact;
+      frame.path_size = path.size();
+      frame.cap_a = below_a.cap;
+      frame.cap_b = below_b.cap;
+      return frame;
+   }
+
+   // A record: what is checked before its members. The members follow one
+   // by one (record_next), then the rest (record_end).
+   bool record(const Peeled &a, const Peeled &b, const Pos &pa, const Pos &pb, bool exact,
+               std::vector<Frame> &frames)
+   {
+      auto state = std::make_unique<RecordState>();
+      state->a = record_shape(*a.wire);
+      state->b = record_shape(*b.wire);
+      state->wire_a = a.wire;
+      const RecordShape &sa = state->a, &sb = state->b;
       if (sa.stable != sb.stable)
          return fail("dwnc-changed", "definitionWillNotChange on one side only");
       if (names && sa.text != sb.text)
          return fail("text-form-changed",
                      "the text shape of the record differs (an object, a named argument list or "
                      "positional)");
-      const std::size_t count = sa.types.size();
+      const std::size_t count = state->count = sa.types.size();
       if (exact && sb.types.size() != count)
          return fail("field-count-changed", "the number of fields differs (" +
                                                 std::to_string(count) + " / " +
@@ -577,57 +655,75 @@ class Comparer
       // The members lie beneath the record's own cap, or beneath none; a
       // Tuple node has none of its own and passes on the one around it.
       Pos below_a{pa.cap, std::nullopt}, below_b{pb.cap, std::nullopt};
-      std::optional<std::uint64_t> cap_a, cap_b, fields_a, fields_b;
       if (sa.attributes)
       {
-         if (!good(true, parse_cap(*sa.attributes, cap_a)) ||
-             !good(true, parse_max_fields(*sa.attributes, fields_a)))
+         if (!good(true, parse_cap(*sa.attributes, state->cap_a)) ||
+             !good(true, parse_max_fields(*sa.attributes, state->fields_a)))
             return false;
       }
       if (sb.attributes)
       {
-         if (!good(false, parse_cap(*sb.attributes, cap_b)) ||
-             !good(false, parse_max_fields(*sb.attributes, fields_b)))
+         if (!good(false, parse_cap(*sb.attributes, state->cap_b)) ||
+             !good(false, parse_max_fields(*sb.attributes, state->fields_b)))
             return false;
       }
       if (!sa.tuple)
-         below_a.cap = cap_a;
+         below_a.cap = state->cap_a;
       if (!sb.tuple)
-         below_b.cap = cap_b;
-      for (std::size_t i = 0; i < count; ++i)
+         below_b.cap = state->cap_b;
+      push(frames, Frame::Kind::record, exact, below_a, below_b).record = std::move(state);
+      return true;
+   }
+   // The next member of the record `frame` is of: `next` is the pair to
+   // compare, or `more` is false and every member has been compared.
+   bool record_next(Frame &frame, Visit &next, bool &more)
+   {
+      const RecordState &state = *frame.record;
+      const RecordShape &sa = state.a, &sb = state.b;
+      more = frame.next < state.count;
+      if (!more)
+         return true;
+      const std::size_t i = frame.next++;
+      path += member_step(sa, i);
+      Pos ma{frame.cap_a, std::nullopt}, mb{frame.cap_b, std::nullopt};
+      if (!sa.members.empty() &&
+          !good(true, parse_length_bound(sa.members[i]->attributes, ma.bound)))
+         return false;
+      if (!sb.members.empty() &&
+          !good(false, parse_length_bound(sb.members[i]->attributes, mb.bound)))
+         return false;
+      if (names && !sa.members.empty() && !sb.members.empty())
       {
-         PathScope scope(path, member_step(sa, i));
-         Pos ma = below_a, mb = below_b;
-         if (!sa.members.empty() &&
-             !good(true, parse_length_bound(sa.members[i]->attributes, ma.bound)))
-            return false;
-         if (!sb.members.empty() &&
-             !good(false, parse_length_bound(sb.members[i]->attributes, mb.bound)))
-            return false;
-         if (names && !sa.members.empty() && !sb.members.empty())
+         if (sa.text != Text::positional && sa.members[i]->name != sb.members[i]->name)
          {
-            if (sa.text != Text::positional && sa.members[i]->name != sb.members[i]->name)
-            {
-               // (reported at the record: the member has two names)
-               path.resize(scope.size);
-               return fail("field-renamed", "field " + std::to_string(i) +
-                                                " was renamed or reordered (\"" +
-                                                sa.members[i]->name + "\" -> \"" +
-                                                sb.members[i]->name + "\")");
-            }
-            for (std::string_view form : {"jsonInt", "ijsonInt"})
-               if (attribute_value(sa.members[i]->attributes, form) !=
-                   attribute_value(sb.members[i]->attributes, form))
-                  return fail("text-form-changed",
-                              std::string{form} + " differs (an integer as a number or a string)");
+            // (reported at the record: the member has two names)
+            path.resize(frame.path_size);
+            return fail("field-renamed", "field " + std::to_string(i) +
+                                             " was renamed or reordered (\"" +
+                                             sa.members[i]->name + "\" -> \"" +
+                                             sb.members[i]->name + "\")");
          }
-         if (!sa.types[i]->get() || !sb.types[i]->get())
-            return fail("malformed-schema", "null schema box");
-         if (!walk(**sa.types[i], **sb.types[i], ma, mb, exact))
-            return false;
+         for (std::string_view form : {"jsonInt", "ijsonInt"})
+            if (attribute_value(sa.members[i]->attributes, form) !=
+                attribute_value(sb.members[i]->attributes, form))
+               return fail("text-form-changed",
+                           std::string{form} + " differs (an integer as a number or a string)");
       }
+      if (!sa.types[i]->get() || !sb.types[i]->get())
+         return fail("malformed-schema", "null schema box");
+      next = {sa.types[i]->get(), sb.types[i]->get(), ma, mb, frame.exact};
+      return true;
+   }
+   // What is checked of a record after its members.
+   bool record_end(const Frame &frame)
+   {
+      const RecordState &state = *frame.record;
+      const RecordShape &sb = state.b;
+      const bool exact = frame.exact;
+      const auto &cap_a = state.cap_a, &cap_b = state.cap_b;
+      const auto &fields_a = state.fields_a, &fields_b = state.fields_b;
       // An appended member must be able to be absent.
-      for (std::size_t i = count; i < sb.types.size(); ++i)
+      for (std::size_t i = state.count; i < sb.types.size(); ++i)
       {
          if (!sb.types[i]->get())
             return fail("malformed-schema", "null schema box");
@@ -660,7 +756,7 @@ class Comparer
          {
             std::optional<std::size_t> bound;
             std::vector<const AnyType *> active;
-            if (!good(true, codec_a.bound_of(*a.wire, nullptr, false, bound, active)))
+            if (!good(true, codec_a.bound_of(*state.wire_a, nullptr, false, bound, active)))
                return false;
             if (!bound)
                return fail("max-dynamic-data", "maxDynamicData (" + std::to_string(*cap_b) +
@@ -731,8 +827,16 @@ class Comparer
       return good(true, codec_a.metadata(a)) && good(false, codec_b.metadata(b));
    }
 
-   bool walk(const AnyType &ta, const AnyType &tb, const Pos &pa, const Pos &pb, bool exact)
+   // Compares the pair `now` as far as it goes without a pair beneath it.
+   // True with `descend` false: the pair is compatible. True with `descend`:
+   // a frame was pushed and `next` is the pair to compare for it. A frame
+   // pushed without `descend` (variant, record) takes its members from
+   // resume().
+   bool enter(const Visit &now, std::vector<Frame> &frames, Visit &next, bool &descend)
    {
+      const AnyType &ta = *now.a, &tb = *now.b;
+      const Pos &pa = now.pa, &pb = now.pb;
+      const bool exact = now.exact;
       Peeled a, b;
       if (!peel(true, ta, a) || !peel(false, tb, b))
          return false;
@@ -761,13 +865,9 @@ class Comparer
                                          " / " + kind_name(b.kind) + ")");
       if (a.kind == Kind::unsupported)
          return fail("malformed-schema", "a type the codec does not support");
-      if (++nesting > 512)
+      // (the pairs this one is beneath are the frames)
+      if (frames.size() + 1 > max_nesting)
          return fail("malformed-schema", "type nesting too deep");
-      struct Leave
-      {
-         std::size_t &n;
-         ~Leave() { --n; }
-      } leave{nesting};
 
       Layout la, lb;
       if (!good(true, codec_a.layout(*a.wire, la)) || !good(false, codec_b.layout(*b.wire, lb)))
@@ -847,8 +947,11 @@ class Comparer
          if (!na.type.get() || !nb.type.get())
             return fail("malformed-schema", "null schema box");
          // The inner value is a root of its own: no cap or bound reaches it.
-         PathScope scope(path, "(nested)");
-         return walk(*na.type, *nb.type, {}, {}, exact);
+         push(frames, Frame::Kind::last, exact, {}, {});
+         path += "(nested)";
+         next = {na.type.get(), nb.type.get(), {}, {}, exact};
+         descend = true;
+         return true;
       }
       case Kind::option:
       {
@@ -864,8 +967,11 @@ class Comparer
             return fail("optional-form-changed",
                         "the optional's presence form differs (a selector byte or not)");
          // The member's bound and the cap reach the payload.
-         PathScope scope(path, "?");
-         return walk(*oa.type, *ob.type, pa, pb, exact);
+         push(frames, Frame::Kind::last, exact, pa, pb);
+         path += "?";
+         next = {oa.type.get(), ob.type.get(), pa, pb, exact};
+         descend = true;
+         return true;
       }
       case Kind::list:
       case Kind::array:
@@ -899,8 +1005,11 @@ class Comparer
          if (!(elem_a.fixed && elem_b.fixed) &&
              !widths(*a.wire, *b.wire, pa, pb, a.kind == Kind::array ? "the array" : "the list"))
             return false;
-         PathScope scope(path, "[]");
-         return walk(*ea, *eb, below_a, below_b, exact);
+         push(frames, Frame::Kind::last, exact, below_a, below_b);
+         path += "[]";
+         next = {ea.get(), eb.get(), below_a, below_b, exact};
+         descend = true;
+         return true;
       }
       case Kind::map:
       case Kind::set:
@@ -919,30 +1028,14 @@ class Comparer
          if (!(elem_a.fixed && elem_b.fixed) && !widths(*sa.list, *sb.list, pa, pb, what))
             return false;
          // Another key type is another order (docs/pssz-spec.md 5.9.4):
-         // the keys are the same type, in both relations.
-         {
-            PathScope scope(path, a.kind == Kind::map ? "[].0" : "[]");
-            if (!walk(*sa.key, *sb.key, below_a, below_b, true))
-            {
-               out.code = "key-type-changed";
-               out.reason = std::string{"the key type of "} + what + " differs: " + out.reason;
-               return false;
-            }
-         }
-         if (a.kind == Kind::set)
-            return true;
-         // The entry is a tuple (key, value): its width, then the value.
-         const AnyType *entry_a, *entry_b;
-         if (!good(true, codec_a.alias(**sa.element, entry_a)) ||
-             !good(false, codec_b.alias(**sb.element, entry_b)))
-            return false;
-         {
-            PathScope scope(path, "[]");
-            if (!widths(*entry_a, *entry_b, below_a, below_b, "the map entry"))
-               return false;
-         }
-         PathScope scope(path, "[].1");
-         return walk(*sa.value, *sb.value, below_a, below_b, exact);
+         // the keys are the same type, in both relations. The entry and
+         // the mapped value follow (resume).
+         Frame &frame = push(frames, Frame::Kind::key, exact, below_a, below_b);
+         frame.key = std::make_unique<KeyState>(KeyState{sa, sb, what, a.kind == Kind::map});
+         path += a.kind == Kind::map ? "[].0" : "[]";
+         next = {sa.key, sb.key, below_a, below_b, true};
+         descend = true;
+         return true;
       }
       case Kind::variant:
       {
@@ -960,27 +1053,119 @@ class Comparer
          if (names && !find_attribute(va.attributes, "untagged") !=
                           !find_attribute(vb.attributes, "untagged"))
             return fail("text-form-changed", "an untagged variant on one side only");
-         for (std::size_t i = 0; i < va.members.size(); ++i)
-         {
-            const auto &ma = va.members[i], &mb = vb.members[i];
-            if (names && ma.name != mb.name)
-               return fail("alternative-renamed", "alternative " + std::to_string(i) +
-                                                      " was renamed or reordered (\"" + ma.name +
-                                                      "\" -> \"" + mb.name + "\")");
-            PathScope scope(path, "<" + ma.name + ">");
-            if (!ma.type.get() || !mb.type.get())
-               return fail("malformed-schema", "null schema box");
-            if (!walk(*ma.type, *mb.type, below_a, below_b, exact))
-               return false;
-         }
+         // The alternatives follow, one by one (resume).
+         Frame &frame = push(frames, Frame::Kind::variant, exact, below_a, below_b);
+         frame.variant_a = &va;
+         frame.variant_b = &vb;
          return true;
       }
       case Kind::record:
          if (!fixed_size())
             return false;
-         return record(a, b, pa, pb, exact);
+         return record(a, b, pa, pb, exact, frames);
       default:
          return fail("malformed-schema", "a type the codec does not support");
+      }
+   }
+
+
+   // The pair beneath the top frame is compatible: the frame's pair goes on.
+   // True with `descend`: `next` is the next pair to compare for it. True
+   // without: the frame's pair is compatible too, and the frame is gone.
+   bool resume(std::vector<Frame> &frames, Visit &next, bool &descend)
+   {
+      Frame &frame = frames.back();
+      path.resize(frame.path_size);
+      const Pos below_a{frame.cap_a, std::nullopt}, below_b{frame.cap_b, std::nullopt};
+      switch (frame.kind)
+      {
+      case Frame::Kind::last:
+         break;
+      case Frame::Kind::key:
+      {
+         const KeyState &state = *frame.key;
+         if (!state.map)
+            break;
+         // (the key is done: what fails from here on is not the key's)
+         frame.kind = Frame::Kind::last;
+         // The entry is a tuple (key, value): its width, then the value.
+         const AnyType *entry_a, *entry_b;
+         if (!good(true, codec_a.alias(**state.a.element, entry_a)) ||
+             !good(false, codec_b.alias(**state.b.element, entry_b)))
+            return false;
+         path += "[]";
+         if (!widths(*entry_a, *entry_b, below_a, below_b, "the map entry"))
+            return false;
+         path.resize(frame.path_size);
+         path += "[].1";
+         next = {state.a.value, state.b.value, below_a, below_b, frame.exact};
+         descend = true;
+         return true;
+      }
+      case Frame::Kind::variant:
+      {
+         const auto &va = *frame.variant_a, &vb = *frame.variant_b;
+         if (frame.next == va.members.size())
+            break;
+         const std::size_t i = frame.next++;
+         const auto &ma = va.members[i], &mb = vb.members[i];
+         if (names && ma.name != mb.name)
+            return fail("alternative-renamed", "alternative " + std::to_string(i) +
+                                                   " was renamed or reordered (\"" + ma.name +
+                                                   "\" -> \"" + mb.name + "\")");
+         path += "<" + ma.name + ">";
+         if (!ma.type.get() || !mb.type.get())
+            return fail("malformed-schema", "null schema box");
+         next = {ma.type.get(), mb.type.get(), below_a, below_b, frame.exact};
+         descend = true;
+         return true;
+      }
+      case Frame::Kind::record:
+         if (!record_next(frame, next, descend))
+            return false;
+         if (descend)
+            return true;
+         if (!record_end(frame))
+            return false;
+         break;
+      }
+      frames.pop_back();
+      return true;
+   }
+
+   // Compares the two types, at the positions that hold them. It does not
+   // call itself: the pairs it is inside of are `frames`, on the heap, and
+   // the stack it uses is the same for every type (see Frame).
+   bool walk(const AnyType &ta, const AnyType &tb, const Pos &pa, const Pos &pb, bool exact)
+   {
+      std::vector<Frame> frames;
+      const std::size_t path_size = path.size();
+      Visit now{&ta, &tb, pa, pb, exact}, next;
+      while (true)
+      {
+         bool descend = false;
+         bool ok = enter(now, frames, next, descend);
+         while (ok && !descend)
+         {
+            if (frames.empty())
+               return true;
+            ok = resume(frames, next, descend);
+         }
+         if (!ok)
+         {
+            // The first rule broken is reported; beneath the key of a map /
+            // set it is reported as the key's.
+            for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame)
+               if (frame->kind == Frame::Kind::key)
+               {
+                  out.code = "key-type-changed";
+                  out.reason = std::string{"the key type of "} + frame->key->what +
+                               " differs: " + out.reason;
+               }
+            path.resize(path_size);
+            return false;
+         }
+         now = next;
       }
    }
 

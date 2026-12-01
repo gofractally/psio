@@ -116,82 +116,141 @@ codec_status Codec<W>::key_octet(const schema_types::AnyType &element, bool &oct
    return codec_ok();
 }
 
+// The walk keeps its own stack: the native stack does not grow with the
+// nesting of the key type. `active` holds the types of the nodes it is
+// inside of (no more than kMaxValidationDepth + 1 of them).
 template <std::size_t W>
 codec_status Codec<W>::has_key(const schema_types::AnyType &input,
                                std::vector<const schema_types::AnyType *> &active) const
 {
    static constexpr const char *none = "pssz IR: the key type of a map / set has no key encoding";
-   const schema_types::AnyType *type;
-   bool boxed = false;
-   PSIO_PSSZ_IR_TRY(resolve(input, type, &boxed));
-   if (boxed)
-      return fail(none);
-   if (std::find(active.begin(), active.end(), type) != active.end())
-      return codec_ok();
-   PSIO_PSSZ_IR_TRY(depth(active.size()));
-   active.push_back(type);
-   auto child = [&](const schema_types::Box<schema_types::AnyType> &box) -> codec_status
+   // A node whose parts are checked one by one: `next` is the part to check
+   // next. `only`: the one part is that type (the mapped value of a map).
+   struct Frame
    {
-      if (!box.get())
-         return fail("pssz IR: null schema box");
-      return has_key(*box, active);
+      const schema_types::AnyType *type;
+      const schema_types::AnyType *only;
+      std::size_t next;
    };
-   auto status = std::visit(
-       [&](const auto &t) -> codec_status
-       {
-          using T = std::decay_t<decltype(t)>;
-          if constexpr (std::is_same_v<T, schema_types::Int>)
-          {
-             std::size_t size;
-             PSIO_PSSZ_IR_TRY(int_size(t, size));
-             return t.bits == 1 ? fail(none) : codec_ok();
-          }
-          else if constexpr (std::is_same_v<T, schema_types::Float>)
-          {
-             std::size_t size;
-             return float_size(t, size);
-          }
-          else if constexpr (std::is_same_v<T, schema_types::Option> ||
-                             std::is_same_v<T, schema_types::List> ||
-                             std::is_same_v<T, schema_types::BoundedList> ||
-                             std::is_same_v<T, schema_types::Array>)
-             return child(t.type);
-          else if constexpr (std::is_same_v<T, schema_types::Tuple>)
-          {
-             for (const auto &member : t.members)
-                PSIO_PSSZ_IR_TRY(child(member));
-             return codec_ok();
-          }
-          else if constexpr (std::is_same_v<T, schema_types::Struct> ||
-                             std::is_same_v<T, schema_types::Object> ||
-                             std::is_same_v<T, schema_types::Variant>)
-          {
-             for (const auto &member : t.members)
-                PSIO_PSSZ_IR_TRY(child(member.type));
-             return codec_ok();
-          }
-          else if constexpr (std::is_same_v<T, schema_types::Custom>)
-          {
-             if (t.id == "bool" || t.id == "char" || t.id == "bitvector" ||
-                 byte_adapter_id(t.id))
-                return codec_ok();
-             if (assoc_id(t.id))
-             {
-                AssocShape shape;
-                PSIO_PSSZ_IR_TRY(assoc_shape(t, shape));
-                return shape.value ? has_key(*shape.value, active) : codec_ok();
-             }
-             return fail(none);
-          }
-          else if constexpr (std::is_same_v<T, schema_types::Nested>)
-             // The key of a byte list, whatever the inner type is.
-             return t.type.get() ? codec_ok() : fail("pssz IR: null schema box");
-          else
-             return fail(none);
-       },
-       type->value);
-   active.pop_back();
-   return status;
+   std::vector<Frame> frames;
+   PathFloor floor{active, active.size()};
+   const schema_types::AnyType *at = &input;
+   while (true)
+   {
+      if (at)
+      {
+         const schema_types::AnyType *type;
+         bool boxed = false;
+         PSIO_PSSZ_IR_TRY(resolve(*at, type, &boxed));
+         at = nullptr;
+         if (boxed)
+            return fail(none);
+         if (std::find(active.begin(), active.end(), type) == active.end())
+         {
+            PSIO_PSSZ_IR_TRY(depth(active.size()));
+            bool parts = false;
+            const schema_types::AnyType *only = nullptr;
+            PSIO_PSSZ_IR_TRY(std::visit(
+                [&](const auto &t) -> codec_status
+                {
+                   using T = std::decay_t<decltype(t)>;
+                   if constexpr (std::is_same_v<T, schema_types::Int>)
+                   {
+                      std::size_t size;
+                      PSIO_PSSZ_IR_TRY(int_size(t, size));
+                      return t.bits == 1 ? fail(none) : codec_ok();
+                   }
+                   else if constexpr (std::is_same_v<T, schema_types::Float>)
+                   {
+                      std::size_t size;
+                      return float_size(t, size);
+                   }
+                   else if constexpr (std::is_same_v<T, schema_types::Option> ||
+                                      std::is_same_v<T, schema_types::List> ||
+                                      std::is_same_v<T, schema_types::BoundedList> ||
+                                      std::is_same_v<T, schema_types::Array> ||
+                                      std::is_same_v<T, schema_types::Tuple> ||
+                                      std::is_same_v<T, schema_types::Struct> ||
+                                      std::is_same_v<T, schema_types::Object> ||
+                                      std::is_same_v<T, schema_types::Variant>)
+                   {
+                      parts = true;
+                      return codec_ok();
+                   }
+                   else if constexpr (std::is_same_v<T, schema_types::Custom>)
+                   {
+                      if (t.id == "bool" || t.id == "char" || t.id == "bitvector" ||
+                          byte_adapter_id(t.id))
+                         return codec_ok();
+                      if (assoc_id(t.id))
+                      {
+                         AssocShape shape;
+                         PSIO_PSSZ_IR_TRY(assoc_shape(t, shape));
+                         only = shape.value;
+                         return codec_ok();
+                      }
+                      return fail(none);
+                   }
+                   else if constexpr (std::is_same_v<T, schema_types::Nested>)
+                      // The key of a byte list, whatever the inner type is.
+                      return t.type.get() ? codec_ok() : fail("pssz IR: null schema box");
+                   else
+                      return fail(none);
+                },
+                type->value));
+            if (parts || only)
+            {
+               active.push_back(type);
+               frames.push_back({type, only, 0});
+            }
+         }
+      }
+      // A node is finished (or a frame was pushed just now): the node above
+      // goes on with its next part.
+      while (true)
+      {
+         if (frames.empty())
+            return codec_ok();
+         Frame &frame = frames.back();
+         const std::size_t i = frame.next++;
+         if (frame.only)
+         {
+            if (i == 0)
+               at = frame.only;
+         }
+         else
+         {
+            const schema_types::Box<schema_types::AnyType> *box = nullptr;
+            const auto &value = frame.type->value;
+            if (auto option = std::get_if<schema_types::Option>(&value))
+               box = i == 0 ? &option->type : nullptr;
+            else if (auto list = std::get_if<schema_types::List>(&value))
+               box = i == 0 ? &list->type : nullptr;
+            else if (auto bounded = std::get_if<schema_types::BoundedList>(&value))
+               box = i == 0 ? &bounded->type : nullptr;
+            else if (auto array = std::get_if<schema_types::Array>(&value))
+               box = i == 0 ? &array->type : nullptr;
+            else if (auto tuple = std::get_if<schema_types::Tuple>(&value))
+               box = i < tuple->members.size() ? &tuple->members[i] : nullptr;
+            else if (auto record = std::get_if<schema_types::Struct>(&value))
+               box = i < record->members.size() ? &record->members[i].type : nullptr;
+            else if (auto object = std::get_if<schema_types::Object>(&value))
+               box = i < object->members.size() ? &object->members[i].type : nullptr;
+            else if (auto variant = std::get_if<schema_types::Variant>(&value))
+               box = i < variant->members.size() ? &variant->members[i].type : nullptr;
+            if (box)
+            {
+               if (!box->get())
+                  return fail("pssz IR: null schema box");
+               at = box->get();
+            }
+         }
+         if (at)
+            break;
+         frames.pop_back();
+         active.pop_back();
+      }
+   }
 }
 
 template <std::size_t W>
