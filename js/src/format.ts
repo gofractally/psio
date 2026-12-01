@@ -54,7 +54,7 @@ export interface Format {
 }
 
 const utf8 = new TextEncoder();
-const fromText = new TextDecoder('utf-8', { fatal: true });
+const fromText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function textFormat(name: 'json' | 'ijson'): Format {
   return {

@@ -43,7 +43,8 @@ export type PjsonValue = null | boolean | number | bigint | string | Uint8Array 
   PjsonValue[] | Map<string, PjsonValue> | { [key: string]: PjsonValue };
 
 const utf8 = new TextEncoder();
-const text = new TextDecoder('utf-8', { fatal: true });
+// ignoreBOM: U+FEFF at the start of a string is a character of it.
+const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const sizes = [1, 2, 4, 8, 1, 2, 4, 8, 4, 8];
 const max128 = (1n << 128n) - 1n;
 function require(condition: unknown, message: string): asserts condition {
@@ -624,8 +625,10 @@ function canonical(value: PjsonValue, depth = 0, anonymous = false): Uint8Array 
     return numberArray(elements) ?? genericNumbers(elements);
   }
   if (value instanceof PjsonRows) {
-    if (value.records.length === 0) return EMPTY_ARRAY;
-    return canonicalRows(value.records.map(r => r instanceof PjsonObject ? r.entries : [...r.entries()]), depth, anonymous);
+    // Rows are the array of their records: they are written as rows when
+    // every record has the keys of the first, in its order, and as the
+    // records they are otherwise. No key is taken from another record.
+    return canonicalArray(value.records, depth, anonymous);
   }
   if (Array.isArray(value)) return canonicalArray(value, depth, anonymous);
   const entries = entriesOf(value)!;

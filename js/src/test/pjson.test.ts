@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { createXXHash3 } from 'hash-wasm';
-import { PjsonError, pjsonCanonicalize, pjsonDecode, pjsonEncode, pjsonLazy, pjsonValidate } from '../index.js';
+import { PjsonError, PjsonObject, PjsonRows, type PjsonValue, pjsonCanonicalize, pjsonDecode, pjsonEncode, pjsonLazy, pjsonValidate } from '../index.js';
 import { xxh3 } from '../xxh3.js';
 
 function prng(seed: number): () => number {
@@ -188,4 +188,63 @@ test('pjson: truncated and mutated bytes fail only with a PjsonError', () => {
   assert.equal(pjsonValidate(null as never), false);
   console.log('pjson fuzz:', JSON.stringify(stats));
   assert.ok(stats.accepted > 500 && stats.rejected > 2000);
+});
+
+function entriesIn(v: unknown): [unknown, unknown][] {
+  if (v instanceof PjsonObject) return v.entries;
+  return v instanceof Map ? [...v.entries()] : Object.entries(v as object);
+}
+
+// U+FEFF at the start of a string or a key is a character of it, as in C++
+// and Rust: it is not a byte order mark to drop.
+test('pjson: a leading U+FEFF is kept in strings and keys', () => {
+  for (const value of ['﻿x', '﻿', 'x﻿', '﻿﻿x']) {
+    const bytes = pjsonEncode(value);
+    assert.ok(pjsonValidate(bytes), JSON.stringify(value));
+    assert.equal(pjsonDecode(bytes), value);
+    assert.equal(pjsonLazy.decode(bytes), value);
+    assert.deepEqual(pjsonCanonicalize(bytes), bytes);
+    const keyed = pjsonEncode({ [value]: 1, plain: value });
+    assert.ok(pjsonValidate(keyed), JSON.stringify(value));
+    const entries = entriesIn(pjsonDecode(keyed));
+    assert.deepEqual(entries.map(([k]) => k).sort(), [value, 'plain'].sort());
+    assert.ok(entries.some(([k, v]) => k === 'plain' && v === value));
+    // Rows: the key is in the row schema.
+    const rows = pjsonEncode([{ [value]: 1 }, { [value]: 2 }]);
+    assert.ok(pjsonValidate(rows));
+    assert.deepEqual(pjsonCanonicalize(rows), rows);
+  }
+});
+
+// Rows are records with the same keys in the same order. Records that are
+// not are still an array of those records: no key is taken from another row.
+test('pjson: PjsonRows whose records differ encode as the records they are', () => {
+  const keysOf = (v: unknown) => entriesIn(v).map(([k]) => k);
+  const decodedRecords = (bytes: Uint8Array): unknown[] => {
+    const v = pjsonDecode(bytes) as unknown;
+    return v instanceof PjsonRows ? v.records : (v as unknown[]);
+  };
+  const shapes: Map<string, PjsonValue>[][] = [
+    [new Map([['a', 1n]]), new Map([['b', 2n]])],
+    [new Map([['a', 1n], ['b', 2n]]), new Map([['b', 2n], ['a', 1n]])],
+    [new Map([['a', 1n]]), new Map([['a', 1n], ['b', 2n]])],
+    [new Map([['a', 1n], ['b', 2n]]), new Map([['a', 1n]])],
+    [new Map(), new Map()],
+    [new Map(), new Map([['a', 1n]])],
+    [new Map([['k'.repeat(255), 1n]]), new Map([['k'.repeat(255), 2n]])],
+    [new Map([['a', 1n]]), new Map([['a', 2n]])],
+  ];
+  for (const records of shapes) {
+    const label = JSON.stringify(records.map(r => [...r.keys()].map(k => k.slice(0, 4))));
+    for (const value of [new PjsonRows(records), new PjsonRows(records, ['z'])]) {
+      const bytes = pjsonEncode(value);
+      assert.ok(pjsonValidate(bytes), label);
+      assert.deepEqual(pjsonCanonicalize(bytes), bytes, label);
+      // The same bytes as the array of the same records.
+      assert.deepEqual(bytes, pjsonEncode(records), label);
+      const back = decodedRecords(bytes);
+      assert.equal(back.length, records.length, label);
+      back.forEach((r, i) => assert.deepEqual(keysOf(r), [...records[i].keys()], label));
+    }
+  }
 });
