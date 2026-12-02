@@ -2876,6 +2876,9 @@ namespace psio::graphql::pql
          std::span<const char>                  heap_;
          const std::vector<std::string>&        keys_;
          const ::psio::pssz_ir::CustomHandlers* handlers_;
+         // Zero-size elements the argument values have produced so far: one
+         // count for the query (pssz_ir::zero_size_element_limit).
+         std::size_t                            zero_size_ = 0;
 
          bool fail(std::string why)
          {
@@ -3056,7 +3059,8 @@ namespace psio::graphql::pql
             std::string json;
             bool        has_unknown = false;
             const auto  status =
-               ::psio::pssz_ir::pssz_to_json(schema_.ir, type, ::psio::ijson{}, bytes, json, &has_unknown, handlers_);
+               ::psio::pssz_ir::pssz_to_json(schema_.ir, type, ::psio::ijson{}, bytes, json, &has_unknown, handlers_,
+                                             nullptr, &zero_size_);
             if (!status.ok())
                return fail("an argument value that is not valid: " + std::string{status.error().what});
             if (has_unknown)

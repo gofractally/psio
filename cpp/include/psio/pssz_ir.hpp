@@ -152,6 +152,15 @@ inline bool operator==(const Variant &a, const Variant &b)
           (!a.payload ? !b.payload : b.payload && *a.payload == *b.payload);
 }
 
+// A fixed-count array of elements that take no bytes (an empty record, an
+// array of none) has nothing in the input behind its count: the bytes say
+// nothing about how many there are, the schema does. Such arrays nest and
+// sit beside each other, so the limit is on the whole decode, not on one
+// array: a decode that would produce more than this many zero-size elements
+// is refused. A schema from elsewhere could otherwise name 2^60 of them and
+// have a reader produce each.
+inline constexpr std::size_t zero_size_element_limit = std::size_t{1} << 20;
+
 namespace detail
 {
 inline codec_status fail(const char *message)
@@ -2114,7 +2123,15 @@ template <std::size_t W> class Codec
             return fail("pssz IR: fixed sequence size overflow");
          if (count * info.size != bytes.size())
             return fail("pssz IR: fixed sequence span mismatch");
-         // Zero-size elements carry no bytes: never reserve for them.
+         // Zero-size elements carry no bytes: never reserve for them, and
+         // never count through more of them than the decode is allowed.
+         if (!info.size)
+         {
+            std::size_t &used = zero_size_shared ? *zero_size_shared : zero_size_elements;
+            if (used > zero_size_element_limit || count > zero_size_element_limit - used)
+               return fail("pssz IR: zero-size element count exceeds the implementation limit");
+            used += count;
+         }
          out.reserve(info.size ? count : 0);
          for (std::size_t i = 0; i < count; ++i)
          {
@@ -2151,6 +2168,11 @@ template <std::size_t W> class Codec
  public:
    bool has_unknown = false;
    bool allow_unknown = false;
+   // How many elements that take no bytes this decode has produced (see
+   // zero_size_element_limit). A caller that reads one value in several
+   // decodes gives them one count to share.
+   std::size_t zero_size_elements = 0;
+   std::size_t *zero_size_shared = nullptr;
    // nested_bytes::opaque: a Nested node is read and written as Bytes.
    bool opaque_nested = false;
    // The registry of custom handlers, or null: structure only.
@@ -2952,10 +2974,12 @@ template <std::size_t W>
 decode_compatible(const schema_types::Schema &schema, const schema_types::AnyType &root,
                   std::span<const char> bytes, Value &output, bool &has_unknown,
                   const CustomHandlers *custom = nullptr,
-                  nested_bytes nested = nested_bytes::typed)
+                  nested_bytes nested = nested_bytes::typed,
+                  std::size_t *zero_size_used = nullptr)
 {
    detail::Codec<W> codec(schema, custom, nested);
    codec.allow_unknown = true;
+   codec.zero_size_shared = zero_size_used;
    Value value;
    auto status = codec.metadata(root);
    if (!status.ok())
@@ -3012,9 +3036,11 @@ template <std::size_t W>
                                               std::span<const char> bytes, Value &output,
                                               bool &has_unknown,
                                               const CustomHandlers *custom = nullptr,
-                                              nested_bytes nested = nested_bytes::typed)
+                                              nested_bytes nested = nested_bytes::typed,
+                                              std::size_t *zero_size_used = nullptr)
 {
-   return decode_compatible<0>(schema, root, bytes, output, has_unknown, custom, nested);
+   return decode_compatible<0>(schema, root, bytes, output, has_unknown, custom, nested,
+                               zero_size_used);
 }
 // Checks `bytes` against the schema without keeping the value: structure,
 // and with a registry the invariants of its custom types.

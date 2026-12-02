@@ -671,6 +671,9 @@ class JsonTranscoder
       const CustomHandlers::Handler *const *handler;  // by Node::custom
       bool unknown = false;
       codec_status status{};
+      // Zero-size elements the nodes given to pssz_to_json have produced so
+      // far: one count for the value (zero_size_element_limit).
+      std::size_t zero_size = 0;
    };
    static bool fail(Walk &walk, const char *what)
    {
@@ -690,15 +693,16 @@ class JsonTranscoder
 
    template <typename Tag>
    codec_status existing_as(Tag tag, const schema_types::AnyType &type, std::span<const char> bytes,
-                         std::string &out, bool *has_unknown) const
+                         std::string &out, bool *has_unknown, std::size_t *zero_size) const
    {
-      return pssz_to_json(*schema_, type, tag, bytes, out, has_unknown, handlers_);
+      return pssz_to_json(*schema_, type, tag, bytes, out, has_unknown, handlers_, nullptr, zero_size);
    }
    codec_status existing(bool ijson, const schema_types::AnyType &type,
-                         std::span<const char> bytes, std::string &out, bool *has_unknown) const
+                         std::span<const char> bytes, std::string &out, bool *has_unknown,
+                         std::size_t *zero_size = nullptr) const
    {
-      return ijson ? existing_as(::psio::ijson{}, type, bytes, out, has_unknown)
-                   : existing_as(::psio::json{}, type, bytes, out, has_unknown);
+      return ijson ? existing_as(::psio::ijson{}, type, bytes, out, has_unknown, zero_size)
+                   : existing_as(::psio::json{}, type, bytes, out, has_unknown, zero_size);
    }
 
    // The registry's handlers of the ids in use, when each is still what the
@@ -1062,7 +1066,8 @@ class JsonTranscoder
          std::string text;
          bool unknown = false;
          auto status =
-             existing(walk.ijson, *node.type, std::span<const char>{p, size}, text, &unknown);
+             existing(walk.ijson, *node.type, std::span<const char>{p, size}, text, &unknown,
+                      &walk.zero_size);
          if (!status.ok())
          {
             walk.status = std::move(status);
