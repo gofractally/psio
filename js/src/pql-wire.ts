@@ -10,7 +10,7 @@
 //
 // The bytes are those of docs/pql.md.
 
-import { PsszSchema, type PsszType, type PsszTypeInput } from './pssz.js';
+import { PsszSchema, type IrAnyType, type IrMember, type PsszType, type PsszTypeInput } from './pssz.js';
 import type { GraphqlArgument, GraphqlPos, GraphqlValue } from './graphql-parser.js';
 
 // ── Constants (exec.rs) ─────────────────────────────────────────────────────
@@ -364,6 +364,83 @@ export function writeValueJson(
   }
 }
 
+// ── Members a type does not have ────────────────────────────────────────────
+
+/** What a client says when a request is asked for of a query with parameters and no values. */
+export const PQL_NEEDS_VALUES = 'the query has parameters: a request needs their values';
+
+/** @internal The type `ty` names, through aliases; `null` for a name `types` does not have. */
+export function resolveWire(types: readonly IrMember[], ty: IrAnyType): IrAnyType | null {
+  for (let i = 0; i <= types.length; ++i) {
+    if (ty?.value?.type !== 'Type') return ty ?? null;
+    const name = ty.value.value.type;
+    const found = types.find((member) => member.name === name);
+    if (!found) return null;
+    ty = found.type;
+  }
+  return null;
+}
+
+/**
+ * @internal The name of a member that an input object in `value` has and
+ * its type does not, or `null`. The JSON a value is encoded from is read as
+ * any JSON record is — unknown names are skipped — and a request must not
+ * carry what the service would not be told of, so a client looks first.
+ * `variable` gives the value of a variable inside `value`. A value that is
+ * not of the type's shape is the encoder's to refuse.
+ */
+export function unknownMember(
+  types: readonly IrMember[], ty: IrAnyType, value: GraphqlValue,
+  variable: (name: string) => GraphqlValue | null, depth = 0,
+): string | null {
+  if (depth > 64) return null;
+  if (value.kind === 'Variable') {
+    const inner = variable(value.name);
+    if (inner === null) return null;
+    value = inner;
+  }
+  const resolved = resolveWire(types, ty);
+  if (!resolved) return null;
+  const node = resolved.value;
+  const next = (to: IrAnyType, of: GraphqlValue) => unknownMember(types, to, of, variable, depth + 1);
+  switch (node.type) {
+    case 'Option':
+      return next(node.value.type, value);
+    case 'Custom':
+      return node.value.id === 'box' ? next(node.value.type, value) : null;
+    case 'Struct':
+    case 'Object':
+      if (value.kind !== 'Object') return null;
+      for (const given of value.fields) {
+        const member = node.value.members.find((m) => m.name === given.name);
+        if (!member) return given.name;
+        const inner = next(member.type, given.value);
+        if (inner !== null) return inner;
+      }
+      return null;
+    case 'List':
+    case 'BoundedList':
+    case 'Array':
+      if (value.kind !== 'List') return null;
+      for (const item of value.items) {
+        const inner = next(node.value.type, item);
+        if (inner !== null) return inner;
+      }
+      return null;
+    case 'Tuple': {
+      if (value.kind !== 'List') return null;
+      const count = Math.min(node.value.members.length, value.items.length);
+      for (let i = 0; i < count; ++i) {
+        const inner = next(node.value.members[i], value.items[i]);
+        if (inner !== null) return inner;
+      }
+      return null;
+    }
+    default:
+      return null;
+  }
+}
+
 // ── Values in heap form ─────────────────────────────────────────────────────
 
 /** @internal How a value of one type is carried in a heap or in a request's values. */
@@ -413,6 +490,8 @@ export interface PqlParameterInfo {
  */
 export function packValues(
   parameters: readonly PqlParameterInfo[], codec: (index: number) => PqlArgCodec, values: PqlVariables,
+  /** The named wire types, and the wire type of parameter `index`: a value with a member its type lacks is refused. */
+  types: readonly IrMember[], wire: (index: number) => IrAnyType,
 ): Uint8Array {
   const refuse = (message: string, cause?: unknown): never => {
     throw new PqlRequestError(message, cause === undefined ? undefined : { cause });
@@ -444,6 +523,8 @@ export function packValues(
     const text: string[] = [];
     writeValueJson(value, 0, text, refuse, () => refuse("A variable's value cannot hold a variable."));
     const json = text.join('');
+    const extra = unknownMember(types, wire(index), value, () => null);
+    if (extra !== null) refuse(`Variable "$${parameter.name}" has a member "${extra}" that its type does not have.`);
     let how: PqlArgCodec;
     let encoded: Uint8Array;
     try {
@@ -482,8 +563,13 @@ export function packValues(
   return out;
 }
 
-/** @internal A request body: the signature (u64, little-endian), the query, and the values of its parameters. */
+/**
+ * @internal A request body: the signature (u64, little-endian), the query,
+ * and the values of its parameters. A query with parameters has no request
+ * without them: throws a `PqlRequestError`.
+ */
 export function requestBytes(signature: bigint, pql: Uint8Array, values?: Uint8Array): Uint8Array {
+  if (!values && pql.length > 3 && pql[3] !== 0) throw new PqlRequestError(PQL_NEEDS_VALUES);
   const request = new Uint8Array(8 + pql.length + (values?.length ?? 0));
   new DataView(request.buffer).setBigUint64(0, BigInt.asUintN(64, signature), true);
   request.set(pql, 8);
@@ -589,6 +675,8 @@ export function readAnswerFrame(query: PqlFieldMap, answer: Uint8Array, dataJson
         return out.join('');
       }
       case 2:
+        // Exactly that byte: anything after it is no answer a service gives.
+        if (answer.length !== 1) throw new PqlAnswerError(NOT_AN_ANSWER);
         return requestError(OTHER_DEFINITIONS);
       default:
         throw new PqlAnswerError(NOT_AN_ANSWER);

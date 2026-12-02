@@ -56,11 +56,9 @@ import {
   type GraphqlValue,
 } from './graphql-parser.js';
 import {
-  PQL_PARAM_DEFAULT, PQL_PARAM_REQUIRED, PqlAnswerError, PqlError, PqlRequestError, describeError, heapCodec, packValues,
-  readAnswerFrame, readVariables, requestBytes, requestError, sameWire, writeValueJson, type PqlArgCodec, type PqlVariables,
+  PQL_PARAM_DEFAULT, PQL_PARAM_REQUIRED, PqlError, PqlRequestError, describeError, heapCodec, packValues,
+  readAnswerFrame, readVariables, requestBytes, sameWire, unknownMember, writeValueJson, type PqlArgCodec, type PqlVariables,
 } from './pql-wire.js';
-// (A cycle: pql-introspection.ts compiles with this module. Neither uses the other while loading.)
-import { introspect, isIntrospection } from './pql-introspection.js';
 
 // ── Constants (exec.rs) ─────────────────────────────────────────────────────
 
@@ -403,11 +401,12 @@ export interface PqlQuery {
   /** The bytes a service executes. */
   pql: Uint8Array;
   /**
-   * The request body: the signature (u64, little-endian), then `pql`. For a
-   * query with `parameters` this is not a whole request: `preparedRequest`
-   * adds the values.
+   * The request body: the signature (u64, little-endian), then `pql`. A
+   * query with `parameters` has no request without their values: reading
+   * this throws a `PqlRequestError` ("the query has parameters: a request
+   * needs their values"), and `preparedRequest` makes one.
    */
-  request: Uint8Array;
+  readonly request: Uint8Array;
   /** The response key of each field unit, in order. */
   keys: string[];
   /** The unit index of each field, in the same order. */
@@ -550,12 +549,14 @@ class Compiler {
   }
 
   /**
-   * The use of parameter `definition` as the argument `arg`: its unit is
-   * about to be written (the parameter is numbered when the query is
-   * whole). Its first use says what type it has and puts its default in the
-   * heap; every other use must be at that type.
+   * A variable given to an argument as its whole value: its declared type
+   * must be the argument's (the outer `!` aside), and one that may be null
+   * needs a default to feed a required argument. This is asked whether the
+   * variable's value is compiled in or is each request's, so a text is
+   * refused the same way whichever is done with it. Returns the default,
+   * when it is one that counts.
    */
-  private parameterUnit(definition: number, arg: PqlArg, field: GraphqlField): void {
+  private declared(definition: number, arg: PqlArg, field: GraphqlField): GraphqlValue | null {
     const variable = this.operation.variables[definition];
     const required = variable.type.kind === 'NonNull';
     const text = typeText(variable.type.kind === 'NonNull' ? variable.type.type : variable.type);
@@ -570,6 +571,18 @@ class Compiler {
         field.pos,
         `Variable "$${variable.name}" may be null and argument "${arg.name}" of field "${field.name}" is required: declare it "${text}!" or give it a default.`,
       );
+    return fallback;
+  }
+
+  /**
+   * The use of parameter `definition` as the argument `arg`: its unit is
+   * about to be written (the parameter is numbered when the query is
+   * whole). Its first use says what type it has and puts its default in the
+   * heap; every other use must be at that type.
+   */
+  private parameterUnit(definition: number, arg: PqlArg, field: GraphqlField): void {
+    const variable = this.operation.variables[definition];
+    const fallback = this.declared(definition, arg, field);
     const first = this.uses[definition];
     if (first) {
       if (!sameWire(first.arg.ty, arg.ty))
@@ -596,6 +609,10 @@ class Compiler {
     const parts: string[] = [];
     this.json(value, field.pos, 0, parts);
     const text = parts.join('');
+    const extra = unknownMember(this.schema.ir.types, arg.ty, value, (name) =>
+      this.variables.get(name) ?? this.operation.variables.find((v) => v.name === name)?.default ?? null);
+    if (extra !== null)
+      fail(field.pos, `Argument "${arg.name}" of field "${field.name}" has a member "${extra}" that its type does not have.`);
     let encoded: Uint8Array;
     try {
       encoded = codec.type.jsonToPssz(text, 'ijson');
@@ -812,6 +829,9 @@ class Compiler {
           continue;
         }
         const value = written.kind === 'Variable' ? this.variable(written.name, field.pos) : written;
+        // Its value is compiled in; its declaration is held to what a parameter's is.
+        if (written.kind === 'Variable')
+          this.declared(this.operation.variables.findIndex((v) => v.name === written.name), described.args[index], field);
         // A variable with no value: the argument is not given.
         if (value === null) continue;
         given.push({ index, value: value.kind === 'Null' ? null : value });
@@ -988,16 +1008,25 @@ function compile(
   } catch (e) {
     fail(selected.pos, describeError(e));
   }
-  return {
+  const query = {
     pql,
-    request: requestBytes(compiler.signature, pql),
     keys: compiler.keys,
     units: compiler.fieldUnits,
     positions: compiler.positions,
     signature: compiler.signature,
     responseType,
     parameters,
-  };
+  } as PqlQuery;
+  // A query with parameters has no request without their values: asking for
+  // one is refused, not answered with a body that stops short.
+  const { signature } = compiler;
+  let request: Uint8Array | undefined;
+  Object.defineProperty(query, 'request', {
+    // (Not enumerable where it throws: a copy or a comparison of the query does not ask for it.)
+    enumerable: parameters.length === 0,
+    get: () => (request ??= requestBytes(signature, pql)),
+  });
+  return query;
 }
 
 /**
@@ -1022,7 +1051,7 @@ export function preparedValues(
     let found = state.parameters.get(parameter);
     if (!found) state.parameters.set(parameter, (found = heapCodec(state.pssz.type(parameter.wire))));
     return found;
-  }, values);
+  }, values, schema.ir.types, (index) => parameters[index].wire);
 }
 
 /**
@@ -1051,9 +1080,11 @@ const irRecord = (members: IrMember[]): IrAnyType => ({ value: { type: 'Object',
  * fit the schema.
  */
 export function deriveResponseType(schema: PqlSchema, pql: Uint8Array, keys: readonly string[]): IrAnyType {
-  if (pql.length < 8) throw new PqlError(MALFORMED);
+  // The header: 'p', 1, the operation, and units that are all there.
+  if (!(pql instanceof Uint8Array) || pql.length < 8 || pql[0] !== 0x70 || pql[1] !== 1 || pql[2] > 1)
+    throw new PqlError(MALFORMED);
   const count = pql[4] | (pql[5] << 8);
-  if (pql.length < 8 + 2 * count) throw new PqlError(MALFORMED);
+  if (pql.length < 8 + 2 * count + 4 * pql[3] + (pql[6] | (pql[7] << 8))) throw new PqlError(MALFORMED);
   let key = 0;
   const unit = (at: number): number => {
     if (at < 0 || at >= count) throw new PqlError(MALFORMED);
@@ -1201,126 +1232,4 @@ function readerOf(
 export function readAnswer(schema: PqlSchema, query: PqlQuery, answer: Uint8Array, options?: PqlReadOptions): string {
   return readAnswerFrame(query, answer, (data) =>
     readerOf(schema, query, options?.handlers, options?.plain ? 'json' : 'ijson').toJson(data, options?.limits ?? defaultReadLimits()));
-}
-
-// ── The client (service.rs) ─────────────────────────────────────────────────
-
-/** What a `PqlClient` asks its transport to send. */
-export type PqlPost =
-  /** Fetch the service's published schema bytes. */
-  | { kind: 'schema' }
-  /** Send this request body and return the answer bytes. */
-  | { kind: 'query'; body: Uint8Array };
-
-export type PqlTransport = (what: PqlPost) => Promise<Uint8Array>;
-
-export interface PqlClientOptions {
-  /** Write every 64-bit integer as a JSON number (`PqlReadOptions.plain`). */
-  plain?: boolean;
-  /** Handlers of the custom scalars, for every query. */
-  handlers?: PsszCustomHandlers;
-}
-
-export interface PqlRunOptions {
-  operationName?: string | null;
-  variables?: PqlVariables;
-}
-
-/** What `PqlClient.tryGraphql` has for a query. */
-export type PqlOutcome =
-  /** The GraphQL response. */
-  | { kind: 'answer'; json: string }
-  /** The query does not compile against the service's schema: the reason. Nothing was sent. */
-  | { kind: 'notCompiled'; message: string; error: PqlCompileError };
-
-/**
- * GraphQL text in, GraphQL JSON out, over a transport that carries bytes.
- *
- * It keeps the service's schema once it has it, compiles each query against
- * it, and reads the answer. When the service says the query was compiled for
- * other field definitions (it was upgraded), the schema is fetched again and
- * the query compiled again, once.
- *
- * An introspection query (`isIntrospection`) is answered here, from the
- * schema held (`introspect`): nothing but the schema is fetched for it.
- */
-export class PqlClient {
-  private published: PqlSchema | null = null;
-
-  constructor(private readonly transport: PqlTransport, private readonly options: PqlClientOptions = {}) {}
-
-  /** The schema in use, if one was fetched. */
-  get schema(): PqlSchema | null {
-    return this.published;
-  }
-
-  /**
-   * Runs `text`. The result is always a GraphQL response: `{"data":...}`,
-   * with `"errors"` when fields failed, or `{"errors":[...]}` when the query
-   * does not compile or the service refused it. It rejects for a failure of
-   * the transport (whatever the transport threw), a schema that cannot be
-   * read (`PqlSchemaError`) or an answer that cannot be read
-   * (`PqlAnswerError`).
-   */
-  async graphql(text: string, options?: PqlRunOptions): Promise<string> {
-    const outcome = await this.tryGraphql(text, options);
-    return outcome.kind === 'answer' ? outcome.json : requestError(outcome.message);
-  }
-
-  /**
-   * `graphql`, telling a query that does not compile apart from one that was
-   * answered: a caller with another way to send the text can then use it.
-   */
-  async tryGraphql(text: string, options?: PqlRunOptions): Promise<PqlOutcome> {
-    const handlers = this.options.handlers;
-    for (let attempt = 0; attempt < 2; ++attempt) {
-      if (!this.published) this.published = await this.fetchSchema();
-      const schema = this.published;
-      // A question about the schema is answered from the schema: the
-      // service has nothing that could.
-      if (isIntrospection(text)) return { kind: 'answer', json: introspect(schema, text, { variables: options?.variables }) };
-      let query: PqlQuery;
-      try {
-        query = compileQuery(schema, text, { ...options, handlers });
-      } catch (e) {
-        if (!(e instanceof PqlCompileError)) throw e;
-        // A query that does not compile against a stale schema may compile
-        // against the current one: ask before refusing it.
-        if (attempt === 0 && !(await this.isCurrent())) continue;
-        return { kind: 'notCompiled', message: e.toString(), error: e };
-      }
-      const answer = await this.transport({ kind: 'query', body: query.request });
-      if (answer instanceof Uint8Array && answer.length === 1 && answer[0] === 2) {
-        // The service was upgraded since the schema was fetched: get the
-        // new one and compile again. If it publishes the schema already
-        // held, compiling again would change nothing.
-        if (attempt === 0 && !(await this.isCurrent())) continue;
-        return {
-          kind: 'answer',
-          json: requestError(
-            'the service refused the query as compiled for other field definitions than the ones it publishes',
-          ),
-        };
-      }
-      return { kind: 'answer', json: readAnswer(schema, query, answer, { handlers, plain: this.options.plain }) };
-    }
-    throw new PqlAnswerError("the service's schema changed while the query was being sent");
-  }
-
-  private async fetchSchema(): Promise<PqlSchema> {
-    const bytes = await this.transport({ kind: 'schema' });
-    try {
-      return loadSchema(bytes);
-    } catch (e) {
-      throw new PqlSchemaError(`the service's schema cannot be read: ${describeError(e)}`, { cause: e });
-    }
-  }
-
-  /** Whether the schema held is the one the service publishes now. When it is not, the new one replaces it. */
-  private async isCurrent(): Promise<boolean> {
-    const fresh = await this.fetchSchema();
-    const current = this.published !== null && this.published.hash === fresh.hash;
-    this.published = fresh;
-    return current;
-  }
 }

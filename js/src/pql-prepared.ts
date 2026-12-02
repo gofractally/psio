@@ -244,7 +244,7 @@ export class PqlPrepared<Variables extends object = { readonly [name: string]: u
       parameters: this.parameters, schemaHash: this.schemaHash, codecs: this.codecs, pssz: this.pssz,
       responseType: this.responseType,
     } = parts);
-    this.bare = requestBytes(this.signature, this.pql);
+    this.bare = this.parameters.length === 0 ? requestBytes(this.signature, this.pql) : new Uint8Array(0);
     try {
       // (A type that is not PSSZ, or names a type the schema lacks, is refused here.)
       this.reader('ijson');
@@ -270,7 +270,13 @@ export class PqlPrepared<Variables extends object = { readonly [name: string]: u
    */
   request(values?: Variables | string | null): Uint8Array {
     if (this.parameters.length === 0) return this.bare.slice();
-    return requestBytes(this.signature, this.pql, packValues(this.parameters, (index) => this.codecs[index], values as PqlVariables));
+    return requestBytes(
+      this.signature, this.pql,
+      packValues(
+        this.parameters, (index) => this.codecs[index], values as PqlVariables,
+        this.pssz.ir.types, (index) => this.parameters[index].wire,
+      ),
+    );
   }
 
   /**

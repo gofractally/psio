@@ -192,7 +192,6 @@ export {
   PQL_SIGNATURE_START,
   PQL_TYPENAME_SIGNATURE,
   PqlSchema,
-  PqlClient,
   PqlError,
   PqlSchemaError,
   PqlCompileError,
@@ -210,12 +209,11 @@ export {
   type PqlPrepareOptions,
   type PqlParameter,
   type PqlReadOptions,
-  type PqlPost,
-  type PqlTransport,
-  type PqlClientOptions,
-  type PqlRunOptions,
-  type PqlOutcome,
 } from './pql.js';
+
+export {
+  PqlClient, type PqlPost, type PqlTransport, type PqlClientOptions, type PqlRunOptions, type PqlOutcome,
+} from './pql-client.js';
 
 // Introspection (`__schema`, `__type`), answered from the published schema.
 export { isIntrospection, introspect } from './pql-introspection.js';

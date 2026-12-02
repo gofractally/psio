@@ -16,9 +16,9 @@
 // `PqlTextError` and nothing else.
 
 import { PqlError, pqlArgCodec, type PqlArg, type PqlField, type PqlFieldType, type PqlQuery, type PqlSchema } from './pql.js';
-import { PQL_PARAM_DEFAULT, PQL_PARAM_REQUIRED, sameWire } from './pql-wire.js';
+import { PQL_PARAM_DEFAULT, PQL_PARAM_REQUIRED, resolveWire, sameWire } from './pql-wire.js';
 import { customScalars } from './pql-introspection.js';
-import { defaultReadLimits, type PsszCustomHandlers, type PsszReadLimits } from './pssz.js';
+import { defaultReadLimits, type IrAnyType, type IrMember, type PsszCustomHandlers, type PsszReadLimits } from './pssz.js';
 
 const SET = 0x1000;
 const ARGS = 0x2000;
@@ -133,16 +133,50 @@ export function toSdl(schema: PqlSchema): string {
 
 // ── pql to GraphQL ──────────────────────────────────────────────────────────
 
+/** Where a JSON value being written as a GraphQL literal is, in its type. */
+type Inside =
+  /** An object: the members of its type, when it is a record. */
+  | { kind: 'object'; members: readonly IrMember[] | null }
+  /** A list whose elements have one type. */
+  | { kind: 'list'; element: IrAnyType | null }
+  /** A tuple: the types of its elements, and the next one's index. */
+  | { kind: 'tuple'; members: readonly IrAnyType[]; next: number };
+
+/** The type a value of `ty` is written as: through aliases, optionals and boxes, none of which the text shows. */
+function writtenType(types: readonly IrMember[], ty: IrAnyType | null | undefined): IrAnyType | null {
+  for (let i = 0; i < 64 && ty; ++i) {
+    const resolved = resolveWire(types, ty);
+    if (!resolved) return null;
+    const node = resolved.value;
+    if (node.type === 'Option') ty = node.value.type;
+    else if (node.type === 'Custom' && node.value.id === 'box') ty = node.value.type;
+    else return resolved;
+  }
+  return null;
+}
+
 /**
- * JSON text as a GraphQL value. The two differ in one place: the names of an
- * object's members are not quoted in GraphQL. Everything else (numbers,
- * strings and their escapes, `true` / `false` / `null`, lists) is copied.
- * A scan with a stack, not a recursive parser.
+ * The JSON text `json`, a value of the type `ty`, as a GraphQL literal: an
+ * object's member names are written bare, and so is the name of an enum's
+ * value (`RED`, not `"RED"`: an enum literal is what GraphQL takes for an
+ * enum), and an integer that I-JSON writes as a string (one past 2^53) is an
+ * integer again. Everything else is as JSON has it. A scan with a stack,
+ * not a recursive parser.
  */
-function graphqlValue(json: string, out: string[]): void {
-  const inObject: boolean[] = [];
+function graphqlValue(types: readonly IrMember[], ty: IrAnyType, json: string, out: string[]): void {
+  const inside: Inside[] = [];
+  // The type of the value that comes next.
+  let expect = writtenType(types, ty);
   let keyNext = false;
   let at = 0;
+  // The type of the next element of the list or tuple a value is in (an
+  // object's next value has the type its key says).
+  const elementType = (): IrAnyType | null => {
+    const top = inside[inside.length - 1];
+    if (!top || top.kind === 'object') return null;
+    if (top.kind === 'list') return writtenType(types, top.element);
+    return writtenType(types, top.members[top.next++]);
+  };
   while (at < json.length) {
     const c = json[at];
     if (c === '"') {
@@ -155,24 +189,43 @@ function graphqlValue(json: string, out: string[]): void {
       }
       at += 1;
       const text = json.slice(start, at);
+      const name = text.slice(1, -1);
       if (keyNext) {
-        const name = text.slice(1, -1);
         if (!NAME.test(name)) fail(`an argument has a member named ${text}, which GraphQL cannot write`);
         out.push(name);
         keyNext = false;
-      } else out.push(text);
+        const top = inside[inside.length - 1];
+        expect =
+          top?.kind === 'object' && top.members ? writtenType(types, top.members.find((m) => m.name === name)?.type) : null;
+      } else if (
+        expect?.value.type === 'Enum' && NAME.test(name) && name !== 'true' && name !== 'false' && name !== 'null' &&
+        expect.value.value.members.some((member) => member.name === name)
+      )
+        out.push(name);
+      // I-JSON has an integer past 2^53 as a string; GraphQL has it as the integer it is.
+      else if (expect?.value.type === 'Int' && /^-?[0-9]+$/.test(name)) out.push(name);
+      else out.push(text);
     } else if (c === '{' || c === '[') {
-      inObject.push(c === '{');
+      const node = expect?.value;
+      if (c === '{')
+        inside.push({ kind: 'object', members: node && (node.type === 'Struct' || node.type === 'Object') ? node.value.members : null });
+      else if (node && (node.type === 'List' || node.type === 'BoundedList' || node.type === 'Array'))
+        inside.push({ kind: 'list', element: node.value.type });
+      else if (node && node.type === 'Tuple') inside.push({ kind: 'tuple', members: node.value.members, next: 0 });
+      else inside.push({ kind: 'list', element: null });
       keyNext = c === '{';
+      expect = elementType();
       out.push(c);
       at += 1;
     } else if (c === '}' || c === ']') {
-      inObject.pop();
+      inside.pop();
       keyNext = false;
+      expect = null;
       out.push(c);
       at += 1;
     } else if (c === ',') {
-      keyNext = inObject[inObject.length - 1] === true;
+      keyNext = inside[inside.length - 1]?.kind === 'object';
+      expect = elementType();
       out.push(', ');
       at += 1;
     } else if (c === ':') {
@@ -419,14 +472,23 @@ class Writer {
     }
     if (start + size > heap.length) fail(outside);
     let json: string;
+    const bytes = heap.slice(start, start + size);
     try {
-      // (Fields the schema does not know cannot be written as text: refused.)
       // One budget for the argument values of the query.
-      json = codec.type.psszToJson(heap.slice(start, start + size), 'ijson', { rejectUnknown: true, limits: this.limits });
+      json = codec.type.psszToJson(bytes, 'ijson', { rejectUnknown: true, limits: this.limits });
     } catch (e) {
+      // Fields the schema does not know cannot be written as text.
+      let known = true;
+      try {
+        codec.type.psszToJson(bytes, 'ijson', { limits: this.limits });
+        known = false;
+      } catch {
+        // not a value of the type at all
+      }
+      if (!known) fail('an argument value with fields its type does not have', e);
       fail(`an argument value that is not valid: ${e instanceof Error ? e.message : String(e)}`, e);
     }
-    graphqlValue(json, this.out);
+    graphqlValue(this.schema.ir.types, arg.ty, json, this.out);
   }
 }
 
