@@ -501,6 +501,28 @@ class Corpus(unittest.TestCase):
             compiled += 1
         self.assertEqual((compiled, refused), (COMPILED, REFUSED))
 
+    def test_every_case_of_the_parameter_corpus(self) -> None:
+        """Queries with parameters (``conformance/pql/parameters.json``): every kind of argument, written
+        in the query and given through a variable, and the values a client refuses."""
+        loaded = schema()
+        with open(os.path.join(CONFORMANCE, "pql", "parameters.json"), encoding="utf-8") as f:
+            cases = json.load(f)
+        compiled = refused = 0
+        for case in cases:
+            name = case["name"]
+            if case.get("compiles") is False:
+                with self.assertRaises((PqlCompileError, GraphqlParseError), msg=name):
+                    pql.compile_query(loaded, case["text"], variables=case["variables"])
+                refused += 1
+                continue
+            query = pql.compile_query(loaded, case["text"], variables=case["variables"])
+            self.assertEqual(query.request.hex(), case["request"], name)
+            self.assertEqual(pql.read_answer(loaded, query, bytes.fromhex(case["answer"])), case["response"], name)
+            again = pql.compile_query(loaded, case["text"], variables=json.loads(case["variables"]))
+            self.assertEqual(again, query, name)
+            compiled += 1
+        self.assertTrue(compiled > 40 and refused > 15, (compiled, refused))
+
     def test_plain_json_writes_wide_integers_as_numbers(self) -> None:
         loaded = schema()
         case = next(c for c in corpus() if c["name"] == "scalars and flatten")

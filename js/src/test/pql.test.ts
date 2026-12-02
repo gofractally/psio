@@ -63,6 +63,59 @@ test('pql: published schemas decode and re-encode to the same bytes', () => {
   }
 });
 
+// Queries with parameters (conformance/pql/parameters.json): every kind of
+// argument, written in the query and given through a variable, and the
+// values a client refuses.
+test('pql conformance: conformance/pql/parameters.json', () => {
+  const schema = loadSchema(bytesOf(SCHEMA));
+  const rows: Case[] = jsonOf('conformance/pql/parameters.json');
+  let compiled = 0;
+  let refused = 0;
+  for (const c of rows) {
+    if (c.compiles === false) {
+      assert.throws(
+        () => compileQuery(schema, c.text, { variables: c.variables }),
+        (e: unknown) => e instanceof PqlCompileError || e instanceof GraphqlParseError,
+        c.name,
+      );
+      ++refused;
+      continue;
+    }
+    const query = compileQuery(schema, c.text, { variables: c.variables });
+    assert.equal(toHex(query.request), c.request, `${c.name}: request`);
+    assert.equal(readAnswer(schema, query, fromHex(c.answer!)), c.response, `${c.name}: response`);
+    // The same variables as a parsed object: JSON.parse cannot hold an
+    // integer past 2^53, so that row is given as bigints below.
+    if (!c.name.includes('past 2^53')) {
+      const parsed = compileQuery(schema, c.text, { variables: JSON.parse(c.variables ?? '{}') });
+      assert.equal(toHex(parsed.request), c.request, `${c.name}: request (variables as an object)`);
+    }
+    ++compiled;
+  }
+  assert.ok(compiled > 40 && refused > 15, `${compiled} compiled, ${refused} refused`);
+
+  // A 64-bit variable as a JS value: a bigint or a string is the integer; a
+  // number past 2^53 is not the integer its caller wrote, and is refused
+  // instead of being sent rounded.
+  const wide = 'query($n: UInt64!, $m: Int64!) { big(n: $n, m: $m) }';
+  const past = rows.find((r) => r.name === '64-bit variables past 2^53 as numbers')!;
+  assert.equal(
+    toHex(compileQuery(schema, wide, { variables: { n: 18446744073709551615n, m: -9007199254740993n } }).request),
+    past.request,
+  );
+  assert.equal(
+    toHex(compileQuery(schema, wide, { variables: { n: '18446744073709551615', m: '-9007199254740993' } }).request),
+    past.request,
+  );
+  for (const variables of [{ n: 7, m: -9007199254740993 }, { n: 9007199254740993, m: -1 }, { n: 2 ** 64, m: 0 }])
+    assert.throws(() => compileQuery(schema, wide, { variables }), PqlCompileError, JSON.stringify(variables));
+  // The largest integers a number holds exactly are integers.
+  compileQuery(schema, wide, { variables: { n: Number.MAX_SAFE_INTEGER, m: Number.MIN_SAFE_INTEGER } });
+  // A float argument takes any finite number.
+  compileQuery(schema, 'query($by: Float!) { scale(by: $by) }', { variables: { by: 1e300 } });
+  compileQuery(schema, 'query($by: Float!) { scale(by: $by) }', { variables: { by: 2 ** 60 } });
+});
+
 test('pql conformance: conformance/pql/cases.json', () => {
   const schema = loadSchema(bytesOf(SCHEMA));
   let compiled = 0;

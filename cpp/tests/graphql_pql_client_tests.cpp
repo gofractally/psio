@@ -227,6 +227,10 @@ namespace
       std::vector<corpus> out;
       out.push_back({"conformance", schema_from(conformance("schema.bin")), json_cases(conformance("cases.json")),
                      CustomHandlers{}});
+      // Queries with parameters: every kind of argument, written and through
+      // a variable, and the values a client refuses.
+      out.push_back({"parameters", schema_from(conformance("schema.bin")),
+                     json_cases(conformance("parameters.json")), CustomHandlers{}});
       out.push_back({"rtokens", schema_from(fixture("gql_schema_rtokens.bin")),
                      json_cases(fixture("pql_rust_rtokens.json")), rtokens_handlers()});
       for (const char* model : {"gqlt", "gqls"})

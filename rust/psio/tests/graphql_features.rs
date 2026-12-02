@@ -854,3 +854,220 @@ fn the_text_corpus_is_the_recorded_one() {
     assert_eq!(std::fs::read_to_string(format!("{dir}/schema.graphql")).expect("schema.graphql"), sdl);
     assert_eq!(std::fs::read_to_string(format!("{dir}/text.json")).expect("text.json"), text);
 }
+
+/// Queries with parameters, for every implementation of a client
+/// (`conformance/pql/parameters.json`, against `schema.bin`): each kind of
+/// argument a field takes, written in the query and given through a
+/// variable — with a default, without a value, as null, inside an input
+/// object and inside a list — and the values a client must refuse. Per row:
+/// the request a client sends, the service's answer and the response read
+/// from it, or the fact that the query does not compile.
+/// `PSIO_WRITE_FIXTURES=1` rewrites it.
+#[test]
+fn the_parameter_corpus_is_the_recorded_one() {
+    use psio::graphql::service::answer_with_mutation;
+    let root = root();
+    let mutation = Mutation { root: &root };
+    let schema = schema_with_mutation::<Root, Mutation>().unwrap();
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let cases: &[(&str, &str, &str)] = &[
+        // ── A variable for each kind of argument ────────────────────────────
+        ("an integer variable", "query($id: Int!) { item(id: $id) { id name } }", r#"{"id": 3}"#),
+        ("a default that is used", "query($id: Int! = 4) { item(id: $id) { id } }", "{}"),
+        ("a default that is not", "query($id: Int! = 4) { item(id: $id) { id } }", r#"{"id": 5}"#),
+        ("a nullable variable with a value", "query($n: Int) { page(first: $n) { nodes { id } } }", r#"{"n": 2}"#),
+        ("a nullable variable that is null", "query($n: Int) { page(first: $n) { nodes { id } } }", r#"{"n": null}"#),
+        ("a nullable variable that is not given", "query($n: Int) { page(first: $n) { nodes { id } } }", "{}"),
+        ("a nullable variable with a default", "query($n: Int = 1) { page(first: $n) { nodes { id } } }", "{}"),
+        ("null over a default", "query($n: Int = 1) { page(first: $n) { nodes { id } } }", r#"{"n": null}"#),
+        ("a boolean variable", "query($f: Boolean!) { maybe(fail: $f) { id } }", r#"{"f": false}"#),
+        ("a boolean variable that fails the field", "query($f: Boolean!) { maybe(fail: $f) { id } }", r#"{"f": true}"#),
+        ("a float variable", "query($by: Float!) { scale(by: $by) }", r#"{"by": 2.5}"#),
+        ("a float variable given an integer", "query($by: Float!) { scale(by: $by) }", r#"{"by": 2}"#),
+        ("a float variable given an exponent", "query($by: Float!) { scale(by: $by) }", r#"{"by": 1e3}"#),
+        ("a string variable", r#"query($t: String!) { search(text: $t) { __typename } }"#, r#"{"t": "x"}"#),
+        (
+            "a string variable with escapes",
+            r#"query($t: String!) { search(text: $t) { __typename } }"#,
+            r#"{"t": "a\"b\\c\né😀"}"#,
+        ),
+        ("an empty string variable", r#"query($t: String!) { search(text: $t) { __typename } }"#, r#"{"t": ""}"#),
+        ("an enum variable", "query($c: Color) { scale(by: 1, color: $c) }", r#"{"c": "GREEN"}"#),
+        ("an enum variable that is null", "query($c: Color) { scale(by: 1, color: $c) }", r#"{"c": null}"#),
+        ("an enum variable that is not given", "query($c: Color) { scale(by: 1, color: $c) }", "{}"),
+        ("an enum default", "query($c: Color = RED) { scale(by: 1, color: $c) }", "{}"),
+        (
+            "64-bit variables as numbers",
+            "query($n: UInt64!, $m: Int64!) { big(n: $n, m: $m) }",
+            r#"{"n": 7, "m": -1}"#,
+        ),
+        (
+            "64-bit variables as strings",
+            "query($n: UInt64!, $m: Int64!) { big(n: $n, m: $m) }",
+            r#"{"n": "18446744073709551615", "m": "-9223372036854775808"}"#,
+        ),
+        (
+            "64-bit variables past 2^53 as numbers",
+            "query($n: UInt64!, $m: Int64!) { big(n: $n, m: $m) }",
+            r#"{"n": 18446744073709551615, "m": -9007199254740993}"#,
+        ),
+        // ── Input objects and lists ─────────────────────────────────────────
+        (
+            "an input object variable",
+            "query($f: Filter!) { items(filter: $f) { id tags color } }",
+            r#"{"f": {"min": 3, "tags": ["t1"], "color": "RED"}}"#,
+        ),
+        (
+            "an input object variable without its optional field",
+            "query($f: Filter!) { items(filter: $f) { id } }",
+            r#"{"f": {"min": 3, "tags": []}}"#,
+        ),
+        (
+            "an input object variable with a null field",
+            "query($f: Filter!) { items(filter: $f) { id } }",
+            r#"{"f": {"min": 3, "tags": [], "color": null}}"#,
+        ),
+        (
+            "an input object variable, fields in another order",
+            "query($f: Filter!) { items(filter: $f) { id } }",
+            r#"{"f": {"color": "GREEN", "tags": ["t0"], "min": 1}}"#,
+        ),
+        (
+            "an input object default",
+            r#"query($f: Filter! = {min: 4, tags: ["t0"]}) { items(filter: $f) { id } }"#,
+            "{}",
+        ),
+        (
+            "a variable inside an input object",
+            "query($m: Int!) { items(filter: {min: $m, tags: []}) { id } }",
+            r#"{"m": 4}"#,
+        ),
+        (
+            "a variable inside a list in an input object",
+            r#"query($t: String!) { items(filter: {min: 0, tags: [$t, "t1"]}) { id tags } }"#,
+            r#"{"t": "t0"}"#,
+        ),
+        (
+            "a list variable inside an input object",
+            "query($ts: [String!]!) { items(filter: {min: 0, tags: $ts}) { id tags } }",
+            r#"{"ts": ["t1", "t2"]}"#,
+        ),
+        (
+            "an empty list variable",
+            "query($ts: [String!]!) { items(filter: {min: 4, tags: $ts}) { id } }",
+            r#"{"ts": []}"#,
+        ),
+        (
+            "an enum variable inside an input object",
+            "query($c: Color) { items(filter: {min: 0, tags: [], color: $c}) { id color } }",
+            r#"{"c": "GREEN"}"#,
+        ),
+        (
+            "an optional field of an input object from a variable that is not given",
+            "query($c: Color) { items(filter: {min: 4, tags: [], color: $c}) { id } }",
+            "{}",
+        ),
+        // ── Variables and the shape of the query ────────────────────────────
+        (
+            "one variable used twice",
+            "query($id: Int!) { a: item(id: $id) { id } b: item(id: $id) { name } }",
+            r#"{"id": 2}"#,
+        ),
+        (
+            "several variables, several fields",
+            "query($id: Int!, $by: Float!, $c: Color, $t: String!) { item(id: $id) { id } scale(by: $by, color: $c) search(text: $t) { __typename } }",
+            r#"{"id": 1, "by": 0.5, "c": "RED", "t": "q"}"#,
+        ),
+        (
+            "a variable in a directive and in an argument",
+            "query($id: Int!, $more: Boolean!) { item(id: $id) { id name @include(if: $more) note @skip(if: $more) } }",
+            r#"{"id": 3, "more": true}"#,
+        ),
+        (
+            "the same query with the directive the other way",
+            "query($id: Int!, $more: Boolean!) { item(id: $id) { id name @include(if: $more) note @skip(if: $more) } }",
+            r#"{"id": 3, "more": false}"#,
+        ),
+        (
+            "a variable in a fragment",
+            "query($id: Int!) { ...F } fragment F on Query { item(id: $id) { id } }",
+            r#"{"id": 6}"#,
+        ),
+        ("a variable in a mutation", "mutation($by: Int!) { bump(by: $by) }", r#"{"by": 5}"#),
+        ("a value that is not asked for is ignored", "query($id: Int!) { item(id: $id) { id } }", r#"{"id": 1, "extra": [1, 2]}"#),
+        ("an argument in another order than declared", "{ scale(color: GREEN, by: 4) }", "{}"),
+        ("a variable for the largest u32", "query($id: Int!) { item(id: $id) { id } }", r#"{"id": 4294967295}"#),
+        // ── What a client refuses: nothing is sent ──────────────────────────
+        ("a string for an integer variable", "query($id: Int!) { item(id: $id) { id } }", r#"{"id": "3"}"#),
+        ("a float for an integer variable", "query($id: Int!) { item(id: $id) { id } }", r#"{"id": 1.5}"#),
+        ("a negative value for an unsigned variable", "query($id: Int!) { item(id: $id) { id } }", r#"{"id": -1}"#),
+        ("an integer variable out of range", "query($id: Int!) { item(id: $id) { id } }", r#"{"id": 4294967296}"#),
+        ("null for a variable that cannot be null", "query($id: Int!) { item(id: $id) { id } }", r#"{"id": null}"#),
+        ("a nullable variable where the argument is required", "query($id: Int) { item(id: $id) { id } }", "{}"),
+        ("a variable that is not defined", "{ item(id: $id) { id } }", r#"{"id": 1}"#),
+        ("a number for a string variable", r#"query($t: String!) { search(text: $t) { __typename } }"#, r#"{"t": 5}"#),
+        ("a number for a boolean variable", "query($f: Boolean!) { maybe(fail: $f) { id } }", r#"{"f": 1}"#),
+        ("a string for a float variable", "query($by: Float!) { scale(by: $by) }", r#"{"by": "2.5"}"#),
+        ("an enum variable with a value the enum lacks", "query($c: Color) { scale(by: 1, color: $c) }", r#"{"c": "BLUE"}"#),
+        ("a number for an enum variable", "query($c: Color) { scale(by: 1, color: $c) }", r#"{"c": 1}"#),
+        (
+            "a 64-bit variable out of range",
+            "query($n: UInt64!, $m: Int64!) { big(n: $n, m: $m) }",
+            r#"{"n": "18446744073709551616", "m": 0}"#,
+        ),
+        (
+            "an input object variable with a field it does not have",
+            "query($f: Filter!) { items(filter: $f) { id } }",
+            r#"{"f": {"min": 3, "tags": [], "bogus": 1}}"#,
+        ),
+        (
+            "an input object variable without a required field",
+            "query($f: Filter!) { items(filter: $f) { id } }",
+            r#"{"f": {"tags": []}}"#,
+        ),
+        (
+            "an input object variable that is a list",
+            "query($f: Filter!) { items(filter: $f) { id } }",
+            r#"{"f": [1, 2]}"#,
+        ),
+        (
+            "a list variable with an element of another type",
+            "query($ts: [String!]!) { items(filter: {min: 0, tags: $ts}) { id } }",
+            r#"{"ts": ["t1", 2]}"#,
+        ),
+        ("an argument the field does not have", "{ item(id: 1, nope: 2) { id } }", "{}"),
+        ("an argument given twice", "{ item(id: 1, id: 2) { id } }", "{}"),
+        ("variables that are not an object", "query($id: Int!) { item(id: $id) { id } }", "[1]"),
+    ];
+    let mut rows = Vec::new();
+    for (name, text, variables) in cases {
+        let compiled = graphql::variables_from_json(variables)
+            .map_err(|e| e.to_string())
+            .and_then(|parsed| Query::new(&schema, text, None, &parsed, None).map_err(|e| e.to_string()));
+        let row = match compiled {
+            Ok(query) => {
+                let body = psio::graphql::service::request(&query);
+                let reply = answer_with_mutation(&root, &mutation, &body, &Limits::default());
+                serde_json::json!({
+                    "name": name, "text": text, "variables": variables,
+                    "request": hex(&body), "answer": hex(&reply),
+                    "response": query.response_json(&schema, None, &reply).unwrap(),
+                })
+            }
+            Err(why) => {
+                eprintln!("REFUSED {name}: {why}");
+                serde_json::json!({ "name": name, "text": text, "variables": variables, "compiles": false })
+            }
+        };
+        if let Some(response) = row.get("response") {
+            eprintln!("OK      {name}: {}", response.as_str().unwrap());
+        }
+        rows.push(row);
+    }
+    let text = serde_json::to_string_pretty(&rows).unwrap() + "\n";
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../conformance/pql/parameters.json");
+    if std::env::var_os("PSIO_WRITE_FIXTURES").is_some() {
+        std::fs::write(path, &text).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(path).expect("conformance/pql/parameters.json"), text);
+}

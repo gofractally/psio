@@ -1,0 +1,470 @@
+[
+  {
+    "answer": "001a00000004000000040000000800000003000000080000006974656d2033",
+    "name": "an integer variable",
+    "request": "a7d8fb17b1be4267700100000500000000300200038000000100",
+    "response": "{\"data\":{\"item\":{\"id\":3,\"name\":\"item 3\"}}}",
+    "text": "query($id: Int!) { item(id: $id) { id name } }",
+    "variables": "{\"id\": 3}"
+  },
+  {
+    "answer": "000700000001010404000000",
+    "name": "a default that is used",
+    "request": "061e80d8123b5c8470010000040000000030010004800000",
+    "response": "{\"data\":{\"item\":{\"id\":4}}}",
+    "text": "query($id: Int! = 4) { item(id: $id) { id } }",
+    "variables": "{}"
+  },
+  {
+    "answer": "000700000001010405000000",
+    "name": "a default that is not",
+    "request": "061e80d8123b5c8470010000040000000030010005800000",
+    "response": "{\"data\":{\"item\":{\"id\":5}}}",
+    "text": "query($id: Int! = 4) { item(id: $id) { id } }",
+    "variables": "{\"id\": 5}"
+  },
+  {
+    "answer": "002200000004000000040000000400000004000000080000000d00000004000000000401000000",
+    "name": "a nullable variable with a value",
+    "request": "19af980d38f822e97001000006000000033003000280021001000000",
+    "response": "{\"data\":{\"page\":{\"nodes\":[{\"id\":0},{\"id\":1}]}}}",
+    "text": "query($n: Int) { page(first: $n) { nodes { id } } }",
+    "variables": "{\"n\": 2}"
+  },
+  {
+    "answer": "002200000004000000040000000400000004000000080000000d00000004000000000401000000",
+    "name": "a nullable variable that is null",
+    "request": "19af980d38f822e97001000006000000033003000082021001000000",
+    "response": "{\"data\":{\"page\":{\"nodes\":[{\"id\":0},{\"id\":1}]}}}",
+    "text": "query($n: Int) { page(first: $n) { nodes { id } } }",
+    "variables": "{\"n\": null}"
+  },
+  {
+    "answer": "002200000004000000040000000400000004000000080000000d00000004000000000401000000",
+    "name": "a nullable variable that is not given",
+    "request": "19af980d38f822e9700100000500000003100300021001000000",
+    "response": "{\"data\":{\"page\":{\"nodes\":[{\"id\":0},{\"id\":1}]}}}",
+    "text": "query($n: Int) { page(first: $n) { nodes { id } } }",
+    "variables": "{}"
+  },
+  {
+    "answer": "001900000004000000040000000400000004000000040000000400000000",
+    "name": "a nullable variable with a default",
+    "request": "19af980d38f822e97001000006000000033003000180021001000000",
+    "response": "{\"data\":{\"page\":{\"nodes\":[{\"id\":0}]}}}",
+    "text": "query($n: Int = 1) { page(first: $n) { nodes { id } } }",
+    "variables": "{}"
+  },
+  {
+    "answer": "002200000004000000040000000400000004000000080000000d00000004000000000401000000",
+    "name": "null over a default",
+    "request": "19af980d38f822e97001000006000000033003000082021001000000",
+    "response": "{\"data\":{\"page\":{\"nodes\":[{\"id\":0},{\"id\":1}]}}}",
+    "text": "query($n: Int = 1) { page(first: $n) { nodes { id } } }",
+    "variables": "{\"n\": null}"
+  },
+  {
+    "answer": "000700000001010407000000",
+    "name": "a boolean variable",
+    "request": "cea03f30b10c05a370010000050001000430010000810000000000",
+    "response": "{\"data\":{\"maybe\":{\"id\":7}}}",
+    "text": "query($f: Boolean!) { maybe(fail: $f) { id } }",
+    "variables": "{\"f\": false}"
+  },
+  {
+    "answer": "000100000000040000000800000008000000110000006974206661696c656400000000",
+    "name": "a boolean variable that fails the field",
+    "request": "cea03f30b10c05a370010000050001000430010000810000000001",
+    "response": "{\"data\":{\"maybe\":null},\"errors\":[{\"message\":\"it failed\",\"locations\":[{\"line\":1,\"column\":23}],\"path\":[\"maybe\"]}]}",
+    "text": "query($f: Boolean!) { maybe(fail: $f) { id } }",
+    "variables": "{\"f\": true}"
+  },
+  {
+    "answer": "0009000000080000000000000440",
+    "name": "a float variable",
+    "request": "989a7886175727e270010000030008000620008100000000000000000440",
+    "response": "{\"data\":{\"scale\":2.5}}",
+    "text": "query($by: Float!) { scale(by: $by) }",
+    "variables": "{\"by\": 2.5}"
+  },
+  {
+    "answer": "0009000000080000000000000040",
+    "name": "a float variable given an integer",
+    "request": "989a7886175727e270010000030008000620008100000000000000000040",
+    "response": "{\"data\":{\"scale\":2}}",
+    "text": "query($by: Float!) { scale(by: $by) }",
+    "variables": "{\"by\": 2}"
+  },
+  {
+    "answer": "0009000000080000000000408f40",
+    "name": "a float variable given an exponent",
+    "request": "989a7886175727e270010000030008000620008100000000000000408f40",
+    "response": "{\"data\":{\"scale\":1000}}",
+    "text": "query($by: Float!) { scale(by: $by) }",
+    "variables": "{\"by\": 1e3}"
+  },
+  {
+    "answer": "003b00000004000000040000000c00000019000000260000000004000000040000004974656d01040000000400000053686f700004000000040000004974656d",
+    "name": "a string variable",
+    "request": "4708eaed331a30b7700100000a000300023006000081000000400100ff0f01400100ff0f010078",
+    "response": "{\"data\":{\"search\":[{\"__typename\":\"Item\"},{\"__typename\":\"Shop\"},{\"__typename\":\"Item\"}]}}",
+    "text": "query($t: String!) { search(text: $t) { __typename } }",
+    "variables": "{\"t\": \"x\"}"
+  },
+  {
+    "answer": "003b00000004000000040000000c00000019000000260000000004000000040000004974656d01040000000400000053686f700004000000040000004974656d",
+    "name": "a string variable with escapes",
+    "request": "4708eaed331a30b7700100000a000e00023006000081000000400100ff0f01400100ff0f0c006122625c630ac3a9f09f9880",
+    "response": "{\"data\":{\"search\":[{\"__typename\":\"Item\"},{\"__typename\":\"Shop\"},{\"__typename\":\"Item\"}]}}",
+    "text": "query($t: String!) { search(text: $t) { __typename } }",
+    "variables": "{\"t\": \"a\\\"b\\\\c\\né😀\"}"
+  },
+  {
+    "answer": "003b00000004000000040000000c00000019000000260000000004000000040000004974656d01040000000400000053686f700004000000040000004974656d",
+    "name": "an empty string variable",
+    "request": "4708eaed331a30b7700100000a000200023006000081000000400100ff0f01400100ff0f0000",
+    "response": "{\"data\":{\"search\":[{\"__typename\":\"Item\"},{\"__typename\":\"Shop\"},{\"__typename\":\"Item\"}]}}",
+    "text": "query($t: String!) { search(text: $t) { __typename } }",
+    "variables": "{\"t\": \"\"}"
+  },
+  {
+    "answer": "0009000000080000000000000040",
+    "name": "an enum variable",
+    "request": "989a7886175727e2700100000500090006200001000000850800000000000000f03f01",
+    "response": "{\"data\":{\"scale\":2}}",
+    "text": "query($c: Color) { scale(by: 1, color: $c) }",
+    "variables": "{\"c\": \"GREEN\"}"
+  },
+  {
+    "answer": "000900000008000000000000f03f",
+    "name": "an enum variable that is null",
+    "request": "989a7886175727e270010000040008000620000100000086000000000000f03f",
+    "response": "{\"data\":{\"scale\":1}}",
+    "text": "query($c: Color) { scale(by: 1, color: $c) }",
+    "variables": "{\"c\": null}"
+  },
+  {
+    "answer": "000900000008000000000000f03f",
+    "name": "an enum variable that is not given",
+    "request": "989a7886175727e27001000003000800062000810000000000000000f03f",
+    "response": "{\"data\":{\"scale\":1}}",
+    "text": "query($c: Color) { scale(by: 1, color: $c) }",
+    "variables": "{}"
+  },
+  {
+    "answer": "000900000008000000000000f03f",
+    "name": "an enum default",
+    "request": "989a7886175727e2700100000500090006200001000000850800000000000000f03f00",
+    "response": "{\"data\":{\"scale\":1}}",
+    "text": "query($c: Color = RED) { scale(by: 1, color: $c) }",
+    "variables": "{}"
+  },
+  {
+    "answer": "000c000000040000000400000037202d31",
+    "name": "64-bit variables as numbers",
+    "request": "4e6146039ba7a07670010000040008000720070000850000ffffffffffffffff",
+    "response": "{\"data\":{\"big\":\"7 -1\"}}",
+    "text": "query($n: UInt64!, $m: Int64!) { big(n: $n, m: $m) }",
+    "variables": "{\"n\": 7, \"m\": -1}"
+  },
+  {
+    "answer": "003100000004000000040000003138343436373434303733373039353531363135202d39323233333732303336383534373735383038",
+    "name": "64-bit variables as strings",
+    "request": "4e6146039ba7a076700100000500100007200001000000850800ffffffffffffffff0000000000000080",
+    "response": "{\"data\":{\"big\":\"18446744073709551615 -9223372036854775808\"}}",
+    "text": "query($n: UInt64!, $m: Int64!) { big(n: $n, m: $m) }",
+    "variables": "{\"n\": \"18446744073709551615\", \"m\": \"-9223372036854775808\"}"
+  },
+  {
+    "answer": "002e00000004000000040000003138343436373434303733373039353531363135202d39303037313939323534373430393933",
+    "name": "64-bit variables past 2^53 as numbers",
+    "request": "4e6146039ba7a076700100000500100007200001000000850800ffffffffffffffffffffffffffffdfff",
+    "response": "{\"data\":{\"big\":\"18446744073709551615 -9007199254740993\"}}",
+    "text": "query($n: UInt64!, $m: Int64!) { big(n: $n, m: $m) }",
+    "variables": "{\"n\": 18446744073709551615, \"m\": -9007199254740993}"
+  },
+  {
+    "answer": "002500000004000000040000000400000009000000050000000900000000080000000a00000074307431",
+    "name": "an input object variable",
+    "request": "ec231f9edf90ee0c7001000007001900013003000081000000000300020017000c000000030000000c0000001200000004000000743100",
+    "response": "{\"data\":{\"items\":[{\"id\":5,\"tags\":[\"t0\",\"t1\"],\"color\":\"RED\"}]}}",
+    "text": "query($f: Filter!) { items(filter: $f) { id tags color } }",
+    "variables": "{\"f\": {\"min\": 3, \"tags\": [\"t1\"], \"color\": \"RED\"}}"
+  },
+  {
+    "answer": "002c000000040000000400000010000000150000001a0000001f0000000403000000040400000004050000000406000000",
+    "name": "an input object variable without its optional field",
+    "request": "65447774a1396bfc7001000005000e00013001000081000000000c00080000000300000008000000",
+    "response": "{\"data\":{\"items\":[{\"id\":3},{\"id\":4},{\"id\":5},{\"id\":6}]}}",
+    "text": "query($f: Filter!) { items(filter: $f) { id } }",
+    "variables": "{\"f\": {\"min\": 3, \"tags\": []}}"
+  },
+  {
+    "answer": "002c000000040000000400000010000000150000001a0000001f0000000403000000040400000004050000000406000000",
+    "name": "an input object variable with a null field",
+    "request": "65447774a1396bfc7001000005000e00013001000081000000000c00080000000300000008000000",
+    "response": "{\"data\":{\"items\":[{\"id\":3},{\"id\":4},{\"id\":5},{\"id\":6}]}}",
+    "text": "query($f: Filter!) { items(filter: $f) { id } }",
+    "variables": "{\"f\": {\"min\": 3, \"tags\": [], \"color\": null}}"
+  },
+  {
+    "answer": "001a0000000400000004000000080000000d00000004020000000404000000",
+    "name": "an input object variable, fields in another order",
+    "request": "65447774a1396bfc70010000050019000130010000810000000017000c000000010000000c0000001200000004000000743001",
+    "response": "{\"data\":{\"items\":[{\"id\":2},{\"id\":4}]}}",
+    "text": "query($f: Filter!) { items(filter: $f) { id } }",
+    "variables": "{\"f\": {\"color\": \"GREEN\", \"tags\": [\"t0\"], \"min\": 1}}"
+  },
+  {
+    "answer": "002300000004000000040000000c0000001100000016000000040400000004050000000407000000",
+    "name": "an input object default",
+    "request": "65447774a1396bfc7001000005001400013001000081000000001200080000000400000008000000040000007430",
+    "response": "{\"data\":{\"items\":[{\"id\":4},{\"id\":5},{\"id\":7}]}}",
+    "text": "query($f: Filter! = {min: 4, tags: [\"t0\"]}) { items(filter: $f) { id } }",
+    "variables": "{}"
+  },
+  {
+    "answer": "002c000000040000000400000010000000150000001a0000001f0000000404000000040500000004060000000407000000",
+    "name": "a variable inside an input object",
+    "request": "65447774a1396bfc7001000005000e00013001000081000000000c00080000000400000008000000",
+    "response": "{\"data\":{\"items\":[{\"id\":4},{\"id\":5},{\"id\":6},{\"id\":7}]}}",
+    "text": "query($m: Int!) { items(filter: {min: $m, tags: []}) { id } }",
+    "variables": "{\"m\": 4}"
+  },
+  {
+    "answer": "0024000000040000000400000004000000080000000200000008000000080000000a00000074307431",
+    "name": "a variable inside a list in an input object",
+    "request": "a0ad8e5553ed64937001000006001a000130020000810000000003001800080000000000000008000000080000000a00000074307431",
+    "response": "{\"data\":{\"items\":[{\"id\":2,\"tags\":[\"t0\",\"t1\"]}]}}",
+    "text": "query($t: String!) { items(filter: {min: 0, tags: [$t, \"t1\"]}) { id tags } }",
+    "variables": "{\"t\": \"t0\"}"
+  },
+  {
+    "answer": "00080000000400000004000000",
+    "name": "a list variable inside an input object",
+    "request": "a0ad8e5553ed64937001000006001a000130020000810000000003001800080000000000000008000000080000000a00000074317432",
+    "response": "{\"data\":{\"items\":[]}}",
+    "text": "query($ts: [String!]!) { items(filter: {min: 0, tags: $ts}) { id tags } }",
+    "variables": "{\"ts\": [\"t1\", \"t2\"]}"
+  },
+  {
+    "answer": "002c000000040000000400000010000000150000001a0000001f0000000404000000040500000004060000000407000000",
+    "name": "an empty list variable",
+    "request": "65447774a1396bfc7001000005000e00013001000081000000000c00080000000400000008000000",
+    "response": "{\"data\":{\"items\":[{\"id\":4},{\"id\":5},{\"id\":6},{\"id\":7}]}}",
+    "text": "query($ts: [String!]!) { items(filter: {min: 4, tags: $ts}) { id } }",
+    "variables": "{\"ts\": []}"
+  },
+  {
+    "answer": "001c0000000400000004000000080000000e000000050000000001050200000001",
+    "name": "an enum variable inside an input object",
+    "request": "9a2199712416742c700100000600130001300200008100000000020011000c000000000000000c0000000c00000001",
+    "response": "{\"data\":{\"items\":[{\"id\":0,\"color\":\"GREEN\"},{\"id\":2,\"color\":\"GREEN\"}]}}",
+    "text": "query($c: Color) { items(filter: {min: 0, tags: [], color: $c}) { id color } }",
+    "variables": "{\"c\": \"GREEN\"}"
+  },
+  {
+    "answer": "002c000000040000000400000010000000150000001a0000001f0000000404000000040500000004060000000407000000",
+    "name": "an optional field of an input object from a variable that is not given",
+    "request": "65447774a1396bfc7001000005000e00013001000081000000000c00080000000400000008000000",
+    "response": "{\"data\":{\"items\":[{\"id\":4},{\"id\":5},{\"id\":6},{\"id\":7}]}}",
+    "text": "query($c: Color) { items(filter: {min: 4, tags: [], color: $c}) { id } }",
+    "variables": "{}"
+  },
+  {
+    "answer": "001f00000008000000080000000d000000040200000004000000040000006974656d2032",
+    "name": "one variable used twice",
+    "request": "ada01ae82341ade2700100000800000000300100028000000030010002800100",
+    "response": "{\"data\":{\"a\":{\"id\":2},\"b\":{\"name\":\"item 2\"}}}",
+    "text": "query($id: Int!) { a: item(id: $id) { id } b: item(id: $id) { name } }",
+    "variables": "{\"id\": 2}"
+  },
+  {
+    "answer": "004c0000001000000010000000000000000000e03f1500000004010000000c00000019000000260000000004000000040000004974656d01040000000400000053686f700004000000040000004974656d",
+    "name": "several variables, several fields",
+    "request": "80f82b54c9da61687001000013000c00003001000180000006200001000000850800023006000081090000400100ff0f01400100ff0f000000000000e03f00010071",
+    "response": "{\"data\":{\"item\":{\"id\":1},\"scale\":0.5,\"search\":[{\"__typename\":\"Item\"},{\"__typename\":\"Shop\"},{\"__typename\":\"Item\"}]}}",
+    "text": "query($id: Int!, $by: Float!, $c: Color, $t: String!) { item(id: $id) { id } scale(by: $by, color: $c) search(text: $t) { __typename } }",
+    "variables": "{\"id\": 1, \"by\": 0.5, \"c\": \"RED\", \"t\": \"q\"}"
+  },
+  {
+    "answer": "001a00000004000000040000000800000003000000080000006974656d2033",
+    "name": "a variable in a directive and in an argument",
+    "request": "a7d8fb17b1be4267700100000500000000300200038000000100",
+    "response": "{\"data\":{\"item\":{\"id\":3,\"name\":\"item 3\"}}}",
+    "text": "query($id: Int!, $more: Boolean!) { item(id: $id) { id name @include(if: $more) note @skip(if: $more) } }",
+    "variables": "{\"id\": 3, \"more\": true}"
+  },
+  {
+    "answer": "001b0000000400000004000000080000000300000008000000016e6f74652033",
+    "name": "the same query with the directive the other way",
+    "request": "12da72fa7fa30178700100000500000000300200038000000900",
+    "response": "{\"data\":{\"item\":{\"id\":3,\"note\":\"note 3\"}}}",
+    "text": "query($id: Int!, $more: Boolean!) { item(id: $id) { id name @include(if: $more) note @skip(if: $more) } }",
+    "variables": "{\"id\": 3, \"more\": false}"
+  },
+  {
+    "answer": "000700000001010406000000",
+    "name": "a variable in a fragment",
+    "request": "061e80d8123b5c8470010000040000000030010006800000",
+    "response": "{\"data\":{\"item\":{\"id\":6}}}",
+    "text": "query($id: Int!) { ...F } fragment F on Query { item(id: $id) { id } }",
+    "variables": "{\"id\": 6}"
+  },
+  {
+    "answer": "00050000000405000000",
+    "name": "a variable in a mutation",
+    "request": "393a838195f25765700101000200000000200580",
+    "response": "{\"data\":{\"bump\":5}}",
+    "text": "mutation($by: Int!) { bump(by: $by) }",
+    "variables": "{\"by\": 5}"
+  },
+  {
+    "answer": "000700000001010401000000",
+    "name": "a value that is not asked for is ignored",
+    "request": "061e80d8123b5c8470010000040000000030010001800000",
+    "response": "{\"data\":{\"item\":{\"id\":1}}}",
+    "text": "query($id: Int!) { item(id: $id) { id } }",
+    "variables": "{\"id\": 1, \"extra\": [1, 2]}"
+  },
+  {
+    "answer": "0009000000080000000000002040",
+    "name": "an argument in another order than declared",
+    "request": "989a7886175727e2700100000500090006200001000000850800000000000000104001",
+    "response": "{\"data\":{\"scale\":8}}",
+    "text": "{ scale(color: GREEN, by: 4) }",
+    "variables": "{}"
+  },
+  {
+    "answer": "000100000000",
+    "name": "a variable for the largest u32",
+    "request": "061e80d8123b5c84700100000500040000300100008100000000ffffffff",
+    "response": "{\"data\":{\"item\":null}}",
+    "text": "query($id: Int!) { item(id: $id) { id } }",
+    "variables": "{\"id\": 4294967295}"
+  },
+  {
+    "compiles": false,
+    "name": "a string for an integer variable",
+    "text": "query($id: Int!) { item(id: $id) { id } }",
+    "variables": "{\"id\": \"3\"}"
+  },
+  {
+    "compiles": false,
+    "name": "a float for an integer variable",
+    "text": "query($id: Int!) { item(id: $id) { id } }",
+    "variables": "{\"id\": 1.5}"
+  },
+  {
+    "compiles": false,
+    "name": "a negative value for an unsigned variable",
+    "text": "query($id: Int!) { item(id: $id) { id } }",
+    "variables": "{\"id\": -1}"
+  },
+  {
+    "compiles": false,
+    "name": "an integer variable out of range",
+    "text": "query($id: Int!) { item(id: $id) { id } }",
+    "variables": "{\"id\": 4294967296}"
+  },
+  {
+    "compiles": false,
+    "name": "null for a variable that cannot be null",
+    "text": "query($id: Int!) { item(id: $id) { id } }",
+    "variables": "{\"id\": null}"
+  },
+  {
+    "compiles": false,
+    "name": "a nullable variable where the argument is required",
+    "text": "query($id: Int) { item(id: $id) { id } }",
+    "variables": "{}"
+  },
+  {
+    "compiles": false,
+    "name": "a variable that is not defined",
+    "text": "{ item(id: $id) { id } }",
+    "variables": "{\"id\": 1}"
+  },
+  {
+    "compiles": false,
+    "name": "a number for a string variable",
+    "text": "query($t: String!) { search(text: $t) { __typename } }",
+    "variables": "{\"t\": 5}"
+  },
+  {
+    "compiles": false,
+    "name": "a number for a boolean variable",
+    "text": "query($f: Boolean!) { maybe(fail: $f) { id } }",
+    "variables": "{\"f\": 1}"
+  },
+  {
+    "compiles": false,
+    "name": "a string for a float variable",
+    "text": "query($by: Float!) { scale(by: $by) }",
+    "variables": "{\"by\": \"2.5\"}"
+  },
+  {
+    "compiles": false,
+    "name": "an enum variable with a value the enum lacks",
+    "text": "query($c: Color) { scale(by: 1, color: $c) }",
+    "variables": "{\"c\": \"BLUE\"}"
+  },
+  {
+    "answer": "0009000000080000000000000040",
+    "name": "a number for an enum variable",
+    "request": "989a7886175727e270010000040008000620000100000184000000000000f03f",
+    "response": "{\"data\":{\"scale\":2}}",
+    "text": "query($c: Color) { scale(by: 1, color: $c) }",
+    "variables": "{\"c\": 1}"
+  },
+  {
+    "compiles": false,
+    "name": "a 64-bit variable out of range",
+    "text": "query($n: UInt64!, $m: Int64!) { big(n: $n, m: $m) }",
+    "variables": "{\"n\": \"18446744073709551616\", \"m\": 0}"
+  },
+  {
+    "answer": "002c000000040000000400000010000000150000001a0000001f0000000403000000040400000004050000000406000000",
+    "name": "an input object variable with a field it does not have",
+    "request": "65447774a1396bfc7001000005000e00013001000081000000000c00080000000300000008000000",
+    "response": "{\"data\":{\"items\":[{\"id\":3},{\"id\":4},{\"id\":5},{\"id\":6}]}}",
+    "text": "query($f: Filter!) { items(filter: $f) { id } }",
+    "variables": "{\"f\": {\"min\": 3, \"tags\": [], \"bogus\": 1}}"
+  },
+  {
+    "compiles": false,
+    "name": "an input object variable without a required field",
+    "text": "query($f: Filter!) { items(filter: $f) { id } }",
+    "variables": "{\"f\": {\"tags\": []}}"
+  },
+  {
+    "compiles": false,
+    "name": "an input object variable that is a list",
+    "text": "query($f: Filter!) { items(filter: $f) { id } }",
+    "variables": "{\"f\": [1, 2]}"
+  },
+  {
+    "compiles": false,
+    "name": "a list variable with an element of another type",
+    "text": "query($ts: [String!]!) { items(filter: {min: 0, tags: $ts}) { id } }",
+    "variables": "{\"ts\": [\"t1\", 2]}"
+  },
+  {
+    "compiles": false,
+    "name": "an argument the field does not have",
+    "text": "{ item(id: 1, nope: 2) { id } }",
+    "variables": "{}"
+  },
+  {
+    "compiles": false,
+    "name": "an argument given twice",
+    "text": "{ item(id: 1, id: 2) { id } }",
+    "variables": "{}"
+  },
+  {
+    "compiles": false,
+    "name": "variables that are not an object",
+    "text": "query($id: Int!) { item(id: $id) { id } }",
+    "variables": "[1]"
+  }
+]
