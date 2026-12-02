@@ -295,10 +295,16 @@ export class PqlSchema implements PqlSchemaValue {
     const object = (index: number) => {
       if (!(index >= 0 && index < this.objects.length)) throw new PqlSchemaError('pql schema: an object index is out of range');
     };
+    // (The counts are the ones a query can address, as the Rust and C++
+    // clients check them: 12 bits of slot, 5 of argument index, 8 of union
+    // member, 64 levels of option and list.)
+    const count = () => new PqlSchemaError('pql schema: a count is more than a query can address');
     const fieldType = (ty: PqlFieldType): void => {
-      for (;;) {
-        if (ty.type === 'Option' || ty.type === 'List') ty = ty.value;
-        else break;
+      for (let depth = 0; ; ++depth) {
+        if (ty.type === 'Option' || ty.type === 'List') {
+          if (depth >= 64) throw count();
+          ty = ty.value;
+        } else break;
       }
       if (ty.type === 'Object') object(ty.value);
       else if (ty.type === 'Union' && !(ty.value < this.unions.length))
@@ -306,8 +312,18 @@ export class PqlSchema implements PqlSchemaValue {
     };
     object(this.query);
     if (this.mutation !== null) object(this.mutation);
-    for (const union of this.unions) union.members.forEach(object);
-    for (const type of this.objects) for (const slot of type.slots) if (slot) fieldType(slot.ty);
+    for (const union of this.unions) {
+      if (union.members.length > 255) throw count();
+      union.members.forEach(object);
+    }
+    for (const type of this.objects) {
+      if (type.slots.length > 0x0fff) throw count();
+      for (const slot of type.slots) {
+        if (!slot) continue;
+        if (slot.args.length > 32) throw count();
+        fieldType(slot.ty);
+      }
+    }
   }
 
   /** The schema as the bytes a service publishes. */

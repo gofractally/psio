@@ -940,14 +940,6 @@ fn layout_in(
     }
     Ok((out, height))
 }
-fn record_layout(
-    schema: &Schema,
-    fields: &[Member],
-    stable: bool,
-    n: usize,
-) -> PsszResult<Layout> {
-    Ok(record_layout_in(schema, fields, stable, n, &mut LayoutMemo::default())?.0)
-}
 fn record_layout_in(
     schema: &Schema,
     fields: &[Member],

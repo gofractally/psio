@@ -562,7 +562,7 @@ namespace
 
    struct tally
    {
-      std::size_t schemas = 0, unencodable = 0, refused = 0, mutants = 0, mutants_read = 0, made = 0, made_read = 0, compiled = 0, read = 0, read_ok = 0, sdl = 0;
+      std::size_t schemas = 0, unencodable = 0, refused = 0, mutants = 0, mutants_read = 0, made = 0, made_read = 0, unchecked = 0, compiled = 0, read = 0, read_ok = 0, sdl = 0;
    };
 
    void exercise(const pql::published_schema& schema,
@@ -864,6 +864,14 @@ TEST_CASE("pql client: a well-formed hostile schema with hostile answers is an a
       if (!schema)
       {
          ++t.refused;
+         // A schema that was never given to read_schema (one a caller built,
+         // or decoded itself): every use still has to hold on its own.
+         if (psio::validate_strict<pql::published_schema>(psio::pssz{}, bytes).ok())
+         {
+            const auto unchecked = psio::from_pssz<pql::published_schema>(bytes);
+            ++t.unchecked;
+            exercise(unchecked, cases, how + "not checked by read_schema; ", rng, t);
+         }
          continue;
       }
       exercise(*schema, cases, how, rng, t);
@@ -903,7 +911,7 @@ TEST_CASE("pql client: a well-formed hostile schema with hostile answers is an a
    }
 #endif
    std::cerr << "hostile schemas: " << t.schemas << " (" << t.unencodable << " more not encodable), refused by read_schema: " << t.refused
-             << ", byte mutants: " << t.mutants << " (" << t.mutants_read
+             << " (" << t.unchecked << " of those used unchecked), byte mutants: " << t.mutants << " (" << t.mutants_read
              << " read as schemas), queries compiled: " << t.compiled << ", answers offered: " << t.read << ", read: " << t.read_ok
              << ", answers made for the response type: " << t.made << " (" << t.made_read << " read)"
              << ", slowest call: " << clock_guard::worst << " s (" << clock_guard::worst_what
@@ -1136,4 +1144,328 @@ TEST_CASE("pql client: the zero-size element limit is the reader's to set", "[gr
    none = ir::read_limits::none();
    text.clear();
    CHECK(reader.transcode(true, nothing, text, nullptr, &none).ok());
+
+   // read_answer counts down the caller's object: two answers read under one
+   // read_limits share it, and the second is refused when the first used it.
+   {
+      auto loaded = pql::read_schema(read(conformance("schema.bin")));
+      REQUIRE(loaded.has_value());
+      pql::published_schema hostile = *loaded;
+      const AnyType         empties = st::Array{AnyType{st::Struct{}}, 600};
+      for (auto& object : hostile.objects)
+         for (auto& slot : object.slots)
+            if (slot)
+               if (auto* leaf = std::get_if<pql::leaf_type>(&slot->type.value))
+                  leaf->wire = empties;
+      hostile.string = empties;
+      const auto query = pql::compile(hostile, "{ __typename }");
+      REQUIRE(query.has_value());
+      // The answer: a record of one field that takes no bytes.
+      ir::Value      value;
+      ir::Record     record;
+      ir::Sequence   elements(600, ir::Value{ir::Record{}});
+      record.emplace_back(query->keys.at(0), ir::Value{std::move(elements)});
+      value = std::move(record);
+      std::vector<char> data;
+      REQUIRE(ir::encode<0>(hostile.ir, query->response, value, data).ok());
+      std::vector<char> answer{0};
+      for (int b = 0; b < 4; ++b)
+         answer.push_back(static_cast<char>((data.size() >> (8 * b)) & 0xFF));
+      answer.insert(answer.end(), data.begin(), data.end());
+      const std::vector<char> tail = psio::to_pssz(std::vector<pql::field_error>{});
+      answer.insert(answer.end(), tail.begin(), tail.end());
+
+      ir::read_limits shared{1000};
+      pql::read_options options;
+      options.limits = &shared;
+      REQUIRE(pql::read_answer(hostile, *query, answer, options).has_value());
+      CHECK(shared.zero_size_elements == 400);
+      const auto second = pql::read_answer(hostile, *query, answer, options);
+      REQUIRE(!second.has_value());
+      CHECK(second.error() == ir::read_limit_message);
+      CHECK(shared.zero_size_elements == 400);  // a refused read uses nothing, and is not counted twice
+      // Without limits given, each answer has the defaults to itself.
+      CHECK(pql::read_answer(hostile, *query, answer).has_value());
+      CHECK(pql::read_answer(hostile, *query, answer).has_value());
+   }
+}
+
+// PSIO_PQL_VERDICTS=<dir>: prints, for every *.bin in the directory, whether
+// read_schema reads it. The four clients must agree on every file.
+TEST_CASE("pql client: which schemas read_schema reads", "[graphql][pql][client][robust][hostile]")
+{
+   const char* const dir = std::getenv("PSIO_PQL_VERDICTS");
+   if (!dir)
+      return;
+   std::vector<std::string> names;
+   {
+      std::ifstream list(std::string{dir} + "/files.txt");
+      for (std::string line; std::getline(list, line);)
+         if (!line.empty())
+            names.push_back(line);
+   }
+   REQUIRE(!names.empty());
+   for (const std::string& name : names)
+   {
+      const std::vector<char> bytes = read(std::string{dir} + "/" + name);
+      std::cout << "VERDICT\t" << name << "\t" << (pql::read_schema(bytes) ? "accept" : "refuse") << "\n";
+   }
+}
+
+// ── The shared fixtures: conformance/pql/hostile ────────────────────────────
+//
+// A small set of the schemas above, written once and read by the tests of
+// all four clients (this one, rust/psio/tests/graphql_hostile_schema.rs,
+// js/src/test/pql-hostile.test.ts, python/tests/test_pql_hostile.py), so
+// that each client's suite fails by itself when one of these stops holding.
+//
+//   manifest.json   schemas: [{file, reads, about}]   reads: whether a client reads the schema at all
+//                   budget:  {schema, query, answer, elements}   one answer of `elements` zero-size elements
+//
+// PSIO_PQL_HOSTILE_FIXTURES=<dir> writes the set (then copy it to
+// conformance/pql/hostile); without it the committed set is read.
+namespace
+{
+   std::string hex_of(std::span<const char> bytes)
+   {
+      std::string out;
+      for (unsigned char c : bytes)
+      {
+         out += "0123456789abcdef"[c >> 4];
+         out += "0123456789abcdef"[c & 15];
+      }
+      return out;
+   }
+
+   struct fixture
+   {
+      std::string           file, about;
+      pql::published_schema schema;
+   };
+
+   std::vector<fixture> index_fixtures(const pql::published_schema& genuine)
+   {
+      std::vector<fixture> out;
+      const auto add = [&](const char* file, const char* about, const std::function<void(pql::published_schema&)>& change)
+      {
+         pql::published_schema s = genuine;
+         change(s);
+         out.push_back({file, about, std::move(s)});
+      };
+      const auto first_field = [](pql::published_schema& s, const std::function<bool(pql::field&)>& f)
+      {
+         for (auto& object : s.objects)
+            for (auto& slot : object.slots)
+               if (slot && f(*slot))
+                  return;
+         FAIL("the conformance schema has no such field");
+      };
+      const auto first_type = [&](pql::published_schema& s, const std::function<bool(pql::field_type&)>& f)
+      {
+         first_field(s, [&](pql::field& field)
+                     {
+                        bool done = false;
+                        each_field_type(field.type, [&](pql::field_type& t) { done = done || f(t); });
+                        return done;
+                     });
+      };
+      add("index-query-root.bin", "the query root is one past the objects",
+          [](auto& s) { s.query = static_cast<std::uint32_t>(s.objects.size()); });
+      add("index-mutation-root.bin", "the mutation root is 0xFFFFFFFF", [](auto& s) { s.mutation = 0xFFFFFFFFu; });
+      add("index-object.bin", "a field's object index is one past the objects",
+          [&](auto& s)
+          {
+             first_type(s, [&](pql::field_type& t)
+                        {
+                           auto* o = std::get_if<pql::object_ref>(&t.value);
+                           if (o)
+                              o->index = static_cast<std::uint32_t>(s.objects.size());
+                           return o != nullptr;
+                        });
+          });
+      add("index-union.bin", "a field's union index is one past the unions",
+          [&](auto& s)
+          {
+             first_type(s, [&](pql::field_type& t)
+                        {
+                           auto* u = std::get_if<pql::union_ref>(&t.value);
+                           if (u)
+                              u->index = static_cast<std::uint32_t>(s.unions.size());
+                           return u != nullptr;
+                        });
+          });
+      add("index-union-member.bin", "a union member is one past the objects",
+          [](auto& s)
+          {
+             REQUIRE(!s.unions.empty());
+             s.unions[0].members.push_back(static_cast<std::uint32_t>(s.objects.size()));
+          });
+      add("count-union-members.bin", "a union of 256 members (a response names one in 8 bits)",
+          [](auto& s)
+          {
+             REQUIRE(!s.unions.empty());
+             s.unions[0].members.assign(256, 0);
+          });
+      add("count-slots.bin", "an object of 4096 slots (a query names one in 12 bits, 0xFFF being __typename)",
+          [](auto& s) { s.objects[0].slots.resize(4096); });
+      add("count-arguments.bin", "a field of 33 arguments (a query names one in 5 bits)",
+          [&](auto& s)
+          {
+             first_field(s, [](pql::field& f)
+                         {
+                            if (f.args.empty())
+                               return false;
+                            f.args.assign(33, pql::argument{f.args[0]});
+                            return true;
+                         });
+          });
+      // (A field type under 64 or more options cannot be written as PSSZ at
+      // all: the codec's own depth limit refuses the bytes first, so the
+      // clients' check of that nesting has no fixture.)
+      // The limits themselves are read.
+      add("edge-union-members.bin", "a union of 255 members", [](auto& s)
+          {
+             REQUIRE(!s.unions.empty());
+             s.unions[0].members.assign(255, 0);
+          });
+      add("edge-slots.bin", "an object of 4095 slots", [](auto& s) { s.objects[0].slots.resize(4095); });
+      add("edge-arguments.bin", "a field of 32 arguments",
+          [&](auto& s)
+          {
+             first_field(s, [](pql::field& f)
+                         {
+                            if (f.args.empty())
+                               return false;
+                            f.args.assign(32, pql::argument{f.args[0]});
+                            return true;
+                         });
+          });
+      return out;
+   }
+}  // namespace
+
+TEST_CASE("pql client: writes the shared hostile fixtures", "[graphql][pql][client][robust][hostile]")
+{
+   const char* const out = std::getenv("PSIO_PQL_HOSTILE_FIXTURES");
+   if (!out)
+      return;
+   namespace ir = psio::pssz_ir;
+   auto genuine = pql::read_schema(read(conformance("schema.bin")));
+   REQUIRE(genuine.has_value());
+   const std::string dir{out};
+   const auto write = [&](const std::string& file, std::span<const char> bytes)
+   {
+      std::ofstream f(dir + "/" + file, std::ios::binary);
+      f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      REQUIRE(f.good());
+   };
+   std::string manifest = "{\n  \"schemas\": [\n";
+   bool        first    = true;
+   const auto  entry    = [&](const std::string& file, bool reads, const std::string& about)
+   {
+      manifest += std::string{first ? "" : ",\n"} + "    {\"file\": \"" + file + "\", \"reads\": " + (reads ? "true" : "false") +
+                  ", \"about\": \"" + about + "\"}";
+      first = false;
+   };
+   for (const fixture& f : index_fixtures(*genuine))
+   {
+      const std::vector<char> bytes = psio::to_pssz(f.schema);
+      write(f.file, bytes);
+      entry(f.file, pql::read_schema(bytes).has_value(), f.about);
+   }
+   // The schemas of the two test cases above, as they wrote them.
+   for (const char* stem : {"expand", "count"})
+      for (int i = 0;; ++i)
+      {
+         const std::string       file  = std::string{stem} + "-" + std::to_string(i) + ".bin";
+         const std::vector<char> bytes = read(dir + "/" + file);
+         if (bytes.empty())
+            break;
+         entry(file, pql::read_schema(bytes).has_value(),
+               std::string{stem} == "expand" ? "a type that is small to write and large to expand"
+                                             : "a count of zero-size elements with no bytes behind it");
+      }
+   manifest += "\n  ],\n";
+
+   // One answer of 600 zero-size elements, for two reads under one budget.
+   pql::published_schema hostile = *genuine;
+   const AnyType         empties = st::Array{AnyType{st::Struct{}}, 600};
+   for (auto& object : hostile.objects)
+      for (auto& slot : object.slots)
+         if (slot)
+            if (auto* leaf = std::get_if<pql::leaf_type>(&slot->type.value))
+               leaf->wire = empties;
+   hostile.string = empties;
+   const auto query = pql::compile(hostile, "{ __typename }");
+   REQUIRE(query.has_value());
+   ir::Record record;
+   record.emplace_back(query->keys.at(0), ir::Value{ir::Sequence(600, ir::Value{ir::Record{}})});
+   std::vector<char> data;
+   REQUIRE(ir::encode<0>(hostile.ir, query->response, ir::Value{std::move(record)}, data).ok());
+   std::vector<char> answer{0};
+   for (int b = 0; b < 4; ++b)
+      answer.push_back(static_cast<char>((data.size() >> (8 * b)) & 0xFF));
+   answer.insert(answer.end(), data.begin(), data.end());
+   const std::vector<char> tail = psio::to_pssz(std::vector<pql::field_error>{});
+   answer.insert(answer.end(), tail.begin(), tail.end());
+   write("budget.bin", psio::to_pssz(hostile));
+   manifest += "  \"budget\": {\"schema\": \"budget.bin\", \"query\": \"{ __typename }\", \"answer\": \"" + hex_of(answer) +
+               "\", \"elements\": 600}\n}\n";
+   write("manifest.json", manifest);
+}
+
+TEST_CASE("pql client: the shared hostile fixtures", "[graphql][pql][client][robust][hostile]")
+{
+   namespace ir = psio::pssz_ir;
+   const std::string       dir  = conformance("hostile");
+   const std::vector<char> text = read(dir + "/manifest.json");
+   REQUIRE(!text.empty());
+   psio::json_value manifest;
+   REQUIRE(psio::decode_json_checked(psio::json{}, std::span<const char>{text}, manifest).ok());
+   const std::vector<recorded> cases = json_cases(conformance("cases.json"));
+
+   const auto* schemas = manifest.find("schemas");
+   REQUIRE((schemas && schemas->as_array()));
+   std::size_t read_count = 0, refused = 0;
+   for (const auto& item : *schemas->as_array())
+   {
+      const std::string file  = *item.find("file")->as_string();
+      const bool        reads = *item.find("reads")->as_bool();
+      INFO(file);
+      const std::vector<char> bytes = read(dir + "/" + file);
+      REQUIRE(!bytes.empty());
+      auto schema = pql::read_schema(bytes);
+      REQUIRE(schema.has_value() == reads);
+      if (!schema)
+      {
+         ++refused;
+         continue;
+      }
+      ++read_count;
+      rng_t rng(7);
+      tally t;
+      exercise(*schema, cases, file, rng, t);
+   }
+   CHECK(read_count > 0);
+   CHECK(refused > 0);
+
+   // Two answers under one budget.
+   const auto* budget = manifest.find("budget");
+   REQUIRE(budget);
+   auto schema = pql::read_schema(read(dir + "/" + *budget->find("schema")->as_string()));
+   REQUIRE(schema.has_value());
+   const auto query = pql::compile(*schema, *budget->find("query")->as_string());
+   REQUIRE(query.has_value());
+   const std::vector<char> answer = unhex(*budget->find("answer")->as_string());
+   ir::read_limits         shared{1000};
+   pql::read_options       options;
+   options.limits = &shared;
+   const auto first = pql::read_answer(*schema, *query, answer, options);
+   REQUIRE(first.has_value());
+   CHECK(shared.zero_size_elements == 400);
+   const auto second = pql::read_answer(*schema, *query, answer, options);
+   REQUIRE(!second.has_value());
+   CHECK(second.error() == ir::read_limit_message);
+   CHECK(shared.zero_size_elements == 400);
+   CHECK(pql::read_answer(*schema, *query, answer).has_value());
 }

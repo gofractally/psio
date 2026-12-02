@@ -770,7 +770,10 @@ class PsszJsonTranscoder:
     def to_json(self, data: Any, *, limits: Optional[ReadLimits] = None) -> str:
         """The JSON / I-JSON text of the value ``data``.  Raises a ``PsioError`` for bytes ``pssz_to_json``
         refuses.  ``limits``: what the read may do (``ReadLimits``, counted down in the object given: one
-        budget for the value); the defaults, for this read alone, when none are given."""
+        budget for the value); the defaults, for this read alone, when none are given.
+
+        Not for two threads at once: the limits of a read, like its record of unknown fields, are held in
+        the transcoder for the length of the call."""
         root = self._root
         if root is None:
             return self._type.pssz_to_json(data, self._format, reject_unknown=self._reject_unknown, limits=limits)

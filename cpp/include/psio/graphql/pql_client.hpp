@@ -102,12 +102,15 @@ namespace psio::graphql::pql
       // Every 64-bit integer a JSON number (psio::json) instead of the
       // I-JSON rule (a string beyond 2^53 - 1).
       bool plain = false;
-      // What reading one answer may do (pssz_ir::read_limits). An answer and
-      // the schema it is read with come from a service the caller does not
-      // control, so the defaults are on; `read_limits::none()` for a service
-      // that is the caller's own. An answer refused under them is an error
-      // whose text is pssz_ir::read_limit_message.
-      ::psio::pssz_ir::read_limits limits{};
+      // What reading the answer may do (pssz_ir::read_limits), counted down
+      // in the object pointed to: one object given to several read_answer
+      // calls is one budget for all of them. Null: the defaults, for this
+      // answer alone. An answer and the schema it is read with come from a
+      // service the caller does not control, so there is no way to leave
+      // the limits out by accident; point to `read_limits::none()` for a
+      // service that is the caller's own. An answer refused under them is
+      // an error whose text is pssz_ir::read_limit_message.
+      ::psio::pssz_ir::read_limits* limits = nullptr;
    };
 
    namespace client_detail
@@ -1559,14 +1562,72 @@ namespace psio::graphql::pql
       return static_cast<std::uint32_t>(hash ^ (hash >> 32));
    }
 
-   // A service's schema from the bytes it publishes.
+   namespace client_detail
+   {
+      // Whether every index in `schema` is in range and every count is one
+      // a query can address: what Rust's GqlSchema::check refuses, this
+      // refuses. A schema that passes can be compiled against and read with
+      // without an index being out of range at any use.
+      inline bool indices_in_range(const published_schema& schema)
+      {
+         const std::uint64_t objects = schema.objects.size();
+         const std::uint64_t unions  = schema.unions.size();
+         if (schema.query >= objects || (schema.mutation && *schema.mutation >= objects))
+            return false;
+         const auto type_ok = [&](const field_type& outer)
+         {
+            const field_type* t = &outer;
+            for (std::uint32_t depth = 0;; ++depth)
+            {
+               if (std::holds_alternative<leaf_type>(t->value))
+                  return true;
+               if (const auto* o = std::get_if<object_ref>(&t->value))
+                  return o->index < objects;
+               if (const auto* u = std::get_if<union_ref>(&t->value))
+                  return u->index < unions;
+               if (depth >= 64)
+                  return false;
+               const auto* option = std::get_if<option_of>(&t->value);
+               const auto& inner  = option ? option->type : std::get<list_of>(t->value).type;
+               if (!inner.get())
+                  return false;
+               t = inner.get();
+            }
+         };
+         for (const object_type& object : schema.objects)
+         {
+            if (object.slots.size() > 0x0FFF)  // a field unit names a slot in 12 bits; 0xFFF is __typename
+               return false;
+            for (const auto& slot : object.slots)
+               if (slot && (slot->args.size() > 32 || !type_ok(slot->type)))
+                  return false;
+         }
+         for (const union_type& u : schema.unions)
+         {
+            if (u.members.size() > 255)
+               return false;
+            for (const std::uint32_t member : u.members)
+               if (member >= objects)
+                  return false;
+         }
+         return true;
+      }
+   }  // namespace client_detail
+
+   // A service's schema from the bytes it publishes. The bytes are not
+   // trusted: they are validated as a published_schema, and every index in
+   // the schema is checked here (as Rust's GqlSchema::from_bytes does), so
+   // that no use of a schema that was read meets one out of range.
    inline std::expected<published_schema, std::string> read_schema(std::span<const char> bytes)
    {
       PSIO_PQL_CLIENT_TRY
       {
          if (const auto status = ::psio::validate_strict<published_schema>(::psio::pssz{}, bytes); !status.ok())
             return std::unexpected(std::string{status.error().what});
-         return ::psio::from_pssz<published_schema>(bytes);
+         auto schema = ::psio::from_pssz<published_schema>(bytes);
+         if (!client_detail::indices_in_range(schema))
+            return std::unexpected(std::string{"graphql: a schema index is out of range"});
+         return schema;
       }
       PSIO_PQL_CLIENT_CATCH(return std::unexpected(std::string{caught_.what()});)
    }
@@ -1788,11 +1849,14 @@ namespace psio::graphql::pql
                reader = std::make_shared<const cd::answer_reader>(schema.ir, query.response, options.handlers);
                query.reader.set(reader);
             }
-            ::psio::pssz_ir::read_limits limits = options.limits;
-            if (!reader->transcoder.transcode(!options.plain, data, out, nullptr, &limits).ok())
+            ::psio::pssz_ir::read_limits  defaults{};
+            ::psio::pssz_ir::read_limits* given = options.limits ? options.limits : &defaults;
+            // As they were before the answer was read: the second read
+            // below exists for its message and must not count twice.
+            ::psio::pssz_ir::read_limits before = *given;
+            if (!reader->transcoder.transcode(!options.plain, data, out, nullptr, given).ok())
             {
-               // Read again from the start, under the same limits.
-               limits = options.limits;
+               ::psio::pssz_ir::read_limits& limits = before;
                const auto status =
                   options.plain ? ::psio::pssz_ir::pssz_to_json(schema.ir, query.response, ::psio::json{}, data,
                                                                 out, nullptr, options.handlers, nullptr, &limits)

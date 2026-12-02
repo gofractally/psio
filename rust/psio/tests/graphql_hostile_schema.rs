@@ -198,3 +198,87 @@ fn the_zero_size_element_limit_is_the_readers_to_set() {
     let wrong = dynamic::decode_compatible::<Pssz>(&schema, &ty, &[0]).unwrap_err();
     assert!(!dynamic::refused_by_read_limits(&wrong), "{wrong:?}");
 }
+
+/// `PSIO_PQL_VERDICTS=<dir>`: prints, for every file named in
+/// `<dir>/files.txt`, whether `GqlSchema::from_bytes` reads it. The four
+/// clients must agree on every file.
+#[test]
+fn which_schemas_from_bytes_reads() {
+    let Ok(dir) = std::env::var("PSIO_PQL_VERDICTS") else { return };
+    let names = std::fs::read_to_string(format!("{dir}/files.txt")).unwrap();
+    for name in names.lines().filter(|l| !l.is_empty()) {
+        let bytes = std::fs::read(format!("{dir}/{name}")).unwrap();
+        let verdict = if GqlSchema::from_bytes(&bytes).is_ok() { "accept" } else { "refuse" };
+        println!("VERDICT\t{name}\t{verdict}");
+    }
+}
+
+/// The shared fixtures (`conformance/pql/hostile`, written by the C++ test):
+/// every client reads or refuses each schema as the manifest says, runs
+/// every entry point on those it reads without a panic and in bounded time,
+/// and reads two answers under one budget.
+#[test]
+fn the_shared_hostile_fixtures() {
+    use psio::pssz::dynamic::{ReadLimits, READ_LIMIT};
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../conformance/pql/hostile");
+    let manifest: Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/manifest.json")).unwrap()).unwrap();
+    let cases: Value = serde_json::from_str(include_str!("../../../conformance/pql/cases.json")).unwrap();
+    let cases: Vec<(String, Vec<u8>)> = cases
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| matches!(c["variables"].as_str().unwrap_or("").trim(), "" | "{}" | "null"))
+        .map(|c| (c["text"].as_str().unwrap().to_string(), hex(c["answer"].as_str().unwrap_or(""))))
+        .collect();
+
+    let mut run = Run { problems: Vec::new(), slowest: Duration::ZERO, calls: 0 };
+    let (mut read, mut refused) = (0, 0);
+    for item in manifest["schemas"].as_array().unwrap() {
+        let file = item["file"].as_str().unwrap();
+        let reads = item["reads"].as_bool().unwrap();
+        let bytes = std::fs::read(format!("{dir}/{file}")).unwrap();
+        let schema = GqlSchema::from_bytes(&bytes);
+        assert_eq!(schema.is_ok(), reads, "{file}: {}", item["about"]);
+        let Ok(schema) = schema else {
+            refused += 1;
+            continue;
+        };
+        read += 1;
+        run.call("to_sdl", file, || to_sdl(&schema));
+        run.call("introspect", file, || introspect(&schema, INTROSPECTION, &Variables::new()));
+        for (text, answer) in &cases {
+            let Some(Ok(query)) = run.call("compile", file, || Query::new(&schema, text, None, &Variables::new(), None))
+            else {
+                continue;
+            };
+            run.call("to_graphql", file, || to_graphql(&schema, &query, None).ok());
+            run.call("response_json", file, || query.response_json(&schema, None, answer).ok());
+            for cut in [0, 1, 5, answer.len() / 2, answer.len().saturating_sub(1)] {
+                let cut = cut.min(answer.len());
+                run.call("response_json", file, || query.response_json(&schema, None, &answer[..cut]).ok());
+            }
+            for at in 0..answer.len().min(40) {
+                let mut damaged = answer.clone();
+                damaged[at] ^= 0xFF;
+                run.call("response_json", file, || query.response_json(&schema, None, &damaged).ok());
+            }
+        }
+    }
+    assert!(run.problems.is_empty(), "{:?}", &run.problems[..run.problems.len().min(5)]);
+    assert!(read > 0 && refused > 0);
+
+    // Two answers under one budget: the second is refused when the first
+    // used it, and a refused read uses nothing.
+    let budget = &manifest["budget"];
+    let schema = GqlSchema::from_bytes(&std::fs::read(format!("{dir}/{}", budget["schema"].as_str().unwrap())).unwrap())
+        .unwrap();
+    let query = Query::new(&schema, budget["query"].as_str().unwrap(), None, &Variables::new(), None).unwrap();
+    let answer = hex(budget["answer"].as_str().unwrap());
+    let shared = ReadLimits::new(1000);
+    assert!(query.response_json_within(&schema, None, &answer, false, &shared).is_ok());
+    assert_eq!(shared.zero_size_elements(), Some(400));
+    let second = query.response_json_within(&schema, None, &answer, false, &shared).unwrap_err();
+    assert!(second.contains(READ_LIMIT), "{second}");
+    assert_eq!(shared.zero_size_elements(), Some(400));
+    assert!(query.response_json(&schema, None, &answer).is_ok());
+}

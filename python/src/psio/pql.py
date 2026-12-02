@@ -262,9 +262,17 @@ class PqlSchema:
         """Every index the compiler follows is in range (the reference indexes unchecked)."""
         n_objects, n_unions = len(self.objects), len(self.unions)
 
+        # (The counts are the ones a query can address, as the Rust and C++ clients check them: 12 bits
+        # of slot, 5 of argument index, 8 of union member, 64 levels of option and list.)
+        count = "pql schema: a count is more than a query can address"
+
         def composite(ty: FieldType) -> None:
+            depth = 0
             while ty.kind in ("option", "list"):
                 assert ty.inner is not None
+                if depth >= 64:
+                    raise PqlSchemaError(count)
+                depth += 1
                 ty = ty.inner
             if ty.kind == "object" and not ty.index < n_objects:    # type: ignore[operator]
                 raise PqlSchemaError("pql schema: a field refers to an object type that is not there")
@@ -275,11 +283,17 @@ class PqlSchema:
         if any(not root < n_objects for root in roots):
             raise PqlSchemaError("pql schema: a root is not an object type of the schema")
         for u in self.unions:
+            if len(u.members) > 255:
+                raise PqlSchemaError(count)
             if any(not m < n_objects for m in u.members):
                 raise PqlSchemaError("pql schema: a union member is not an object type of the schema")
         for o in self.objects:
+            if len(o.slots) > 0x0FFF:
+                raise PqlSchemaError(count)
             for f in o.slots:
                 if f is not None:
+                    if len(f.args) > 32:
+                        raise PqlSchemaError(count)
                     composite(f.ty)
 
     def to_bytes(self) -> bytes:
