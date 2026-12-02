@@ -1,0 +1,402 @@
+# pql: a compiled GraphQL query, and prepared queries with parameters
+
+pql is a GraphQL query with its names resolved against the schema a service
+publishes: each field is the *slot* of its resolver, each argument value the
+PSSZ of its type. A service that answers pql parses no text and writes no
+JSON; it answers with the PSSZ of the type the query selects. A client
+compiles the text and reads the answer.
+
+This document is the wire: the bytes of a query, of a request and of an
+answer, and the rules both sides follow. It covers
+
+1. [the query](#1-the-query) and [the request and the answer](#2-the-request-and-the-answer),
+   as they were before parameters;
+2. [parameters](#3-parameters): a query compiled once whose variables are
+   given their values by each request;
+3. [what a compiler does](#4-what-a-compiler-does-with-variables) with the
+   variables of a text;
+4. [the client API](#5-the-client-api) in each language, and
+   [preparing ahead of time](#6-preparing-ahead-of-time);
+5. [a handle instead of the query](#7-a-handle-instead-of-the-query) (designed, not built);
+6. [the conformance corpus](#8-conformance).
+
+The implementations: Rust `psio::graphql` (service and client), C++
+`psio/graphql/pql.hpp` (service) and `pql_client.hpp` (client), TypeScript
+`js/src/pql.ts` and Python `psio.pql` (clients).
+
+All integers are little-endian. A *unit* is 16 bits.
+
+## 1. The query
+
+```text
+header (8 bytes)   'p', 1, op, P, unit count: u16, heap bytes: u16
+units              unit count units
+parameter table    2 units per parameter (P of them; nothing when P = 0)
+heap               heap bytes
+```
+
+`op` is 0 for a query and 1 for a mutation. `P` is the number of
+parameters, 0 to 255. **A query with `P = 0` is, byte for byte, what a query
+was before there were parameters**: the fourth byte of the header was
+always 0, and nothing stands between the units and the heap.
+
+### 1.1 Units
+
+```text
+field unit      slot: 12 bits | SET 0x1000 | ARGS 0x2000
+                slot 0xFFF: __typename (no SET, no ARGS)
+  if SET        + 1 unit: how many units the selection set below takes
+  if ARGS       + 1 unit per argument given:  last:1 | argument:5 | src:2 | small:8
+                  src 0   the value is `small` (an integer 0..=255)
+                  src 1   + 1 unit: the heap offset of the value
+                  src 2   null
+                  src 3   the value of parameter `small`          (section 3)
+under a union   per member type selected, in ascending member index:
+                ON 0x4000 | member index, 1 unit (the units of that
+                member's selection set), then the set
+```
+
+`argument` is the index of the argument in the field's definition; the
+arguments given are in ascending index, and `last` marks the final one. An
+argument that is not given has no unit.
+
+### 1.2 The heap
+
+An argument value in the heap is the PSSZ of the argument's type
+(docs/pssz-spec.md): as it is when the type has a fixed size, else after a
+u16 byte count. This is the *heap form* of a value; section 3 uses it again.
+
+## 2. The request and the answer
+
+```text
+request   signature: u64, the query, then the values of its parameters
+          (section 3.2; nothing when P = 0)
+
+answer    0, data length: u32, data (PSSZ), the PSSZ of the field errors
+             (no data bytes: `data` is null)
+          1, the reason the request was refused (UTF-8)
+          2  the query was compiled for other definitions of the fields it uses
+```
+
+The data is the PSSZ value of the type the query selects: each selection set
+an extensible record whose members are the selected fields in query order,
+a nullable field an optional, a list a list, a union an untagged variant, a
+leaf by its own PSSZ. A field error is `{ message: String, path: [u32] }`;
+a path element is the unit index of a field, or `0x80000000 | i` for element
+`i` of a list.
+
+**The signature.** Every field has a signature: a constant of the service's
+code, published in its schema, that changes when the field's name, its type,
+or the names and types of its arguments do. A query's signature is the fold
+of the signatures of the fields it uses, in unit order (with a constant for
+`__typename` and one per type condition). The client folds the ones its copy
+of the schema has; the service folds its own while it scans the units; when
+the two differ the answer is `2` and nothing runs.
+
+**Refusals.** A request that is not well formed, is over a limit, or gives
+an argument a value its type does not have is refused (answer `1`) before
+any field runs: a mutation is all of its fields or none. With a signature,
+units that do not fit the service's fields at all (a slot that is gone) are
+answered `2`.
+
+## 3. Parameters
+
+A *prepared* query is compiled once from a text with variables,
+
+```graphql
+query($user: AccountNumber!, $first: Int = 25, $after: String) {
+  holdings(user: $user, first: $first, after: $after) { ... }
+}
+```
+
+and used for many requests, each of which carries only the values. The
+query is constant bytes for a given schema and text: it can be made when a
+client is built, or once per schema, and the client that sends it needs no
+GraphQL parser.
+
+### 3.1 In the query
+
+* The header's `P` is the number of parameters.
+* An argument whose value is a parameter's has `src 3`, and `small` is the
+  parameter's number, `0..P`. Nothing else in the units changes.
+* The **parameter table** follows the units: per parameter, two units.
+
+  ```text
+  flags     1  REQUIRED  the variable was declared non-null (`$id: Int!`)
+            2  DEFAULT   the parameter has a default
+            every other bit is 0
+  default   the heap offset of the default (heap form, of the type of the
+            argument that uses the parameter); 0 without DEFAULT
+  ```
+
+A parameter has no type of its own in the query. Its type is that of the
+argument it is given to — which the field's signature covers — and when it
+is given to several arguments the compiler has made sure they have one wire
+type (section 4). The service decodes a parameter's value at each use, as
+the type of the argument there.
+
+### 3.2 In the request: the values
+
+After the query (whose length the header gives: `8 + 2·units + 4·P + heap`):
+
+```text
+values    count: u16            = P
+          P offsets: u16 each   0      no value is given
+                                1      null
+                                else   the offset, from the start of `values`,
+                                       of the value, in heap form
+          the values
+```
+
+At most 65535 bytes (the offsets are 16 bits, as a query's heap offsets
+are). A client writes the values in parameter order with nothing between
+them. A service does not ask for that: as in the heap, bytes no parameter
+uses are not looked at, and two parameters may share bytes.
+
+A typed client packs a value with the encoder of its type (`PsszPack` in
+Rust); a client that has only the schema packs it with the schema-driven
+encoder, from the wire type of the argument.
+
+**Why not one PSSZ record of the parameters.** The values of a request are
+"the tuple of the parameters", and a PSSZ record would be its natural
+encoding. A service, though, knows a parameter's type only where an argument
+uses it; to find a field of a record it would need the record's offset width
+and the sizes of the fields before it, which depend on every parameter's
+type. The query would have to carry that layout, and the service would need
+a second way to read an argument (a span between two offsets, optionals in
+their two forms) beside the one it has for the heap. With the values in heap
+form behind an offset table, a parameter's value is read by the same code
+as a value in the query — which is what makes "the same wrong value is
+refused the same way" true by construction — and a client with types still
+packs each value with its own PSSZ encoder. (This is a fork: see the report
+that came with this change.)
+
+### 3.3 What a service does
+
+When it opens a request (before anything is scanned):
+
+| the request | answer |
+|---|---|
+| `P = 0` and bytes after the heap | `1` the size does not match the header |
+| `P > 0` and fewer bytes than the query | `1` the size does not match the header |
+| fewer than `2 + 2·P` bytes of values | `1` the parameter values are cut short |
+| more than 65535 bytes of values | `1` the parameter values are larger than a request can carry |
+| `count` is not `P` | `1` the request does not give one value per parameter |
+| a table entry with an unknown flag, a default offset without DEFAULT, or a default offset past the heap | `1` a parameter the service cannot read |
+
+While it scans the units: an argument with `src 3` whose `small` is not
+below `P` is not a query of this service (`2` with a signature; `1` *no such
+parameter* without one, and *no such argument* in a query with `P = 0`, as
+before).
+
+At each argument with `src 3`, for parameter `i` with offset `o`:
+
+| `o` | flags | the argument is |
+|---|---|---|
+| 0 | DEFAULT | given the default, read from the heap |
+| 0 | REQUIRED, no DEFAULT | refused: *a required parameter has no value* |
+| 0 | neither | not given (as if the query had no unit for it) |
+| 1 | REQUIRED | refused: *null for a parameter that is not nullable* |
+| 1 | not REQUIRED | null (as `src 2`) |
+| `2 ≤ o < 2 + 2·P`, or `o` past the values | | refused: *a parameter value outside the request's values* |
+| else | | given the value at `o`, read as a heap value is (as `src 1`) |
+
+From there on the argument is an ordinary one, and everything that is true
+of an argument stays true: the value is decoded strictly as the argument's
+type, so a request cannot give an argument a value its type does not have;
+null or nothing for a required argument, a value that runs past the bytes
+it is in, a string that is not text, a bounded value past its bound are
+refused with the reasons they always had; and every argument of the request
+is read once before any field runs, so a refused mutation has run nothing.
+The same wrong value is refused in the same words whether it is in the
+query's heap or in the request's values.
+
+A value is read from where it belongs: an argument in the heap is not read
+past the heap's end into the values, and a parameter's offset cannot reach
+the query's heap.
+
+**Limits apply to the request, with its values.** The response-size limit
+is on what this request's answer is. The cost limit (off unless a service
+sets it) multiplies by the page size a field's `first` / `last` argument
+gives: when that argument is a parameter, by the value this request gives it
+(its default when none is given; the assumed list size when it is null or
+not given without a default). A cap a resolver puts on a page (`first.min(100)`)
+is the resolver's, and holds whatever a request asks.
+
+**The signature** is unchanged: the fold of the fields' signatures. A field's
+signature covers its arguments' names, types and wire facts, and a
+parameter's type is the type of the arguments it is given to, so a prepared
+query is refused (`2`) by a service whose definition of any field it uses
+differs — including the type of an argument a parameter feeds. A prepared
+query and the same text compiled with its values in it have one signature.
+
+### 3.4 Compatibility
+
+* A query without parameters, its request and its answer are byte for byte
+  what they were. Nothing a client that does not prepare sends has changed.
+* A service from before parameters checks that the fourth header byte is 0.
+  Given a query with parameters it answers `1` *not a pql query*: it refuses
+  cleanly and does not misread the request. (It also could not: the size it
+  expects from the header would not match.)
+* No new answer code. No new version byte: `'p', 1` still.
+
+## 4. What a compiler does with variables
+
+Compiling for one request (`Query::new`, `compile`), as before: every
+variable is replaced by the value the request gives it, or its default, and
+the query has no parameters.
+
+*Preparing* (`Query::prepare`, `prepare`): a variable given a value at that
+moment (the *bound* variables, usually none) is replaced as before; every
+other variable an argument uses is a parameter. The rules:
+
+1. **A parameter is a whole argument value.** A variable inside a list or
+   an input object (`tags: [$tag]`, `filter: {min: $min}`) cannot be one: an
+   argument value is one PSSZ value in the heap, and a service that
+   assembled it from parts would allocate and re-encode per request. The
+   compiler refuses with *Variable "$tag" is inside a list or an input
+   object: a parameter is a whole argument value…*; pass the whole list or
+   object as one variable (`tags: $tags`), or bind the variable.
+2. **A variable that `@skip` / `@include` test cannot be a parameter**: it
+   decides what is selected, and so the type of the answer. Bind it.
+3. **The declared type is the argument's.** `$id: Int!` may be given to an
+   argument whose GraphQL type is `Int` (the outer `!` aside); anything else
+   is refused. A non-null variable may feed a nullable argument. A nullable
+   variable may feed a required argument only if it has a default.
+4. **One parameter, one wire type.** Given to several arguments, they must
+   have the same wire type (`Int` is the name of six: a `u8` argument and a
+   `u32` argument cannot share a parameter).
+5. **Defaults are compiled in**: the default, encoded as the first argument
+   that uses the parameter takes it, goes in the heap where that argument's
+   value would (so heap order is unit order). `= null` is no default.
+6. **Numbering.** The parameters are the variables an argument uses, in the
+   order they are defined. A variable no argument uses (after directives
+   are decided) is not a parameter.
+7. At most 255 parameters.
+
+**Making a request** from named values (`request(values)`): for each
+parameter, a name that is absent is *not given* (refused by the client when
+the parameter is REQUIRED without a default), `null` is null (refused when
+the parameter is REQUIRED, or any argument it feeds is required), anything
+else is encoded as the parameter's wire type (refused when it is not a value
+of it). Names the query does not have are ignored.
+
+**Back to text** (`to_graphql`): a prepared query is written with its
+variables again — `query($first: Int = 25, $after: String) {…}` — each with
+the type of the argument that uses it, `!` when REQUIRED, and its default
+decoded from the heap. Preparing that text gives the same query bytes. The
+names are the ones it was prepared with, or `$p0`, `$p1`, … when only the
+bytes are at hand.
+
+## 5. The client API
+
+| | prepare | one request | read |
+|---|---|---|---|
+| Rust | `Query::prepare(&schema, text, op, &bound, handlers)` → `Query` with `.parameters` | `query.request(&schema, &values, handlers)`; typed: `prepared::Values` + `prepared::request(signature, pql, &values)` | `query.response_json(..)`; typed: `prepared::read::<T>(answer)` |
+| C++ | `pql::prepare(schema, text, bound)` → `compiled` with `.parameters` | `pql::request(schema, compiled, values_json)` | `pql::response_json(..)` |
+| TypeScript | `prepare(schema, text, bound)` → `Query` with `.parameters` | `preparedRequest(schema, query, values)` | `responseJson(..)` / `readAnswer(..)` |
+| Python | `pql.prepare(schema, text, bound)` | `pql.prepared_request(schema, query, values)` | `pql.response_json(..)` |
+
+(The exact names are in each language's source and tests; the table is the
+shape.)
+
+## 6. Preparing ahead of time
+
+A client that ships a prepared query needs, at run time, only: the query
+bytes and signature; a way to pack its values; a way to read the answer.
+None of that is a GraphQL parser or compiler.
+
+**Rust.** `psio_pql_macros::pql_query!` compiles a query text against the
+schema *bytes* a service publishes (a file its build or its tests write),
+when the client is compiled, and expands to: the query as a `const`, a
+parameters struct that packs the values, and answer structs that mirror the
+selection and decode the PSSZ answer (`#[derive(PsszUnpack)]`), nullable
+positions as `Option`. The same generator is a function
+(`psio::graphql::codegen`) for a build script or a checked-in file. The
+macro crate depends on `psio` for the host; the client's own `psio` is used
+for packing and decoding only, and its GraphQL parser is not linked.
+
+**TypeScript.** `js/tools/pql-prepare.mjs` (and `prepareArtifact()`) turns
+a schema and a text into a JSON artifact: the query, its signature, its
+parameters with their wire types, and the answer's type. `pql-prepared.ts`
+makes requests from and reads answers with an artifact, and imports neither
+the GraphQL parser nor the compiler.
+
+When the service's schema changes: the build fails if the text no longer
+compiles against the new schema file; a client built against the old file
+is answered `2` and must be rebuilt (or prepare again at run time).
+
+## 7. A handle instead of the query
+
+*Designed, not built.*
+
+A prepared query is constant per (schema, text). A request could name it
+instead of carrying it:
+
+```text
+request   signature: u64, 'h', 1, hash: 16 bytes, the values
+answer    3  the service does not have that query: send it whole
+```
+
+* **The hash** is of the query bytes (header, units, table, heap): 128 bits
+  of a collision-resistant hash (the first 16 bytes of SHA-256). It must be
+  collision resistant: a service that ran another query than the one a
+  client named would answer bytes the client then decodes as its own type.
+  The signature is no substitute: it identifies field definitions, not a
+  query.
+* **The cache** is the service's: `hash → (query bytes, the scan's result)`.
+  A request that sends the whole query (as now) is how an entry is made; a
+  service may keep entries per connection, per process, or persisted. An
+  entry is valid only for the field definitions it was scanned against, so
+  it is dropped when the service's code changes, and the request's signature
+  is still compared (against the fold kept with the entry).
+* **Unknown hash** → answer `3`, a new code a client must expect only if it
+  sends handles. The client sends the whole query once and the handle again
+  afterwards. An old service answers a handle request `1` *not a pql query*
+  (its first byte is not `'p'`), and the client falls back for good.
+* **What it saves.** Bytes: a typical prepared query is 40–150 bytes, a
+  handle 18. Work: the scan (one pass over the units, a multiplication per
+  field) can be kept with the entry, leaving only the argument checks and
+  the emit. Against that: a cache with an eviction policy in every service,
+  state that must be invalidated on upgrade, a second request on a miss,
+  and a new answer code. For a query service behind HTTP, where the request
+  line and headers already outweigh the query, it is not worth having; for
+  a high-rate connection with many small requests it may be.
+
+It is left out because it is not small (the cache and its invalidation are
+service policy, not codec) and nothing measured asks for it yet. Nothing in
+the format above has to change to add it: `'h'` is not a first byte any
+request has today.
+
+## 8. Conformance
+
+`conformance/pql/`:
+
+* `schema.bin`, `cases.json`, `text.json`, `introspection.json`: queries
+  compiled per request (unchanged by parameters).
+* `prepared-schema.bin` (`prepared-schema.graphql` is its SDL) and
+  `prepared.json`, recorded from the Rust service by
+  `rust/psio/tests/graphql_prepared.rs` (`PSIO_WRITE_FIXTURES=1` rewrites
+  them):
+
+  ```text
+  queries[]   name, text, bound (JSON: the variables bound when it is prepared)
+              prepares: false                    — it cannot be prepared; or
+              query (hex), signature (hex, 8 bytes), graphql (the text it is
+              written back as), parameters[] { name, type, required,
+              nullable, default: bool },
+              calls[] { variables (JSON),
+                        sent: false              — the client refuses the values; or
+                        request (hex), answer (hex), response (the GraphQL JSON),
+                        max_complexity?          — the cost limit the service had }
+  requests[]  name, query (the name of the prepared query it was made from),
+              request (hex), answer (hex), response — requests no client
+              writes: values cut short, offsets that point nowhere, values
+              that are not of their type, a table that is not one
+  ```
+
+  Every client prepares each text and must get the same query bytes,
+  signature and parameters, write the same text back, make the same request
+  bytes from each call's variables (or refuse them), and read the same
+  response from each answer. A service of the same schema must give the
+  same answers.
