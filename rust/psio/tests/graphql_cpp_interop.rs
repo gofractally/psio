@@ -308,3 +308,260 @@ fn the_cpp_fixtures_answer_as_their_text_engine_does() {
     cpp_model("gqlt", &handlers, 150);
     cpp_model("gqls", &handlers, 150);
 }
+
+// ── Prepared queries: a Rust client, a C++ service ──────────────────────────
+//
+// Queries with variables are prepared here against the schema the C++
+// library publishes (docs/pql.md 3, 4). Each call is two requests in
+// `pql_cpp_prepared_requests.tsv`: the prepared query followed by the values
+// of its parameters, and (`<name> inline`) the same text compiled with the
+// values in it. Then requests no client writes. The C++ test answers them
+// (`pql_cpp_prepared_answers.tsv`); read back here, the answer to a prepared
+// request must be the GraphQL response of the inline one, and a refusal must
+// give the reason the Rust service gives.
+
+/// A prepared query and the variables of each call of it. `recorded`: the
+/// case of `pql_rust_rtokens.json` that the first call is, with its values
+/// in the text.
+struct PreparedCase {
+    name: &'static str,
+    text: &'static str,
+    calls: &'static [&'static str],
+    recorded: Option<&'static str>,
+}
+
+const PREPARED: &[PreparedCase] = &[
+    PreparedCase {
+        name: "token",
+        text: "query($id: String!) { token(tokenId: $id) { precision id nftId currentSupply maxIssuedSupply symbol owner settings { untransferable } } }",
+        calls: &[r#"{"id": "2"}"#, r#"{"id": "1"}"#, r#"{"id": "3"}"#, r#"{"id": "none"}"#],
+        recorded: Some("fetch_token"),
+    },
+    PreparedCase {
+        name: "balances",
+        text: "query($user: AccountNumber!, $first: Int, $after: String) { userBalances(user: $user, first: $first, after: $after) { nodes { tokenId balance symbol precision account } } }",
+        calls: &[
+            r#"{"user": "alice"}"#,
+            r#"{"user": "alice", "first": 2}"#,
+            r#"{"user": "alice", "first": 1, "after": "0"}"#,
+            r#"{"user": "alice", "first": null, "after": null}"#,
+            r#"{"user": "alice", "first": 300}"#,
+            r#"{"user": "bob"}"#,
+        ],
+        recorded: Some("userBalances"),
+    },
+    PreparedCase {
+        name: "pending",
+        text: "query($user: AccountNumber!, $token: Int = 2, $n: Int = 50) { userPending(user: $user, tokenId: $token, first: $n) { nodes { sharedBal { token { id symbol precision iconHash owner settings { untransferable } } balance creditor debitor } } } }",
+        calls: &[r#"{"user": "alice"}"#, r#"{"user": "alice", "token": 1}"#, r#"{"user": "alice", "token": null, "n": 1}"#],
+        recorded: Some("userPending"),
+    },
+    PreparedCase {
+        name: "changes",
+        text: "query($token: Int!, $account: AccountNumber!, $who: [String!], $action: String, $n: Int = 2, $after: String) { page: balChanges(tokenId: $token, account: $account, counterParties: $who, action: $action, first: $n, after: $after) { edges { cursor node { amount who: counterParty } } pageInfo { hasNextPage endCursor } } mine: userBalances(user: $account, first: 300) { nodes { tokenId balance } } }",
+        calls: &[
+            r#"{"token": 1, "account": "alice", "who": ["bob", "carol"], "action": "credited", "after": "0"}"#,
+            r#"{"token": 1, "account": "alice"}"#,
+            r#"{"token": 1, "account": "alice", "who": [], "n": 300}"#,
+            r#"{"token": 2, "account": "alice", "who": ["bob"], "action": null, "n": null}"#,
+            r#"{"token": 1, "account": "carol"}"#,
+        ],
+        recorded: Some("(synthetic) paged+filtered"),
+    },
+    PreparedCase {
+        name: "one parameter twice",
+        text: "query($u: AccountNumber!, $n: Int = 1) { a: userSettings(user: $u) { account settings { autoDebit } } b: userBalances(user: $u, first: $n) { nodes { tokenId } } c: userBalances(user: $u, last: $n) { nodes { tokenId } } }",
+        calls: &[r#"{"u": "alice"}"#, r#"{"u": "alice", "n": 2}"#],
+        recorded: None,
+    },
+];
+
+/// A request no client writes, made from call 1 of "balances" (`first`: 2)
+/// by `change`, which is given where the values start; and the answer a
+/// service gives it: `Err` the reason it is refused for, `Ok` the call of
+/// "balances" it is then the same request as.
+struct RawRequest {
+    name: &'static str,
+    change: fn(&mut Vec<u8>, usize),
+    answer: Result<usize, &'static str>,
+}
+
+const RAW: &[RawRequest] = &[
+    RawRequest { name: "no values at all", change: |body, values| body.truncate(values), answer: Err("the parameter values are cut short") },
+    RawRequest { name: "the values cut in their offsets", change: |body, values| body.truncate(values + 5), answer: Err("the parameter values are cut short") },
+    RawRequest {
+        name: "one value too few",
+        change: |body, values| body[values] = 2,
+        answer: Err("the request does not give one value per parameter"),
+    },
+    RawRequest {
+        name: "an offset inside the offsets",
+        change: |body, values| body[values + 4] = 6,
+        answer: Err("a parameter value outside the request's values"),
+    },
+    RawRequest {
+        name: "an offset past the values",
+        change: |body, values| body[values + 5] = 0x7f,
+        answer: Err("a parameter value outside the request's values"),
+    },
+    RawRequest {
+        name: "an integer that runs past the values",
+        change: |body, _| {
+            body.pop();
+        },
+        answer: Err("an argument value outside the heap"),
+    },
+    RawRequest {
+        name: "a required parameter without a value",
+        change: |body, values| body[values + 2..values + 4].copy_from_slice(&[0, 0]),
+        answer: Err("a required parameter has no value"),
+    },
+    RawRequest {
+        name: "null for a parameter declared non-null",
+        change: |body, values| body[values + 2..values + 4].copy_from_slice(&[1, 0]),
+        answer: Err("null for a parameter that is not nullable"),
+    },
+    RawRequest {
+        name: "a parameter with flags that mean nothing",
+        change: |body, values| body[values - 4 * 3] |= 0x40,
+        answer: Err("a parameter the service cannot read"),
+    },
+    RawRequest {
+        name: "a default outside the heap",
+        change: |body, values| body[values - 4 * 2..values - 4 * 2 + 4].copy_from_slice(&[2, 0, 9, 0]),
+        answer: Err("a parameter the service cannot read"),
+    },
+    RawRequest {
+        name: "values larger than a request can carry",
+        change: |body, _| body.extend(std::iter::repeat(0).take(70_000)),
+        answer: Err("the parameter values are larger than a request can carry"),
+    },
+    RawRequest {
+        name: "bytes after the values that no parameter uses",
+        change: |body, _| body.extend_from_slice(&[0xff, 0xfe, 0xfd]),
+        answer: Ok(1),
+    },
+    RawRequest {
+        name: "the page size null instead",
+        change: |body, values| body[values + 4..values + 6].copy_from_slice(&[1, 0]),
+        answer: Ok(3),
+    },
+    RawRequest { name: "another signature", change: |body, _| body[0] ^= 1, answer: Err("") },
+];
+
+/// The data of an answer: what follows its length.
+fn data_of(answer: &[u8]) -> &[u8] {
+    assert_eq!(answer[0], 0);
+    let length = u32::from_le_bytes(answer[1..5].try_into().unwrap()) as usize;
+    &answer[5..5 + length]
+}
+
+#[test]
+fn a_rust_client_sends_prepared_queries_to_the_cpp_service() {
+    let published = Published::from_bytes(&std::fs::read(fixture("pql_cpp_schema.bin")).unwrap()).unwrap();
+    let schema = &published.schema;
+    let mut handlers = CustomHandlers::new();
+    handlers.add_type::<AccountNumber>().unwrap();
+    let writing = std::env::var_os("PSIO_WRITE_FIXTURES").is_some();
+
+    // What this client sends: per call the prepared request, then the same
+    // text with the values in it.
+    let mut requests = String::new();
+    let mut expected: Vec<(String, Query, Option<(String, Query)>)> = Vec::new();
+    for case in PREPARED {
+        let prepared = Query::prepare(schema, case.text, None, &Variables::new(), Some(&handlers))
+            .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        assert!(!prepared.parameters.is_empty(), "{}", case.name);
+        for (index, variables) in case.calls.iter().enumerate() {
+            let name = format!("{} #{index}", case.name);
+            let values = psio::graphql::variables_from_json(variables).unwrap();
+            let body = prepared.request(schema, &values, Some(&handlers)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let inline = Query::new(schema, case.text, None, &values, Some(&handlers)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(inline.pql[3], 0, "{name}: the values are in the query");
+            assert_eq!(inline.signature, prepared.signature, "{name}: one signature");
+            requests.push_str(&format!("{name}\t{}\n", hex(&body)));
+            requests.push_str(&format!("{name} inline\t{}\n", hex(&request(&inline))));
+            expected.push((name.clone(), prepared.clone(), Some((format!("{name} inline"), inline))));
+        }
+    }
+    let balances = Query::prepare(schema, PREPARED[1].text, None, &Variables::new(), Some(&handlers)).unwrap();
+    let good = balances
+        .request(schema, &psio::graphql::variables_from_json(PREPARED[1].calls[1]).unwrap(), Some(&handlers))
+        .unwrap();
+    let values_at = 8 + balances.pql.len();
+    assert_eq!(good[values_at..values_at + 2], [3, 0], "three parameters");
+    for raw in RAW {
+        let mut body = good.clone();
+        (raw.change)(&mut body, values_at);
+        requests.push_str(&format!("{}\t{}\n", raw.name, hex(&body)));
+    }
+    let requests_path = fixture("pql_cpp_prepared_requests.tsv");
+    if writing {
+        std::fs::write(&requests_path, &requests).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&requests_path).expect("the prepared requests fixture"), requests);
+
+    // The answers the C++ service gave.
+    let answers_path = fixture("pql_cpp_prepared_answers.tsv");
+    if writing && !std::path::Path::new(&answers_path).exists() {
+        return; // the C++ test answers the requests next
+    }
+    let answers = std::fs::read_to_string(answers_path).expect("the answers the C++ test records");
+    let answers: std::collections::HashMap<&str, Vec<u8>> =
+        answers.lines().map(|line| line.split_once('\t').unwrap()).map(|(name, hex)| (name, unhex(hex))).collect();
+    assert_eq!(answers.len(), requests.lines().count(), "one answer per request");
+
+    let recorded: Vec<Recorded> =
+        serde_json::from_str(&std::fs::read_to_string(fixture("pql_rust_rtokens.json")).unwrap()).unwrap();
+    let read = |query: &Query, name: &str| {
+        query.response_json(schema, Some(&handlers), &answers[name]).unwrap_or_else(|e| panic!("{name}: {e}"))
+    };
+    let (mut with_data, mut with_errors) = (0, 0);
+    for (name, prepared, inline) in &expected {
+        let (inline_name, inline) = inline.as_ref().unwrap();
+        // The answer to the query with its values in it: the same GraphQL
+        // response, and byte for byte the same answer unless a field failed
+        // (a field error's path is in unit indices, and a value in the
+        // query's heap takes a unit that a parameter does not).
+        let response = read(prepared, name);
+        assert_eq!(response, read(inline, inline_name), "{name}");
+        let (answer, inline_answer) = (&answers[name.as_str()], &answers[inline_name.as_str()]);
+        assert_eq!(hex(data_of(answer)), hex(data_of(inline_answer)), "{name}");
+        if !response.contains("\"errors\"") {
+            assert_eq!(hex(answer), hex(inline_answer), "{name}");
+        }
+        assert!(response.starts_with("{\"data\":"), "{name}: {response}");
+        with_data += 1;
+        with_errors += usize::from(response.contains("\"errors\""));
+    }
+    assert_eq!(with_data, PREPARED.iter().map(|case| case.calls.len()).sum::<usize>());
+    assert_eq!(with_errors, 2, "\"bob\" and \"carol\" are not who is asking");
+    // The first call of a case that is a recorded one: the response the
+    // Rust service gives for that text.
+    for case in PREPARED {
+        let Some(recorded_name) = case.recorded else { continue };
+        let recorded = recorded.iter().find(|r| r.name == recorded_name).expect(recorded_name);
+        let (name, prepared, _) = expected.iter().find(|(name, ..)| *name == format!("{} #0", case.name)).unwrap();
+        assert_eq!(read(prepared, name), recorded.response, "{name} is \"{recorded_name}\"");
+    }
+
+    // Requests no client writes: refused in the words of the Rust service
+    // (rust/psio/src/graphql/exec.rs), or the answer of the request it is.
+    for raw in RAW {
+        let answer = &answers[raw.name];
+        match raw.answer {
+            Err("") => assert_eq!(answer, &[2u8], "{}", raw.name),
+            Err(reason) => {
+                assert_eq!(answer.first(), Some(&1), "{}", raw.name);
+                assert_eq!(std::str::from_utf8(&answer[1..]).unwrap(), reason, "{}", raw.name);
+                assert_eq!(
+                    balances.response_json(schema, Some(&handlers), answer).unwrap(),
+                    psio::graphql::request_error(reason),
+                    "{}",
+                    raw.name
+                );
+            }
+            Ok(call) => assert_eq!(hex(answer), hex(&answers[format!("balances #{call}").as_str()]), "{}", raw.name),
+        }
+    }
+}

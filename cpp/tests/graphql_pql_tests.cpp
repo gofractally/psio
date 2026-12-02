@@ -24,9 +24,11 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <random>
 #include <string>
 #include <vector>
@@ -1101,4 +1103,317 @@ TEST_CASE("pql: damaged stored rows are refused or answered, and never read out 
          CHECK(std::string_view{answer.data() + 1, answer.size() - 1} == "a stored row is not a value of its type");
    }
    CHECK(cut_refused + 8 > good_item.size());
+}
+
+// ── Prepared queries: the values of a request's parameters ──────────────
+//
+// docs/pql.md 3. A query prepared once (its variables parameters, each
+// request giving their values) is answered, byte for byte, as the same text
+// compiled with those values in it.
+namespace
+{
+   // rt::AccountNumber for a client that has only the schema: 8 bytes on
+   // the wire, a name in text.
+   psio::pssz_ir::CustomHandlers account_handlers()
+   {
+      psio::pssz_ir::CustomHandlers          handlers;
+      psio::pssz_ir::CustomHandlers::Handler h;
+      h.to_text = [](std::span<const char> bytes, std::string& text) -> psio::codec_status {
+         if (bytes.size() != 8)
+            return psio::codec_fail("AccountNumber: not its wire form", 0, "pssz");
+         std::uint64_t value = 0;
+         std::memcpy(&value, bytes.data(), 8);
+         text += psio::number_to_name(value);
+         return psio::codec_ok();
+      };
+      h.from_text = [](std::string_view text, std::vector<char>& out) -> psio::codec_status {
+         const std::uint64_t value = psio::name_to_number(text);
+         if (!value)
+            return psio::codec_fail("AccountNumber: not a name", 0, "pssz");
+         out.insert(out.end(), reinterpret_cast<const char*>(&value), reinterpret_cast<const char*>(&value) + 8);
+         return psio::codec_ok();
+      };
+      handlers.add("AccountNumber", std::move(h));
+      return handlers;
+   }
+
+   // The data of an answer: what follows its length.
+   std::span<const char> data_of(std::span<const char> answer)
+   {
+      REQUIRE(answer.size() >= 5);
+      REQUIRE(answer[0] == 0);
+      std::uint32_t length = 0;
+      std::memcpy(&length, answer.data() + 1, 4);
+      REQUIRE(length <= answer.size() - 5);
+      return answer.subspan(5, length);
+   }
+   struct prepared_case
+   {
+      const char*              text;
+      std::vector<const char*> values;  // the variables of each call
+   };
+   const std::vector<prepared_case>& prepared_cases()
+   {
+      static const std::vector<prepared_case> cases = {
+         // Scalars: a string, a custom scalar.
+         {"query($id: String!) { token(tokenId: $id) { id precision owner symbol settings { untransferable } } }",
+          {R"({"id":"1"})", R"({"id":"2"})", R"({"id":"3"})", R"({"id":"nope"})", R"({"id":""})"}},
+         {"query($user: AccountNumber!) { userSettings(user: $user) { account flags settings { autoDebit } } }",
+          {R"({"user":"alice"})", R"({"user":"bob"})"}},
+         // Nullable and defaulted paging arguments.
+         {"query($user: AccountNumber!, $first: Int = 2, $after: String) {"
+          " userBalances(user: $user, first: $first, after: $after) {"
+          " edges { cursor node { tokenId balance } } pageInfo { hasPreviousPage hasNextPage endCursor } } }",
+          {R"({"user":"alice"})", R"({"user":"alice","first":1})", R"({"user":"alice","first":null})",
+           R"({"user":"alice","first":300})", R"({"user":"alice","first":0})", R"({"user":"alice","first":-1})",
+           R"({"user":"alice","after":"0"})", R"({"user":"alice","first":1,"after":"1"})",
+           R"({"user":"alice","after":null})", R"({"user":"bob"})"}},
+         {"query($n: Int, $back: Int = 300, $t: Int) {"
+          " userPending(user: \"alice\", tokenId: $t, first: $n, last: $back) { nodes { sharedBalId sharedBal { balance creditor } } } }",
+          {"{}", R"({"t":2})", R"({"t":null,"n":1})", R"({"t":1,"back":1})", R"({"n":1,"back":null})",
+           R"({"t":4000000000})"}},
+         // One parameter given to several arguments, beside values in the query.
+         {"query($u: AccountNumber!, $n: Int = 1) {"
+          " a: userSettings(user: $u) { account }"
+          " b: userBalances(user: $u, first: $n) { nodes { tokenId } }"
+          " c: userBalances(user: $u, last: $n) { nodes { tokenId } }"
+          " d: balChanges(tokenId: 1, account: $u, first: $n, after: \"0\") { edges { cursor node { amount } } }"
+          " token(tokenId: \"3\") { id } }",
+          {R"({"u":"alice"})", R"({"u":"alice","n":2})", R"({"u":"bob","n":2})", R"({"u":"alice","n":300})"}},
+         // A list as one argument, and strings.
+         {"query($who: [String!], $action: String, $token: Int!, $account: AccountNumber!) {"
+          " balChanges(tokenId: $token, account: $account, counterParties: $who, action: $action) {"
+          " nodes { counterParty action amount memo } } }",
+          {R"({"token":1,"account":"alice"})", R"({"token":1,"account":"alice","who":["bob","carol"]})",
+           R"({"token":1,"account":"alice","who":[],"action":"credited"})",
+           R"({"token":1,"account":"alice","who":["bob"],"action":null})", R"({"token":2,"account":"alice","who":null})",
+           R"({"token":1,"account":"carol"})"}},
+      };
+      return cases;
+   }
+}  // namespace
+
+TEST_CASE("pql: a prepared request is answered as the query with its values in it", "[graphql][pql][prepared]")
+{
+   namespace pql = psio::graphql::pql;
+   const rt::Db    db = rt::make_db();
+   const rt::Query root{&db, rt::acct("alice")};
+   const auto      schema   = svc::schema();
+   const auto      handlers = account_handlers();
+   std::size_t     calls = 0, with_errors = 0;
+   for (const prepared_case& c : prepared_cases())
+   {
+      INFO(c.text);
+      const auto prepared = pql::prepare(schema, c.text, {.handlers = &handlers});
+      if (!prepared)
+         FAIL(prepared.error().to_string());
+      REQUIRE_FALSE(prepared->parameters.empty());
+      for (const char* values : c.values)
+      {
+         INFO(values);
+         const auto body = pql::request(schema, *prepared, values, &handlers);
+         if (!body)
+            FAIL(body.error());
+         const auto inline_query = pql::compile(schema, c.text, {.variables = values, .handlers = &handlers});
+         if (!inline_query)
+            FAIL(inline_query.error().to_string());
+         REQUIRE(inline_query->pql[3] == 0);
+         CHECK(inline_query->signature == prepared->signature);
+         const std::vector<char> answer   = svc::answer(root, *body);
+         const std::vector<char> expected = svc::answer(root, inline_query->request());
+         REQUIRE(expected.at(0) == 0);
+         // The data, byte for byte; and the whole answer unless a field
+         // failed (a field error's path is in unit indices, and a value in
+         // the heap takes a unit that a parameter does not).
+         CHECK(hex(data_of(answer)) == hex(data_of(expected)));
+         // ... and reads as the same response.
+         const auto response = pql::read_answer(schema, *prepared, answer, {&handlers, false});
+         const auto same     = pql::read_answer(schema, *inline_query, expected, {&handlers, false});
+         REQUIRE(response.has_value());
+         REQUIRE(same.has_value());
+         CHECK(*response == *same);
+         const bool failed = response->find("\"errors\"") != std::string::npos;
+         with_errors += failed;
+         if (!failed)
+            CHECK(hex(answer) == hex(expected));
+         else
+            CHECK(answer.size() == expected.size());
+         // Without a signature and an envelope, too.
+         std::vector<char>             data, inline_data;
+         std::vector<pql::field_error> errors, inline_errors;
+         const std::span<const char>   query_and_values = std::span<const char>{*body}.subspan(8);
+         CHECK(svc::execute(root, query_and_values, data, errors) == nullptr);
+         CHECK(svc::execute(root, inline_query->pql, inline_data, inline_errors) == nullptr);
+         CHECK(data == inline_data);
+         REQUIRE(errors.size() == inline_errors.size());
+         for (std::size_t e = 0; e < errors.size(); ++e)
+            CHECK(errors[e].message == inline_errors[e].message);
+         ++calls;
+      }
+   }
+   CHECK(calls == 33);
+   CHECK(with_errors == 3);  // "bob" and "carol" are not who is asking
+}
+
+TEST_CASE("pql: a prepared query is not run against other definitions", "[graphql][pql][prepared]")
+{
+   namespace pql = psio::graphql::pql;
+   const rt::Db    db = rt::make_db();
+   const rt::Query root{&db, rt::acct("alice")};
+   const auto      schema   = svc::schema();
+   const auto      handlers = account_handlers();
+   const auto      prepared = pql::prepare(
+      schema, "query($user: AccountNumber!, $first: Int) { userBalances(user: $user, first: $first) { nodes { tokenId } } }",
+      {.handlers = &handlers});
+   REQUIRE(prepared.has_value());
+   const auto good = pql::request(schema, *prepared, R"({"user":"alice","first":2})", &handlers);
+   REQUIRE(good.has_value());
+   REQUIRE(svc::answer(root, *good).at(0) == 0);
+
+   // Another signature: the service's fields are not the ones it was prepared for.
+   std::vector<char> body = *good;
+   body[0]                = static_cast<char>(body[0] ^ 1);
+   CHECK(svc::answer(root, body) == std::vector<char>{char{2}});
+
+   // An argument that names a parameter the query does not have: not a
+   // query of this service (2 with a signature, a reason without one).
+   const std::size_t units = 8 + 8;  // the signature, the header
+   body                    = *good;
+   bool changed            = false;
+   for (std::size_t at = units; at + 1 < body.size() && !changed; at += 2)
+      if ((static_cast<unsigned char>(body[at + 1]) & 0x83) == 0x83)  // last, src 3
+      {
+         body[at] = 2;  // parameter 2 of 2
+         changed  = true;
+      }
+   REQUIRE(changed);
+   CHECK(svc::answer(root, body) == std::vector<char>{char{2}});
+   std::vector<char>             out;
+   std::vector<pql::field_error> errors;
+   const char* why = svc::execute(root, std::span<const char>{body}.subspan(8), out, errors);
+   REQUIRE(why);
+   CHECK(std::string_view{why} == "no such parameter");
+   CHECK(out.empty());
+
+   // A service from before parameters looked at the fourth header byte; a
+   // query without parameters that uses source 3 is still "no such argument".
+   std::vector<char> old = prepared->pql;
+   const std::size_t table = 8 + 2 * (static_cast<unsigned char>(old[4]) | (static_cast<unsigned char>(old[5]) << 8));
+   old.erase(old.begin() + static_cast<std::ptrdiff_t>(table), old.begin() + static_cast<std::ptrdiff_t>(table + 4 * 2));
+   old[3] = 0;  // P
+   why    = svc::execute(root, old, out, errors);
+   REQUIRE(why);
+   CHECK(std::string_view{why} == "no such argument");
+
+   // Values after a query that has no parameters.
+   const auto plain = pql::compile(schema, R"({ token(tokenId: "1") { id } })");
+   REQUIRE(plain.has_value());
+   body = plain->request();
+   body.insert(body.end(), {0, 0});
+   CHECK(svc::answer(root, body) == std::vector<char>{1, 't', 'h', 'e', ' ', 's', 'i', 'z', 'e', ' ', 'd', 'o', 'e', 's',
+                                                      ' ', 'n', 'o', 't', ' ', 'm', 'a', 't', 'c', 'h', ' ', 't', 'h',
+                                                      'e', ' ', 'h', 'e', 'a', 'd', 'e', 'r'});
+}
+
+TEST_CASE("pql: the cost limit uses the page size a request's parameter gives", "[graphql][pql][prepared]")
+{
+   namespace pql = psio::graphql::pql;
+   const rt::Db    db = rt::make_db();
+   const rt::Query root{&db, rt::acct("alice")};
+   const auto      schema   = svc::schema();
+   const auto      handlers = account_handlers();
+   // One field, a connection; its `nodes` list of five fields each takes
+   // the page size `first` gives: 1 + 1 + first * 5.
+   const char* text =
+      "query($first: Int = 2, $last: Int) { userBalances(user: \"alice\", first: $first, last: $last) {"
+      " nodes { tokenId balance symbol precision account } } }";
+   const auto prepared = pql::prepare(schema, text, {.handlers = &handlers});
+   REQUIRE(prepared.has_value());
+   const auto run = [&](const char* values, pql::limits lim) {
+      const auto body = pql::request(schema, *prepared, values, &handlers);
+      REQUIRE(body.has_value());
+      std::vector<char>             out;
+      std::vector<pql::field_error> errors;
+      const char* why = svc::execute(root, std::span<const char>{*body}.subspan(8), out, errors, lim);
+      // The same text with the values in it costs the same.
+      const auto inline_query = pql::compile(schema, text, {.variables = values, .handlers = &handlers});
+      REQUIRE(inline_query.has_value());
+      std::vector<char> inline_out;
+      const char*       inline_why = svc::execute(root, inline_query->pql, inline_out, errors, lim);
+      CHECK(std::string{why ? why : ""} == std::string{inline_why ? inline_why : ""});
+      CHECK(out == inline_out);
+      return why ? std::string{why} : std::string{};
+   };
+   const std::string costly = "the query costs more than this service allows";
+   CHECK(run(R"({"first":3})", {}) == "");  // no limit: nothing is estimated
+   // The value this request gives.
+   CHECK(run(R"({"first":3})", {.max_complexity = 17}) == "");
+   CHECK(run(R"({"first":3})", {.max_complexity = 16}) == costly);
+   CHECK(run(R"({"first":100})", {.max_complexity = 502}) == "");
+   CHECK(run(R"({"first":100})", {.max_complexity = 501}) == costly);
+   CHECK(run(R"({"first":1000000})", {.max_complexity = 1000}) == costly);
+   CHECK(run(R"({"first":0})", {.max_complexity = 2}) == "");
+   CHECK(run(R"({"first":-5})", {.max_complexity = 2}) == "");
+   // Its default when none is given.
+   CHECK(run("{}", {.max_complexity = 12}) == "");
+   CHECK(run("{}", {.max_complexity = 11}) == costly);
+   // The assumed list size when it is null.
+   CHECK(run(R"({"first":null})", {.max_complexity = 52}) == "");
+   CHECK(run(R"({"first":null})", {.max_complexity = 51}) == costly);
+   CHECK(run(R"({"first":null})", {.max_complexity = 12, .default_list_size = 2}) == "");
+   // `last` when there is no `first`; `first` when both are given.
+   CHECK(run(R"({"first":null,"last":4})", {.max_complexity = 22}) == "");
+   CHECK(run(R"({"first":null,"last":4})", {.max_complexity = 21}) == costly);
+   CHECK(run(R"({"first":1,"last":4})", {.max_complexity = 7}) == "");
+   CHECK(run(R"({"last":4})", {.max_complexity = 12}) == "");
+}
+
+// The Rust client prepares queries against the schema published here and
+// writes its requests (pql_cpp_prepared_requests.tsv: prepared ones, the
+// same texts with the values in them, and requests no client writes); the
+// answers given here are pql_cpp_prepared_answers.tsv, which the Rust test
+// reads back (rust/psio/tests/graphql_cpp_interop.rs).
+TEST_CASE("pql: prepared requests of the Rust client are answered as recorded", "[graphql][pql][prepared]")
+{
+   const rt::Db    db = rt::make_db();
+   const rt::Query root{&db, rt::acct("alice")};
+   std::ifstream   in(fixture("pql_cpp_prepared_requests.tsv"));
+   std::string     answers;
+   std::size_t     count = 0, data = 0, refused = 0, other = 0;
+   std::map<std::string, std::vector<char>> by_name;
+   for (std::string line; std::getline(in, line);)
+   {
+      const auto tab = line.find('\t');
+      REQUIRE(tab != std::string::npos);
+      const std::string       name = line.substr(0, tab);
+      const std::vector<char> body = unhex(std::string_view{line}.substr(tab + 1));
+      const std::vector<char> exact(body.begin(), body.end());
+      const std::vector<char> answer = svc::answer(root, exact);
+      REQUIRE(!answer.empty());
+      ++count;
+      ++(answer[0] == 0 ? data : answer[0] == 1 ? refused : other);
+      answers += name + '\t' + hex(answer) + '\n';
+      by_name[name] = answer;
+   }
+   REQUIRE(count >= 20);
+   CHECK(data >= 16);
+   CHECK(refused >= 4);
+   CHECK(other >= 1);
+   // "<name> inline" is the same text compiled with the values in it.
+   std::size_t pairs = 0;
+   for (const auto& [name, answer] : by_name)
+      if (const auto with = by_name.find(name + " inline"); with != by_name.end())
+      {
+         // (The whole answer but for the paths of field errors, which are
+         // in the units of each query: the Rust test reads both.)
+         INFO(name);
+         CHECK(hex(data_of(answer)) == hex(data_of(with->second)));
+         CHECK(answer.size() == with->second.size());
+         ++pairs;
+      }
+   CHECK(pairs >= 8);
+   if (writing())
+      std::ofstream(fixture("pql_cpp_prepared_answers.tsv"), std::ios::binary) << answers;
+   const std::vector<char> recorded = read(fixture("pql_cpp_prepared_answers.tsv"));
+   CHECK(answers == std::string(recorded.begin(), recorded.end()));
 }

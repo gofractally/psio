@@ -1,0 +1,59 @@
+scalar UInt64
+
+scalar Int64
+
+scalar BoundedString_8
+
+scalar Color
+
+scalar Filter
+
+type Query {
+  ints(a: Int!, b: Int!, c: Int!, d: Int!, e: Int!, f: Int!, g: UInt64!, h: Int64!): String!
+  floats(x: Float!, y: Float!): Float!
+  flag(on: Boolean!): Boolean!
+  text(s: String!): String!
+  short(s: BoundedString_8!): String!
+  color(c: Color!): Color!
+  opt(n: Int, s: String, c: Color, on: Boolean): String!
+  sum(values: [Int!]!): Int!
+  join(words: [String!]!, sep: String): String!
+  items(filter: Filter!): [Item!]!
+  filtered(filter: Filter): Int!
+  pair(a: Int!, b: Int!): Int!
+  item(id: Int!): Item
+  maybe(fail: Boolean!): Item
+  page(first: Int, after: String): ItemConnection!
+  count: Int!
+}
+
+type Item {
+  id: Int!
+  name: String!
+  color: Color!
+  tags: [String!]!
+  note: String
+}
+
+type ItemConnection {
+  edges: [ItemEdge!]!
+  pageInfo: PageInfo!
+  nodes: [Item!]!
+}
+
+type ItemEdge {
+  node: Item!
+  cursor: String!
+}
+
+type PageInfo {
+  hasPreviousPage: Boolean!
+  hasNextPage: Boolean!
+  startCursor: String
+  endCursor: String
+}
+
+type Mutation {
+  bump(by: Int!): Int!
+  rename(id: Int!, name: String!): String!
+}

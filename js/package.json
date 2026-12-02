@@ -18,6 +18,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./pql-prepared": {
+      "types": "./dist/pql-prepared.d.ts",
+      "import": "./dist/pql-prepared.js"
     }
   },
   "files": [

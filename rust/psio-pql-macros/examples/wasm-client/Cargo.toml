@@ -1,0 +1,29 @@
+# A minimal wasm client with one prepared query: what a client plugin links.
+# Not a member of the workspace (it is built for wasm32-unknown-unknown, for
+# size); see README.md here for the measurement.
+[package]
+name = "pql-wasm-client"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+psio = { path = "../../../psio" }
+psio-pql-macros = { path = "../.." }
+
+[features]
+# The same client compiling the query text when it runs: the GraphQL parser
+# and the pql compiler are linked. For comparison only.
+runtime-compile = []
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

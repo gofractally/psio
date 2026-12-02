@@ -1125,6 +1125,52 @@ and the service side are not here.
 `tests/test_pql.py` replays `conformance/pql` and the Rust and C++ fixtures
 byte for byte.
 
+A query that is asked many times is *prepared* once (`docs/pql.md`): the
+variables of its text that are not given a value then become its
+*parameters*, and each request carries only their values, with nothing parsed
+or compiled.
+
+```python
+from psio import ir, pql
+
+string, integer = ir.type_ref("String"), ir.type_ref("Int")
+service = pql.PqlSchema({                       # (a service publishes this: pql.load_schema(schema_bytes))
+    "ir": {"String": ir.STRING, "Int": ir.U32},
+    "objects": [{"name": "Query", "slots": [{
+        "name": "greet", "ty": psio.Variant("Leaf", {"name": "String", "wire": string}), "signature": 7,
+        "args": [{"name": "name", "ty": string, "type_name": "String", "optional": False},
+                 {"name": "times", "ty": integer, "type_name": "Int", "optional": True}]}]}],
+    "unions": [], "query": 0, "mutation": None, "string": string})
+assert pql.to_sdl(service) == "type Query {\n  greet(name: String!, times: Int): String!\n}\n"
+
+prepared = pql.prepare(service, "query($who: String!, $times: Int = 2) { greet(name: $who, times: $times) }")
+assert [(p.name, p.type_name, p.required, p.nullable, p.has_default) for p in prepared.parameters] == \
+    [("who", "String", True, False, False), ("times", "Int", False, True, True)]
+assert prepared.pql.hex() == "70010002" "0300" "0400" "0020" "0003" "0187" "01000000" "02000000" "02000000"
+
+request = pql.prepared_request(service, prepared, {"who": "ada"})     # signature, the query, the values
+values = request[8 + len(prepared.pql):]
+assert values.hex() == "0200" "0600" "0000" "0300616461"               # count; `who` at 6; `times` not given
+assert pql.prepared_values(service, prepared, {"who": "ada", "times": None})[4:6] == b"\x01\x00"   # null
+try:
+    pql.prepared_request(service, prepared, {"times": 3})
+except pql.PqlRequestError as error:
+    assert str(error) == 'Variable "$who" is required.'
+
+# Back to text, variables and all; preparing the text gives the same bytes.
+text = pql.to_graphql(service, prepared)
+assert text == "query($who: String!, $times: Int = 2) {\n  greet(name: $who, times: $times)\n}"
+assert pql.prepare(service, text).pql == prepared.pql
+```
+
+`prepare(schema, text, bound=None)` takes, as `bound`, the variables that
+cannot be parameters (those `@skip` / `@include` test, those inside a list or
+an input object); the answer is read with `read_answer`, as any other.
+`tests/test_pql_prepared.py` replays `conformance/pql/prepared.json`, and
+`bench/bench_pql_prepared.py` times a request made by compiling the text
+against one made from a prepared query (about 3x to 20x the requests per
+second).
+
 `read_answer` writes the response data with a `psio.PsszJsonTranscoder`, which
 the query holds: `psio.PsszJsonTranscoder(schema.type(...), "ijson")` reads a
 type once, and its `to_json(data)` then writes JSON / I-JSON text straight

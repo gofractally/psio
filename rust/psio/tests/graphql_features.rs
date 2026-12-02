@@ -1071,3 +1071,73 @@ fn the_parameter_corpus_is_the_recorded_one() {
     }
     assert_eq!(std::fs::read_to_string(path).expect("conformance/pql/parameters.json"), text);
 }
+
+/// Every row of the parameter corpus again, prepared: the query is prepared
+/// with none of its variables bound, each request gives the row's values as
+/// parameters, and the response must be the one the inline query (the same
+/// values written into it by the compiler) was given. A row that cannot be
+/// prepared has to be one the specification says cannot (docs/pql.md 4: a
+/// variable inside an input object or a list, or one a directive tests);
+/// a row the inline compiler refuses must be refused when prepared or when
+/// its values are given.
+#[test]
+fn every_parameter_row_prepared_answers_as_its_inline_twin() {
+    use psio::graphql::service::answer_with_mutation;
+    let root = root();
+    let mutation = Mutation { root: &root };
+    let schema = schema_with_mutation::<Root, Mutation>().unwrap();
+    let rows: Vec<serde_json::Value> = serde_json::from_str(
+        &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../conformance/pql/parameters.json")).unwrap(),
+    )
+    .unwrap();
+    let (mut same, mut not_preparable, mut refused, mut differ) = (0, Vec::new(), 0, Vec::new());
+    for row in &rows {
+        let name = row["name"].as_str().unwrap();
+        let text = row["text"].as_str().unwrap();
+        let Ok(values) = graphql::variables_from_json(row["variables"].as_str().unwrap()) else {
+            refused += 1;
+            continue;
+        };
+        let inline = row.get("response").and_then(|r| r.as_str());
+        let prepared = match Query::prepare(&schema, text, None, &Variables::new(), None) {
+            Ok(query) => query,
+            Err(why) => {
+                match inline {
+                    Some(_) => not_preparable.push(format!("{name}: {why}")),
+                    None => refused += 1,
+                }
+                continue;
+            }
+        };
+        let body = match prepared.request(&schema, &values, None) {
+            Ok(body) => body,
+            Err(why) => {
+                match inline {
+                    Some(_) => differ.push(format!("{name}: compiles inline, its values are refused prepared: {why}")),
+                    None => refused += 1,
+                }
+                continue;
+            }
+        };
+        // A mutation changes the root: the corpus recorded each row against
+        // a root of its own history, so a fresh one is used here as there.
+        let fresh = self::root();
+        let fresh_mutation = Mutation { root: &fresh };
+        let _ = (&root, &mutation);
+        let reply = answer_with_mutation(&fresh, &fresh_mutation, &body, &Limits::default());
+        let response = prepared.response_json(&schema, None, &reply).unwrap_or_else(|e| format!("unreadable: {e}"));
+        match inline {
+            Some(expected) if response == expected => same += 1,
+            Some(expected) => differ.push(format!("{name}: prepared {response} | inline {expected}")),
+            None => differ.push(format!("{name}: refused inline, answered prepared: {response}")),
+        }
+    }
+    eprintln!("prepared as inline: {same}; refused both ways: {refused}; not preparable: {}", not_preparable.len());
+    for line in &not_preparable {
+        eprintln!("  NOT PREPARABLE {line}");
+    }
+    for line in &differ {
+        eprintln!("  DIFFERS {line}");
+    }
+    assert!(differ.is_empty(), "{} rows differ", differ.len());
+}

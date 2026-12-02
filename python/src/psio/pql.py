@@ -11,6 +11,14 @@ answer and writes the standard GraphQL JSON response from it::
 
 or, over a transport that carries bytes, :class:`PqlClient`.
 
+A query that is asked many times is *prepared* once, from a text with
+variables, and each request then carries only their values (docs/pql.md,
+sections 3 and 4)::
+
+    query = psio.pql.prepare(schema, "query($id: Int!) { item(id: $id) { id name } }")
+    answer = send(psio.pql.prepared_request(schema, query, {"id": 3}))    # nothing is parsed or compiled
+    text = psio.pql.read_answer(schema, query, answer)
+
 This is a port of the client side of the Rust reference
 (``rust/psio/src/graphql``: ``compile.rs``, ``service.rs``, ``schema.rs``; the
 wire format is documented at the top of ``exec.rs``) and is replayed against
@@ -42,18 +50,21 @@ from ._core import WIRE_CUSTOM_IDS, ReadLimits
 from .errors import PsioError
 from .graphql_parser import (
     Directive, Document, Field as AstField, FragmentSpread, GraphqlParseError, InlineFragment, Operation, Pos,
-    Selection, Value, parse_graphql,
+    Selection, TypeExpr, Value, parse_graphql,
 )
 from .schema import Schema, SchemaType
 from .transcode import PsszJsonTranscoder
 from .values import Variant
 
 __all__ = [
-    "PqlError", "PqlSchemaError", "PqlCompileError", "PqlAnswerError", "GraphqlParseError",
-    "PqlSchema", "ObjectType", "UnionType", "Field", "FieldType", "Arg", "PqlQuery", "PqlClient", "Outcome",
-    "parse_graphql", "load_schema", "compile_query", "derive_response", "read_answer", "request_error",
+    "PqlError", "PqlSchemaError", "PqlCompileError", "PqlRequestError", "PqlAnswerError", "GraphqlParseError",
+    "PqlSchema", "ObjectType", "UnionType", "Field", "FieldType", "Arg", "PqlQuery", "Parameter", "PqlClient",
+    "Outcome",
+    "parse_graphql", "load_schema", "compile_query", "prepare", "prepared_values", "prepared_request",
+    "derive_response", "read_answer", "request_error",
     "fold", "member_signature", "schema_hash", "variables_from_json", "is_introspection", "introspect", "to_sdl", "to_graphql",
     "SET", "ARGS", "ON", "TYPENAME", "INDEX", "MAX_DEPTH", "SIGNATURE_START", "TYPENAME_SIGNATURE", "OTHER_SCHEMA",
+    "PARAMETER", "PARAM_REQUIRED", "PARAM_DEFAULT", "MAX_PARAMETERS", "MAX_VALUE_BYTES",
 ]
 
 # ── The wire constants (exec.rs) ─────────────────────────────────────────────
@@ -67,6 +78,16 @@ TYPENAME = 0x0FFF
 #: A list index in an error path (``INDEX | i``); otherwise the unit index of a field.
 INDEX = 0x8000_0000
 MAX_DEPTH = 32
+#: The ``src`` of an argument whose value is a parameter's: the unit's low byte is the parameter's number.
+PARAMETER = 3
+#: A parameter table flag: the variable was declared non-null (``$id: Int!``).
+PARAM_REQUIRED = 1
+#: A parameter table flag: the parameter has a default, in the heap.
+PARAM_DEFAULT = 2
+#: The most parameters a query has (their count is the fourth byte of its header).
+MAX_PARAMETERS = 255
+#: The most bytes the parameter values of one request take (their offsets are 16 bits).
+MAX_VALUE_BYTES = 0xFFFF
 
 _U64 = (1 << 64) - 1
 #: Where a query's signature starts.
@@ -126,6 +147,11 @@ class PqlCompileError(PqlError, ValueError):
         self.pos = pos
         self.line = pos.line
         self.column = pos.column
+
+
+class PqlRequestError(PqlError, ValueError):
+    """The values given for a prepared query's parameters cannot be sent: a required one is missing, null for
+    one that is not nullable, a value that is not of the parameter's type, or more bytes than a request carries."""
 
 
 class PqlAnswerError(PqlError, ValueError):
@@ -508,9 +534,36 @@ def _wire_small_max(types: Mapping[str, Any], ty: Any) -> int:
     return 255
 
 
+def _type_text(ty: TypeExpr) -> str:
+    """A variable's declared type as text: ``[String!]!``."""
+    if ty.kind == "named":
+        return str(ty.of)
+    if ty.kind == "list":
+        return "[" + _type_text(ty.of) + "]"
+    return _type_text(ty.of) + "!"
+
+
+def _default_of(default: Optional[Value]) -> Optional[Value]:
+    """A variable's default; ``= null`` is no default."""
+    return None if default is None or default.kind == "null" else default
+
+
+class _Use:
+    """A parameter, from its first use."""
+
+    __slots__ = ("arg", "default", "optional")
+
+    def __init__(self, arg: Arg, default: Optional[int], optional: bool) -> None:
+        self.arg = arg
+        #: The heap offset of its default.
+        self.default = default
+        #: Every argument it is given to may be null.
+        self.optional = optional
+
+
 class _Compiler:
     def __init__(self, schema: PqlSchema, doc: Document, operation: Operation, variables: Dict[str, Value],
-                 handlers: Optional[Mapping[str, Any]]) -> None:
+                 handlers: Optional[Mapping[str, Any]], prepare: bool = False) -> None:
         self.schema = schema
         self.wire = schema.wire_schema(handlers)
         self.types = _schema_types(schema)
@@ -523,6 +576,54 @@ class _Compiler:
         self.field_units: List[int] = []
         self.positions: List[Pos] = []
         self.signature = SIGNATURE_START
+        #: Preparing: a variable ``variables`` has no value for is a parameter, and its value is each request's.
+        self.prepare = prepare
+        #: Preparing: per variable definition, what its uses as a parameter have said of it so far.
+        self.uses: List[Optional[_Use]] = [None] * len(operation.variables)
+        #: Preparing: the argument units that name a parameter, and the definition each names (numbered once
+        #: it is known which are used).
+        self.parameter_units: List[Tuple[int, int]] = []
+
+    def parameter(self, name: str) -> Optional[int]:
+        """Preparing: the definition of the variable ``name`` when it is a parameter (it is defined, and was
+        given no value to compile in)."""
+        if not self.prepare or name in self.variables:
+            return None
+        for index, definition in enumerate(self.operation.variables):
+            if definition.name == name:
+                return index
+        return None
+
+    def parameter_unit(self, definition: int, arg: Arg, field: AstField) -> None:
+        """The use of parameter ``definition`` as the argument ``arg`` (the parameter is numbered when the
+        query is whole).  Its first use says what type it has and puts its default in the heap; every other
+        use must be at that type."""
+        variable = self.operation.variables[definition]
+        required = variable.ty.kind == "non_null"
+        text = _type_text(variable.ty.of if required else variable.ty)
+        if text != arg.type_name.replace(" ", ""):
+            _error(field.pos, f'Variable "${variable.name}" is declared "{text}" and argument "{arg.name}" of field '
+                              f'"{field.name}" takes "{arg.type_name}".')
+        default = _default_of(variable.default)
+        if not arg.optional and not required and default is None:
+            _error(field.pos, f'Variable "${variable.name}" may be null and argument "{arg.name}" of field '
+                              f'"{field.name}" is required: declare it "{text}!" or give it a default.')
+        first = self.uses[definition]
+        if first is None:
+            at = None
+            if default is not None:
+                try:
+                    codec = self.wire.type(arg.ty)
+                except PsioError as e:
+                    _error(field.pos, str(e))
+                at = self.heap_value(field, arg, codec, default)
+            self.uses[definition] = _Use(arg, at, arg.optional)
+        elif first.arg.ty != arg.ty:
+            _error(field.pos, f'Variable "${variable.name}" is given to arguments of different types '
+                              f'("{first.arg.name}" and "{arg.name}"): a parameter has one.')
+        else:
+            first.optional = first.optional and arg.optional
+        self.parameter_units.append((len(self.units), definition))
 
     def variable(self, name: str, pos: Pos) -> Optional[Value]:
         """A variable's value: what the request gives, else the definition's default.  ``None``: defined, with neither."""
@@ -538,6 +639,10 @@ class _Compiler:
             _error(pos, "The value is nested too deeply.")
         kind, v = value.kind, value.value
         if kind == "variable":
+            if self.prepare and self.parameter(v) is not None:
+                _error(pos, f'Variable "${v}" is inside a list or an input object: a parameter is a whole argument '
+                            "value. Give it a value when the query is prepared, or pass the whole argument as one "
+                            "variable.")
             inner = self.variable(v, pos)
             if inner is None:
                 out.append("null")
@@ -592,6 +697,10 @@ class _Compiler:
                 _error(directive.pos, f'Directive "@{directive.name}" needs the argument "if".')
             assert condition is not None
             if condition.kind == "variable":
+                if self.prepare and self.parameter(condition.value) is not None:
+                    _error(directive.pos, f'Variable "${condition.value}" decides what is selected, and so the type '
+                                          "of the answer: it cannot be a parameter. Give it a value when the query "
+                                          "is prepared.")
                 condition = self.variable(condition.value, directive.pos)
             if condition is None or condition.kind != "boolean":
                 _error(directive.pos, f'Directive "@{directive.name}" needs a Boolean "if".')
@@ -729,6 +838,13 @@ class _Compiler:
                     and int(text) <= _wire_small_max(self.types, arg.ty):
                 units.append(head | int(text))
                 return
+        at = self.heap_value(field, arg, codec, value)
+        units.append(head | 1 << 8)
+        units.append(at)
+
+    def heap_value(self, field: AstField, arg: Arg, codec: SchemaType, value: Value) -> int:
+        """Puts ``value``, the PSSZ of the type of ``arg``, in the heap — as it is when the type has a fixed
+        size, else after its byte count — and returns its offset."""
         out: List[str] = []
         self.json(value, field.pos, 0, out)
         text = "".join(out)
@@ -748,8 +864,7 @@ class _Compiler:
         self.heap += encoded
         if at > 0xFFFF or len(self.heap) > 0xFFFF:
             _error(field.pos, "The query's arguments are too large.")
-        units.append(head | 1 << 8)
-        units.append(at)
+        return at
 
     def set(self, object_index: int, sets: Sequence[Sequence[Selection]], pos: Pos, depth: int) -> None:
         if depth > MAX_DEPTH:
@@ -785,8 +900,9 @@ class _Compiler:
             if child is None and selects:
                 _error(field.pos, f'Field "{field.name}" has no subfields to select.')
 
-            # The arguments that are given, by parameter index.
-            given: List[Tuple[int, Optional[Value]]] = []
+            # The arguments that are given, by parameter index: null (``None``), a value, or (preparing) the
+            # variable definition whose value each request gives (an ``int``).
+            given: List[Tuple[int, Any]] = []
             for name, value in field.arguments:
                 for index, arg in enumerate(described.args):
                     if arg.name == name:
@@ -797,6 +913,10 @@ class _Compiler:
                     _error(field.pos, f'Argument "{name}" is given twice.')
                 actual: Optional[Value] = value
                 if value.kind == "variable":
+                    definition = self.parameter(value.value) if self.prepare else None
+                    if definition is not None:
+                        given.append((index, definition))
+                        continue
                     actual = self.variable(value.value, field.pos)
                 if actual is None:
                     pass        # a variable with no value: the argument is not given
@@ -805,6 +925,7 @@ class _Compiler:
                 else:
                     given.append((index, actual))
             for index, arg in enumerate(described.args):
+                # (Whether a parameter may feed a required argument is asked where its unit is written.)
                 if not arg.optional and not any(i == index and v is not None for i, v in given):
                     _error(field.pos, f'Argument "{arg.name}" of field "{field.name}" is required.')
             given.sort(key=lambda entry: entry[0])
@@ -821,6 +942,9 @@ class _Compiler:
                 head = ((0x8000 if n + 1 == len(given) else 0) | index << 10) & 0xFFFF
                 if given_value is None:
                     units.append(head | 2 << 8)
+                elif isinstance(given_value, int):
+                    self.parameter_unit(given_value, described.args[index], field)
+                    units.append(head | PARAMETER << 8)
                 else:
                     self.argument(field, described.args[index], given_value, head)
             if child is not None:
@@ -833,6 +957,30 @@ class _Compiler:
                 if length > 0xFFFF:
                     _error(field.pos, "The query is too large.")
                 units[length_at] = length
+
+
+@dataclass(frozen=True)
+class Parameter:
+    """One parameter of a prepared query (:func:`prepare`): a variable of its text whose value each request gives."""
+
+    #: The variable's name, without the ``$``.
+    name: str
+    #: The GraphQL type of the arguments it is given to, without the outer ``!`` (``Int``, ``[String!]``).
+    type_name: str
+    #: The wire type of its value: a Schema IR type.
+    ty: Any
+    #: Declared non-null (``$id: Int!``): null is not a value of it, and a request must give it one unless it
+    #: has a default.
+    required: bool
+    #: Null is a value a request may give it: it was not declared non-null, and no argument it is given to is
+    #: required.
+    nullable: bool
+    #: The value used by a request that gives none (it is in the query), or ``None``.
+    default: Optional[Value] = None
+
+    @property
+    def has_default(self) -> bool:
+        return self.default is not None
 
 
 @dataclass(frozen=True)
@@ -851,13 +999,24 @@ class PqlQuery:
     response_type: Any
     #: What the query expects of the fields it uses (:func:`fold`): a service whose fields differ does not run it.
     signature: int
+    #: The parameters of a prepared query (:func:`prepare`), in the order a request gives their values.
+    #: Empty for a query whose arguments are all in it.
+    parameters: Tuple[Parameter, ...] = ()
     #: The readers of this query's response data (:func:`read_answer`), newest last: each is
     #: ``(wire schema, plain, transcoder)``.
     _readers: List[Any] = field(default_factory=list, init=False, repr=False, compare=False)
+    #: The encoders of this query's parameter values (:func:`prepared_values`), newest last: each is
+    #: ``(wire schema, ((codec, fixed), ...))``.
+    _packers: List[Any] = field(default_factory=list, init=False, repr=False, compare=False)
 
     @property
     def request(self) -> bytes:
-        """The request body: the signature (u64, little-endian), then the pql."""
+        """The request body: the signature (u64, little-endian), then the pql.
+
+        A query with parameters has no one request: :func:`prepared_request` makes one from their values
+        (and this raises :class:`PqlRequestError`)."""
+        if self.parameters:
+            raise PqlRequestError("the query has parameters: a request needs their values (prepared_request)")
         return self.signature.to_bytes(8, "little") + self.pql
 
 
@@ -888,8 +1047,42 @@ def compile_query(schema: PqlSchema, text: Any, *, operation_name: Optional[str]
         raise PqlCompileError("The query is nested too deeply.") from None
 
 
+def prepare(schema: PqlSchema, text: Any, bound: Any = None, *, operation_name: Optional[str] = None,
+            handlers: Optional[Mapping[str, Any]] = None) -> PqlQuery:
+    """Compiles GraphQL ``text`` once, for many requests (Rust ``Query::prepare``; docs/pql.md, section 4).
+
+    A variable that ``bound`` has no value for becomes a *parameter*
+    (``query.parameters``), and each request gives its value
+    (:func:`prepared_request`) without parsing or compiling anything.
+    ``bound`` (as the ``variables`` of :func:`compile_query`) is for the
+    variables that cannot be parameters — those ``@skip`` / ``@include`` test,
+    those inside a list or an input object — and is usually empty.
+
+    A parameter is a whole argument value.  Its type is that of the argument
+    it is given to, which its declaration must name (the outer ``!`` aside);
+    given to several, they must have one wire type.  A nullable variable feeds
+    a required argument only with a default.  A default is compiled into the
+    query.  A variable no argument uses is not a parameter.  A text without
+    parameters prepares to the bytes :func:`compile_query` gives.
+
+    Raises :class:`PqlCompileError`.
+    """
+    if isinstance(text, Document):
+        doc = text
+    else:
+        try:
+            doc = parse_graphql(text)
+        except GraphqlParseError as e:
+            raise PqlCompileError(e.message, e.pos) from e
+    given = _variables(bound)
+    try:
+        return _compile(schema, doc, operation_name, given, handlers, True)
+    except RecursionError:
+        raise PqlCompileError("The query is nested too deeply.") from None
+
+
 def _compile(schema: PqlSchema, doc: Document, operation: Optional[str], variables: Dict[str, Value],
-             handlers: Optional[Mapping[str, Any]]) -> PqlQuery:
+             handlers: Optional[Mapping[str, Any]], prepare: bool = False) -> PqlQuery:
     selected: Optional[Operation] = None
     if operation is not None:
         selected = next((o for o in doc.operations if o.name == operation), None)
@@ -906,10 +1099,11 @@ def _compile(schema: PqlSchema, doc: Document, operation: Optional[str], variabl
     else:
         _error(selected.pos, "Subscriptions are not supported.")
     for variable in selected.variables:
-        if variable.name not in variables and variable.default is None and variable.ty.kind == "non_null":
+        if not prepare and variable.name not in variables and variable.default is None \
+                and variable.ty.kind == "non_null":
             _error(variable.pos, f'Variable "${variable.name}" is required.')
     try:
-        compiler = _Compiler(schema, doc, selected, variables, handlers)
+        compiler = _Compiler(schema, doc, selected, variables, handlers, prepare)
     except PqlCompileError:
         raise
     except PsioError as e:
@@ -917,10 +1111,31 @@ def _compile(schema: PqlSchema, doc: Document, operation: Optional[str], variabl
     compiler.set(root, [selected.selection], selected.pos, 0)
     if len(compiler.units) > 0xFFFF:
         _error(selected.pos, "The query is too large.")
-    pql = bytearray((0x70, 1, op, 0))
-    pql += len(compiler.units).to_bytes(2, "little")
+    # The parameters: the variables an argument uses, in the order they are defined.  Each use is numbered
+    # now that this is known.
+    parameters: List[Parameter] = []
+    table: List[int] = []
+    numbers = [0] * len(selected.variables)
+    for definition, (variable, used) in enumerate(zip(selected.variables, compiler.uses)):
+        if used is None:
+            continue
+        numbers[definition] = len(parameters)
+        required = variable.ty.kind == "non_null"
+        table.append((PARAM_REQUIRED if required else 0) | (PARAM_DEFAULT if used.default is not None else 0))
+        table.append(used.default or 0)
+        parameters.append(Parameter(variable.name, used.arg.type_name, used.arg.ty, required,
+                                    not required and used.optional, _default_of(variable.default)))
+    if len(parameters) > MAX_PARAMETERS:
+        _error(selected.pos, "The query has more parameters than a query can have (255).")
+    units = compiler.units
+    for unit_at, definition in compiler.parameter_units:
+        units[unit_at] |= numbers[definition]
+    pql = bytearray((0x70, 1, op, len(parameters)))
+    pql += len(units).to_bytes(2, "little")
     pql += len(compiler.heap).to_bytes(2, "little")
-    for unit in compiler.units:
+    for unit in units:
+        pql += unit.to_bytes(2, "little")
+    for unit in table:
         pql += unit.to_bytes(2, "little")
     pql += compiler.heap
     keys = tuple(compiler.keys)
@@ -929,7 +1144,159 @@ def _compile(schema: PqlSchema, doc: Document, operation: Optional[str], variabl
     except PqlError as e:
         _error(selected.pos, str(e))
     return PqlQuery(bytes(pql), keys, tuple(compiler.field_units), tuple(compiler.positions), response,
-                    compiler.signature)
+                    compiler.signature, tuple(parameters))
+
+
+# ── The values of a prepared query's parameters (prepared.rs, `Query::values`) ──
+
+_NOT_GIVEN: Any = object()
+
+
+def _value_json(value: Value, depth: int, out: List[str]) -> None:
+    """A value as JSON text.  A variable has no place in it."""
+    if depth > MAX_DEPTH or value is _TOO_DEEP:
+        raise PqlRequestError("The value is nested too deeply.")
+    kind, v = value.kind, value.value
+    if kind == "variable":
+        raise PqlRequestError("A variable's value cannot hold a variable.")
+    if kind == "int":
+        if _beyond_i_json(v):
+            _json_string(v, out)
+        else:
+            out.append(v)
+    elif kind == "float":
+        out.append(v)
+    elif kind in ("string", "enum"):
+        _json_string(v, out)
+    elif kind == "boolean":
+        out.append("true" if v else "false")
+    elif kind == "null":
+        out.append("null")
+    elif kind == "list":
+        out.append("[")
+        for i, item in enumerate(v):
+            if i > 0:
+                out.append(",")
+            _value_json(item, depth + 1, out)
+        out.append("]")
+    else:
+        out.append("{")
+        for i, (name, item) in enumerate(v):
+            if i > 0:
+                out.append(",")
+            _json_string(name, out)
+            out.append(":")
+            _value_json(item, depth + 1, out)
+        out.append("}")
+
+
+def _packers_of(schema: PqlSchema, query: PqlQuery, handlers: Optional[Mapping[str, Any]]) -> Any:
+    """Per parameter of a query, the codec of its wire type and whether that has a fixed size: found once per
+    wire schema (the schema under these handlers), so that a request only encodes."""
+    wire = schema.wire_schema(handlers)
+    packers = query._packers
+    for held in reversed(packers):
+        if held[0] is wire:
+            return held[1]
+    made = []
+    try:
+        for parameter in query.parameters:
+            codec = wire.type(parameter.ty)
+            made.append((codec, codec.fixed_size is not None))
+    except PsioError as e:
+        raise PqlRequestError(str(e)) from e
+    del packers[:-3]
+    packers.append((wire, tuple(made)))
+    return packers[-1][1]
+
+
+def _parameter_count(query: PqlQuery) -> int:
+    """How many parameters the query's bytes say it has, which must be how many it names."""
+    try:
+        pql_bytes, parameters = query.pql, query.parameters
+        count = pql_bytes[3] if len(pql_bytes) >= 8 else -1
+    except (AttributeError, TypeError, IndexError):
+        raise PqlRequestError("not a prepared query") from None
+    if count != len(parameters):
+        raise PqlRequestError("the parameters are not one per parameter of the query")
+    return len(parameters)
+
+
+def prepared_values(schema: PqlSchema, query: PqlQuery, values: Any = None, *,
+                    handlers: Optional[Mapping[str, Any]] = None) -> bytes:
+    """The parameter values of one request, as the bytes that follow the query in it (Rust ``Query::values``;
+    docs/pql.md, section 3.2): a count, one 16-bit offset per parameter, and the values in heap form.
+
+    ``values`` is a mapping of the parameters' names to JSON values, or its
+    JSON text.  A name that is not there is a parameter not given (its default
+    is used, or the argument is left out); ``None`` is null; anything else is
+    encoded as the PSSZ of the parameter's wire type.  Other names are not sent.
+
+    Raises :class:`PqlRequestError` for a required parameter that is not
+    given, null for one that is not nullable, a value that is not of the
+    parameter's type, and values larger than a request carries (65535 bytes).
+    """
+    count = _parameter_count(query)
+    if values is None:
+        values = {}
+    elif isinstance(values, (str, bytes, bytearray, memoryview)):
+        try:
+            values = variables_from_json(values)
+        except PqlCompileError as e:
+            raise PqlRequestError(e.message) from None
+    elif not isinstance(values, Mapping):
+        raise PqlRequestError("variables must be a JSON object")
+    packers = _packers_of(schema, query, handlers)
+    out = bytearray(2 + 2 * count)
+    out[0] = count
+    missing = _NOT_GIVEN
+    for number, parameter in enumerate(query.parameters):
+        given = values.get(parameter.name, missing)
+        if given is missing:
+            if parameter.required and parameter.default is None:
+                raise PqlRequestError(f'Variable "${parameter.name}" is required.')
+            continue            # offset 0: not given
+        try:
+            value = _variable_value(given)
+        except PqlCompileError as e:
+            raise PqlRequestError(e.message) from None
+        except RecursionError:
+            raise PqlRequestError("The value is nested too deeply.") from None
+        if value.kind == "null":
+            if not parameter.nullable:
+                raise PqlRequestError(f'Variable "${parameter.name}" cannot be null.')
+            out[2 + 2 * number] = 1
+            continue
+        text_parts: List[str] = []
+        _value_json(value, 0, text_parts)
+        text = "".join(text_parts)
+        codec, fixed = packers[number]
+        try:
+            encoded = codec.json_to_pssz(text, "ijson")
+        except (PsioError, UnicodeError, RecursionError):
+            raise PqlRequestError(f'Variable "${parameter.name}" has an invalid value: {text}') from None
+        at = len(out)
+        if at > MAX_VALUE_BYTES or len(encoded) > MAX_VALUE_BYTES:
+            raise PqlRequestError("the parameter values are larger than a request can carry")
+        out[2 + 2 * number] = at & 0xFF
+        out[3 + 2 * number] = at >> 8
+        if not fixed:
+            out += len(encoded).to_bytes(2, "little")
+        out += encoded
+    if len(out) > MAX_VALUE_BYTES:
+        raise PqlRequestError("the parameter values are larger than a request can carry")
+    return bytes(out)
+
+
+def prepared_request(schema: PqlSchema, query: PqlQuery, values: Any = None, *,
+                     handlers: Optional[Mapping[str, Any]] = None) -> bytes:
+    """The request body for one call of a prepared query (Rust ``Query::request``): its signature, the query,
+    and the values of its parameters (:func:`prepared_values`; nothing for a query without parameters).
+    Nothing is parsed or compiled.  Raises :class:`PqlRequestError`."""
+    if not _parameter_count(query):
+        return query.signature.to_bytes(8, "little") + query.pql
+    return query.signature.to_bytes(8, "little") + query.pql + prepared_values(schema, query, values,
+                                                                              handlers=handlers)
 
 
 # ── The response type ────────────────────────────────────────────────────────
@@ -943,12 +1310,14 @@ def _member(name: str, ty: Any) -> Dict[str, Any]:
 
 
 class _Walk:
-    def __init__(self, schema: PqlSchema, units: bytes, keys: Sequence[str]) -> None:
+    def __init__(self, schema: PqlSchema, units: bytes, keys: Sequence[str], parameters: int = 0) -> None:
         self.schema = schema
         self.units = units
         self.count = len(units) // 2
         self.keys = keys
         self.key = 0
+        #: How many parameters the query has: an argument cannot name another.
+        self.parameters = parameters
 
     def unit(self, at: int) -> int:
         if at < 0 or at >= self.count:
@@ -1025,6 +1394,8 @@ class _Walk:
                 while True:
                     arg = self.unit(at)
                     at += 2 if (arg >> 8) & 3 == 1 else 1
+                    if (arg >> 8) & 3 == PARAMETER and arg & 0xFF >= self.parameters:
+                        raise PqlError(_MALFORMED_PQL)      # no such parameter
                     if arg & 0x8000:
                         break
             if at + length > end:
@@ -1045,7 +1416,7 @@ def derive_response(schema: PqlSchema, pql: bytes, keys: Sequence[str]) -> Any:
         raise PqlError(_MALFORMED_PQL)
     count = pql[4] | pql[5] << 8
     units = pql[8:8 + 2 * count]
-    if len(units) != 2 * count:
+    if len(units) != 2 * count or len(pql) < 8 + 2 * count + 4 * pql[3]:
         raise PqlError(_MALFORMED_PQL)
     if pql[2] == 0:
         root = schema.query
@@ -1054,7 +1425,7 @@ def derive_response(schema: PqlSchema, pql: bytes, keys: Sequence[str]) -> Any:
     else:
         raise PqlError(_MALFORMED_PQL)
     try:
-        return _Walk(schema, units, keys).set(root, 0, count, 0)
+        return _Walk(schema, units, keys, pql[3]).set(root, 0, count, 0)
     except RecursionError:
         raise PqlError(_MALFORMED_PQL) from None
 
@@ -1858,7 +2229,8 @@ def _graphql_value(json: str, out: List[str]) -> None:
 
 class _TextWriter:
     def __init__(self, schema: PqlSchema, units: bytes, heap: bytes, keys: Sequence[str],
-                 handlers: Optional[Mapping[str, Any]], prefix: str) -> None:
+                 handlers: Optional[Mapping[str, Any]], parameters: bytes = b"",
+                 names: Sequence[Any] = ()) -> None:
         self.schema = schema
         self.wire = schema.wire_schema(handlers)
         self.types = _schema_types(schema)
@@ -1868,7 +2240,11 @@ class _TextWriter:
         self.heap = heap
         self.keys = keys
         self.key = 0
-        self.out: List[str] = [prefix]
+        self.out: List[str] = []
+        #: The parameter table, and per parameter the argument that first uses it: its type is the parameter's.
+        self.parameters = parameters
+        self.used: List[Optional[Arg]] = [None] * (len(parameters) // 4)
+        self.names = names
 
     def next(self, at: int, end: int) -> int:
         """The unit at ``at``, which must be inside the set that ends at ``end``."""
@@ -2011,13 +2387,64 @@ class _TextWriter:
                     raise PqlError("null for an argument that is not optional")
                 out.append("null")
             else:
-                raise PqlError(_MALFORMED_PQL)
+                number = unit & 0xFF
+                if number >= len(self.used):
+                    raise PqlError("no such parameter")
+                first = self.used[number]
+                if first is None:
+                    self.used[number] = arg
+                elif first.ty != arg.ty or first.type_name != arg.type_name:
+                    raise PqlError("a parameter given to arguments of different types")
+                out.append("$")
+                self.parameter_name(number)
             if unit & 0x8000:
                 break
         if any(not arg.optional and not given & (1 << index) for index, arg in enumerate(field.args)):
             raise PqlError("a required argument is missing")
         out.append(")")
         return at
+
+    def parameter_name(self, number: int) -> None:
+        """The name of parameter ``number``: the one the query was prepared with, or ``p<number>`` when the
+        names are not known."""
+        if number < len(self.names):
+            name = getattr(self.names[number], "name", None)
+            if not isinstance(name, str) or not _is_name(name):
+                raise PqlError(f"the parameter name {name!r} is not a GraphQL name")
+            self.out.append(name)
+        else:
+            self.out.append(f"p{number}")
+
+    def definitions(self) -> str:
+        """The definitions of the parameters, as ``($a: Int!, $b: String = "x") ``.  The body is written
+        already: what uses a parameter says its type."""
+        body, self.out = self.out, ["("]
+        out = self.out
+        table = self.parameters
+        for number, arg in enumerate(self.used):
+            if arg is None:
+                raise PqlError("a parameter that no argument uses")
+            flags = table[4 * number] | table[4 * number + 1] << 8
+            default = table[4 * number + 2] | table[4 * number + 3] << 8
+            if flags & ~(PARAM_REQUIRED | PARAM_DEFAULT):
+                raise PqlError(_MALFORMED_PQL)
+            if number > 0:
+                out.append(", ")
+            out.append("$")
+            self.parameter_name(number)
+            out += [": ", arg.type_name]
+            if flags & PARAM_REQUIRED:
+                out.append("!")
+            elif not arg.optional and not flags & PARAM_DEFAULT:
+                raise PqlError("a parameter that may be null for an argument that is required")
+            if flags & PARAM_DEFAULT:
+                out.append(" = ")
+                self.heap_value(arg.ty, default)
+            elif default:
+                raise PqlError(_MALFORMED_PQL)
+        out.append(") ")
+        self.out = body
+        return "".join(out)
 
     def heap_value(self, ty: Any, offset: int) -> None:
         """The value at ``offset`` in the heap — the PSSZ of ``ty``, after a u16 byte count unless the type
@@ -2054,8 +2481,15 @@ def to_graphql(schema: PqlSchema, query: Any, *, handlers: Optional[Mapping[str,
     alias only where it differs from the field's name; a mutation starts with
     ``mutation``; what is selected on a union is written as
     ``... on Member { ... }`` for each member; an argument value in the heap
-    is decoded with the schema and written as a literal.  Fragments, variables
-    and directives are not recovered: the compiler resolved them.
+    is decoded with the schema and written as a literal.  Fragments,
+    directives and the variables that were given a value when the query was
+    compiled are not recovered: the compiler resolved them.
+
+    The parameters of a prepared query (:func:`prepare`) are written as its
+    variables again — ``query($id: Int!, $first: Int = 25) {`` — each with the
+    type of the argument it is given to and its default, and preparing that
+    text gives the same ``pql``.  Their names are those of
+    ``query.parameters``; ``$p0``, ``$p1``, ... when ``query`` has none.
 
     ``query`` is a :class:`PqlQuery`, or anything with ``pql`` and ``keys``:
     they need not come from the compiler, and anything that is not a
@@ -2066,26 +2500,36 @@ def to_graphql(schema: PqlSchema, query: Any, *, handlers: Optional[Mapping[str,
         keys = list(query.keys)
     except (AttributeError, TypeError, ValueError):
         raise PqlError("not a pql query") from None
-    if len(pql_bytes) < 8 or pql_bytes[0] != 0x70 or pql_bytes[1] != 1 or pql_bytes[3] != 0:
+    try:
+        names = tuple(getattr(query, "parameters", ()))
+    except TypeError:
+        raise PqlError("not a pql query") from None
+    if len(pql_bytes) < 8 or pql_bytes[0] != 0x70 or pql_bytes[1] != 1:
         raise PqlError("not a pql query")
+    parameter_count = pql_bytes[3]
     unit_count = pql_bytes[4] | pql_bytes[5] << 8
     heap_bytes = pql_bytes[6] | pql_bytes[7] << 8
     units_end = 8 + 2 * unit_count
-    if len(pql_bytes) != units_end + heap_bytes:
+    heap_at = units_end + 4 * parameter_count
+    if len(pql_bytes) != heap_at + heap_bytes:
         raise PqlError("the size does not match the header")
     if pql_bytes[2] == 0:
-        root, prefix = schema.query, ""
+        root, prefix = schema.query, "query" if parameter_count else ""
     elif pql_bytes[2] == 1:
         if schema.mutation is None:
             raise PqlError("a mutation for a schema that has none")
-        root, prefix = schema.mutation, "mutation "
+        root, prefix = schema.mutation, "mutation" if parameter_count else "mutation "
     else:
         raise PqlError("not a pql query")
-    writer = _TextWriter(schema, pql_bytes[8:units_end], pql_bytes[units_end:], keys, handlers, prefix)
+    if names and len(names) != parameter_count:
+        raise PqlError("the parameter names are not one per parameter")
+    writer = _TextWriter(schema, pql_bytes[8:units_end], pql_bytes[heap_at:], keys, handlers,
+                         pql_bytes[units_end:heap_at], names)
     try:
         writer.set(root, 0, unit_count, 0)
     except RecursionError:
         raise PqlError("selection sets nested too deeply") from None
     if writer.key != len(keys):
         raise PqlError("more keys than fields")
-    return "".join(writer.out)
+    definitions = writer.definitions() if parameter_count else ""
+    return prefix + definitions + "".join(writer.out)
