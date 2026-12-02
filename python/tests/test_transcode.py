@@ -376,6 +376,16 @@ class Shapes(Differential):
         self.assertEqual(reader.nodes, (0, 1))
         data = recursive.to_pssz({"value": 1, "children": [{"value": 2, "children": []}]})
         self.assertEqual(reader.to_json(data), '{"value":1,"children":[{"value":2,"children":[]}]}')
+        # So is a record whose fixed region is larger than `struct` can describe: a schema may declare
+        # any size (gofractally/psio#24), and the refusal is `pssz_to_json`'s, a PsioError.
+        wide: Any = ir.U64
+        for _ in range(4):
+            wide = {"Array": {"type": wide, "len": 1 << 21}}
+        huge = psio.Schema({"Huge": {"Object": {"a": wide, "b": wide}}}).type("Huge")
+        reader = PsszJsonTranscoder(huge)
+        self.assertEqual(reader.nodes, (0, 1))
+        with self.assertRaises(PsioError):
+            reader.to_json(b"\x00" * 16)
         # So is a type bound to Python classes.
         typed = psio.codec(Account)
         reader = PsszJsonTranscoder(typed)

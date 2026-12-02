@@ -921,7 +921,7 @@ TEST_CASE("pql client: a type that is small to write and large to expand costs w
    auto start = pql::read_schema(read(conformance("schema.bin")));
    REQUIRE(start.has_value());
    const std::vector<recorded> cases = json_cases(conformance("cases.json"));
-   for (const int shape : {0, 1, 2, 3})
+   for (const int shape : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
    {
       pql::published_schema hostile = *start;
       for (int i = 0; i < 12; ++i)
@@ -942,7 +942,42 @@ TEST_CASE("pql client: a type that is small to write and large to expand costs w
                                    st::Member{"d", ref(), {}}},
                                   {}};
                break;
-            default: type = st::Tuple{{AnyType{st::Option{ref()}}, AnyType{st::List{ref()}}, ref(), ref()}}; break;
+            case 3: type = st::Tuple{{AnyType{st::Option{ref()}}, AnyType{st::List{ref()}}, ref(), ref()}}; break;
+            case 4:
+               // Optionals only: what may be empty.
+               type = st::Tuple{{AnyType{st::Option{ref()}}, AnyType{st::Option{ref()}}, AnyType{st::Option{ref()}},
+                                 AnyType{st::Option{ref()}}}};
+               break;
+            case 5:
+               type = st::Tuple{{AnyType{st::List{ref()}}, AnyType{st::List{ref()}}, AnyType{st::List{ref()}},
+                                 AnyType{st::List{ref()}}}};
+               break;
+            case 6:
+               // An object that may grow: members after the first are optional.
+               type = st::Object{{st::Member{"a", ref(), {}}, st::Member{"b", AnyType{st::Option{ref()}}, {}},
+                                  st::Member{"c", AnyType{st::Option{ref()}}, {}},
+                                  st::Member{"d", AnyType{st::Option{ref()}}, {}}},
+                                 {}};
+               break;
+            case 7:
+               type = st::Tuple{{AnyType{st::Nested{ref()}}, AnyType{st::Nested{ref()}}, AnyType{st::Nested{ref()}},
+                                 AnyType{st::Nested{ref()}}}};
+               break;
+            case 8:
+               type = st::Tuple{{AnyType{st::Array{ref(), 1}}, AnyType{st::Array{ref(), 1}}, AnyType{st::Array{ref(), 0}},
+                                 AnyType{st::BoundedList{ref(), 2}}}};
+               break;
+            case 9:
+               type = st::Struct{{st::Member{"a", AnyType{st::Custom{ref(), "no-such-handler"}}, {}},
+                                  st::Member{"b", AnyType{st::Custom{ref(), "hex"}}, {}},
+                                  st::Member{"c", AnyType{st::Enum{ref(), {}}}, {}}, st::Member{"d", ref(), {}}},
+                                 {}};
+               break;
+            default:
+               type = st::Variant{{st::Member{"a", AnyType{st::Option{ref()}}, {}}, st::Member{"b", AnyType{st::List{ref()}}, {}},
+                                   st::Member{"c", AnyType{st::Tuple{{ref(), ref()}}}, {}}, st::Member{"d", ref(), {}}},
+                                  {}};
+               break;
          }
          hostile.ir.types.push_back(st::Member{"X" + std::to_string(i), std::move(type), {}});
       }

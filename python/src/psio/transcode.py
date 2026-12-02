@@ -576,7 +576,12 @@ class _Builder:
             else:
                 steps.append((lead, 2, emit, at, at + size))
                 layout_code += "%dx" % size
-        unpack = struct.Struct(layout_code).unpack_from
+        try:
+            unpack = struct.Struct(layout_code).unpack_from
+        except struct.error:
+            # A fixed region `struct` will not describe (a schema can declare one of any size): the
+            # record is `pssz_to_json`'s, whose refusal of it is the one reported.
+            raise _Whole() from None
         if struct.calcsize(layout_code) != known:
             raise SchemaError("pssz transcode: a record layout that does not add up")
         # Pruning is mandatory: the last slot a writer emits is never an absent optional.
