@@ -23,6 +23,7 @@
 //! per-field cost model (a service bounds a query by its size, its depth
 //! and the size of its response).
 
+pub mod codegen;
 pub mod compile;
 pub mod connection;
 pub mod exec;

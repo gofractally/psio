@@ -1,0 +1,21 @@
+[package]
+name = "psio-pql-macros"
+version = "0.1.0"
+edition = "2021"
+description = "pql_query!: a GraphQL query prepared against a service's published schema when the client is compiled"
+license = "MIT"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+# For the host: the GraphQL parser and the pql compiler run when the macro
+# is expanded. The crate that uses the macro links neither.
+psio = { version = "0.1.0", path = "../psio" }
+proc-macro2 = "1.0.36"
+quote = "1.0.15"
+syn = { version = "1.0.86", features = ["full"] }
+
+[dev-dependencies]
+psio = { version = "0.1.0", path = "../psio" }
+serde_json = "1.0.135"

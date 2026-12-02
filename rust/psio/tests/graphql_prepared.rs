@@ -1116,3 +1116,109 @@ fn a_value_is_read_from_where_it_belongs() {
     body[heap_at] = 9;
     assert_eq!(reason(&ask(&body, &Limits::default())), alone);
 }
+
+// ── Generated modules ───────────────────────────────────────────────────────
+
+#[test]
+fn the_generator_says_what_it_cannot_type() {
+    use psio::graphql::codegen::{rust_module, Options};
+    let schema = schema();
+    let none = Variables::new();
+    let module = |text: &str, options: &Options| rust_module(&schema, text, None, &none, options);
+    // A record or an enum has no Rust type until one is named.
+    let error = module("query($f: Filter!) { filtered(filter: $f) }", &Options::default()).unwrap_err();
+    assert!(error.starts_with("the scalar \"Filter\" has no Rust type this generator knows"), "{error}");
+    let options = Options { scalars: &[("Filter", "crate::Filter")], ..Options::default() };
+    let text = module("query($f: Filter!, $type: Int = 3) { filtered(filter: $f) pair(a: $type, b: 1) hasIt: flag(on: true) }", &options).unwrap();
+    assert!(text.contains("pub f: crate::Filter,"), "{text}");
+    // A default makes a parameter optional; a keyword is a raw identifier;
+    // a response key is a field name.
+    assert!(text.contains("pub r#type: ::core::option::Option<i32>,"), "{text}");
+    assert!(text.contains("pub has_it: bool,"), "{text}");
+    assert!(text.contains("pub const PARAMETERS: usize = 2;"), "{text}");
+    // An enum without a named type is its integer.
+    let text = module("query($c: Color!) { color(c: $c) }", &Options::default()).unwrap();
+    assert!(text.contains("pub c: u8,") && text.contains("pub color: u8,"), "{text}");
+    // Two response keys that would be one field.
+    let error = module("{ a_b: count aB: count }", &Options::default()).unwrap_err();
+    assert!(error.contains("two fields the name `a_b`"), "{error}");
+    // A text that does not prepare is the compiler's error.
+    assert!(module("{ nope }", &Options::default()).unwrap_err().contains("Cannot query field"));
+}
+
+// ── Timings ─────────────────────────────────────────────────────────────────
+
+/// Timings, not a check:
+/// `cargo test --release -p psio --test graphql_prepared -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn timings() {
+    fn ns_per_call(mut f: impl FnMut()) -> f64 {
+        let mut best = f64::MAX;
+        for _ in 0..7 {
+            let mut iterations = 1u64;
+            loop {
+                let start = std::time::Instant::now();
+                for _ in 0..iterations {
+                    f();
+                }
+                let ns = start.elapsed().as_nanos() as f64;
+                if ns > 5e7 {
+                    best = best.min(ns / iterations as f64);
+                    break;
+                }
+                iterations *= 4;
+            }
+        }
+        best
+    }
+    let schema = schema();
+    let limits = Limits::default();
+    let costed = Limits { max_complexity: Some(1_000_000), ..Limits::default() };
+    let root = Root::default();
+    let mutation = Mutation { root: &root };
+    println!("{:<34} | {:>10} {:>10} {:>7} | {:>10} {:>10} {:>10}", "query", "inline ns", "param ns", "ratio", "compile ns", "request ns", "typed ns");
+    for (name, text, vars) in [
+        ("a page", CASES[6].text, r#"{"first": 5, "after": "c7"}"#),
+        ("eight integers", CASES[0].text, CASES[0].calls[1].0),
+        ("scalars and strings", CASES[1].text, CASES[1].calls[0].0),
+        ("lists", CASES[3].text, CASES[3].calls[0].0),
+        ("an input object", CASES[4].text, CASES[4].calls[1].0),
+        ("one item", "query($id: Int!) { item(id: $id) { id name } }", r#"{"id": 300}"#),
+    ] {
+        let values = variables(vars);
+        let prepared = prepare(&schema, text);
+        let inline = Query::new(&schema, text, None, &values, None).unwrap();
+        let (inline_body, prepared_body) = (request(&inline), prepared.request(&schema, &values, None).unwrap());
+        assert_eq!(
+            answer_with_mutation(&root, &mutation, &inline_body, &limits),
+            answer_with_mutation(&root, &mutation, &prepared_body, &limits)
+        );
+        // The service: the same query, its values in it or after it.
+        let serve = |body: &[u8], limits: &Limits| {
+            std::hint::black_box(answer_with_mutation(&root, &mutation, std::hint::black_box(body), limits));
+        };
+        let (a, b) = (ns_per_call(|| serve(&inline_body, &limits)), ns_per_call(|| serve(&prepared_body, &limits)));
+        // The client: compiling the text with the values, against making a
+        // request from a prepared query (from JSON-like values; from typed ones).
+        let compile = ns_per_call(|| {
+            std::hint::black_box(request(&Query::new(&schema, text, None, &values, None).unwrap()));
+        });
+        let make = ns_per_call(|| {
+            std::hint::black_box(prepared.request(&schema, &values, None).unwrap());
+        });
+        let typed = if name == "a page" {
+            ns_per_call(|| {
+                let mut values = Values::new(2);
+                values.option(Some(&5i32));
+                values.option(Some("c7"));
+                std::hint::black_box(prepared::request(prepared.signature, &prepared.pql, &values.finish().unwrap()));
+            })
+        } else {
+            f64::NAN
+        };
+        println!("{name:<34} | {a:>10.1} {b:>10.1} {:>7.3} | {compile:>10.1} {make:>10.1} {typed:>10.1}", b / a);
+        let (a, b) = (ns_per_call(|| serve(&inline_body, &costed)), ns_per_call(|| serve(&prepared_body, &costed)));
+        println!("{:<34} | {a:>10.1} {b:>10.1} {:>7.3} |", "  with a cost limit", b / a);
+    }
+}

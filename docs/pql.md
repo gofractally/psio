@@ -307,14 +307,79 @@ bytes and signature; a way to pack its values; a way to read the answer.
 None of that is a GraphQL parser or compiler.
 
 **Rust.** `psio_pql_macros::pql_query!` compiles a query text against the
-schema *bytes* a service publishes (a file its build or its tests write),
-when the client is compiled, and expands to: the query as a `const`, a
-parameters struct that packs the values, and answer structs that mirror the
-selection and decode the PSSZ answer (`#[derive(PsszUnpack)]`), nullable
-positions as `Option`. The same generator is a function
-(`psio::graphql::codegen`) for a build script or a checked-in file. The
-macro crate depends on `psio` for the host; the client's own `psio` is used
-for packing and decoding only, and its GraphQL parser is not linked.
+schema *bytes* a service publishes, when the client is compiled:
+
+```rust
+psio_pql_macros::pql_query! {
+    pub mod holdings,
+    schema = "../tokens-query/schema.bin",            // from CARGO_MANIFEST_DIR
+    scalars(AccountNumber = crate::AccountNumber),
+    query = r#"
+        query($user: AccountNumber!, $first: Int = 25, $after: String) {
+          holdings(user: $user, first: $first, after: $after) {
+            edges { node { token { id precision } balance } cursor }
+            pageInfo { hasNextPage endCursor }
+          }
+        }"#,
+}
+
+let body = holdings::Variables { user, first: None, after: None }.request()?;
+match holdings::read(&post(&body))? {
+    holdings::Answer::Data { data: Some(data), errors } => /* data.holdings.edges[0].node.balance */,
+    holdings::Answer::Data { data: None, errors } => /* a field that cannot be null failed */,
+    holdings::Answer::Refused(why) => /* the request was not run */,
+    holdings::Answer::OtherDefinitions => /* the service changed: rebuild against its schema */,
+}
+```
+
+It expands to a module with the query as a constant (`PQL`, `SIGNATURE`),
+a `Variables` struct with one field per parameter (`Option` unless the
+parameter is required and has no default; `None` is *not given*) whose
+`request()` is the request body, and `Data` and one struct per selection
+set (one enum per union) that mirror the selection and decode the answer
+with `#[derive(PsszUnpack)]`, a nullable position an `Option`. `read()`
+handles the envelope: the data, the field errors (`path(&error)` writes
+where one is in response keys), a refusal, other definitions.
+
+A scalar that is not an integer, a float, a boolean, a string or a list of
+those needs the Rust type it is in the service's code (`scalars(..)`): its
+PSSZ is what is on the wire. The same generator is a function
+(`psio::graphql::codegen::rust_module`) for a build script or a checked-in
+file.
+
+*Where the schema comes from* is the one real choice here. The schema is a
+value of the service's Rust types (`published_schema::<Query>()`), which a
+macro cannot evaluate. The options were:
+
+| | parser in the client | fails when the schema changes | cost |
+|---|---|---|---|
+| the macro takes the service's root type and compiles on first use | yes | at run time | the plugin links the parser (about 270 KB of wasm) |
+| a build script that links the service crate and calls `rust_module` | no | at build time | the client's build depends on, and compiles, the service |
+| a checked-in generated module, compared by a test | no | when the test runs | generated code in review; a stale file compiles |
+| **the macro reads the schema bytes from a file the service publishes** | **no** | **at build time** | **a schema file to keep current** |
+
+The last is what `pql_query!` does. The file is what a client in another
+repository or another language has anyway; a test in the service's crate
+compares it with `published_schema::<Query>()` so it cannot go stale
+unnoticed (`rust/psio-pql-macros/tests/holdings_schema.rs` is that test);
+the macro makes the file an input of the client's build (`include_bytes!`),
+so the client is compiled again when it changes and does not build if the
+text no longer fits; and a client built against a schema the service no
+longer has is answered `2`. The macro crate depends on `psio` *for the
+host*; the client's own `psio` is used for packing and decoding only. It is
+a crate of its own (`psio-pql-macros`), not `psio::pql_query!`: a macro that
+runs psio's compiler cannot live in a crate psio depends on.
+
+A minimal `wasm32-unknown-unknown` client with one prepared query
+(`rust/psio-pql-macros/examples/wasm-client`) is 31.8 KB (27.8 KB after
+`wasm-opt -Oz`, 12.8 KB gzipped) and holds none of the parser; the same
+client compiling its text at run time is 298.9 KB.
+
+Limits of the typed path: a literal of a scalar with a custom text form
+(an account name written as text *inside* the query) cannot be encoded when
+the macro runs, which has no handler for it: pass such values as
+parameters. `Variables` cannot say an explicit null (only *not given*);
+`prepared::Values` can.
 
 **TypeScript.** `js/tools/pql-prepare.mjs` (and `prepareArtifact()`) turns
 a schema and a text into a JSON artifact: the query, its signature, its

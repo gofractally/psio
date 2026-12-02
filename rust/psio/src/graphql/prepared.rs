@@ -125,7 +125,8 @@ impl Values {
         if self.too_large || self.bytes.len() > MAX_VALUE_BYTES {
             return Err("the parameter values are larger than a request can carry");
         }
-        Ok(self.bytes)
+        // A query without parameters is followed by nothing.
+        Ok(if self.count == 0 { Vec::new() } else { self.bytes })
     }
 }
 
@@ -182,4 +183,22 @@ pub fn read<T: PsszPack<Pssz> + PsszUnpack<Pssz>>(answer: &[u8]) -> Result<Answe
         Some((2, [])) => Ok(Answer::OtherDefinitions),
         _ => Err(MALFORMED),
     }
+}
+
+/// Where a field error is, in response keys: `page.edges[2].node`. `fields`
+/// is the unit index and the response key of each field of the query (a
+/// generated module's `FIELDS`).
+pub fn path(fields: &[(u32, &str)], error: &FieldError) -> String {
+    let mut out = String::new();
+    for segment in &error.path {
+        if segment & super::exec::INDEX != 0 {
+            out.push_str(&format!("[{}]", segment & !super::exec::INDEX));
+        } else {
+            if !out.is_empty() {
+                out.push('.');
+            }
+            out.push_str(fields.iter().find(|(unit, _)| unit == segment).map_or("?", |(_, key)| key));
+        }
+    }
+    out
 }
