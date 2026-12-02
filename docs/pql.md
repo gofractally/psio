@@ -211,6 +211,12 @@ is read once before any field runs, so a refused mutation has run nothing.
 The same wrong value is refused in the same words whether it is in the
 query's heap or in the request's values.
 
+A prepared request is answered as the same text compiled with its values
+in it: the same data bytes, the same GraphQL response. (The answers are not
+always the same bytes when a field fails: the path of a field error is in
+unit indices of the query that was sent, and a value in the heap takes a
+unit that a parameter does not.)
+
 A value is read from where it belongs: an argument in the heap is not read
 past the heap's end into the values, and a parameter's offset cannot reach
 the query's heap.
@@ -293,7 +299,7 @@ bytes are at hand.
 | | prepare | one request | read |
 |---|---|---|---|
 | Rust | `Query::prepare(&schema, text, op, &bound, handlers)` → `Query` with `.parameters` | `query.request(&schema, &values, handlers)`; typed: `prepared::Values` + `prepared::request(signature, pql, &values)` | `query.response_json(..)`; typed: `prepared::read::<T>(answer)` |
-| C++ | `pql::prepare(schema, text, bound)` → `compiled` with `.parameters` | `pql::request(schema, compiled, values_json)` | `pql::response_json(..)` |
+| C++ | `pql::prepare(schema, text, {.variables = bound})` → `compiled_query` with `.parameters` | `pql::request(schema, query, values_json)` (`pql::parameter_values` for the values alone) | `pql::read_answer(..)` |
 | TypeScript | `prepareQuery(schema, text, { bound })` → `PqlQuery` with `.parameters` | `preparedRequest(schema, query, values)`; ahead of time: `loadPrepared(artifact).request(values)` | `readAnswer(schema, query, answer)`; ahead of time: `.readAnswer(answer)` / `.read(answer)` |
 | Python | `pql.prepare(schema, text, bound)` → `PqlQuery` with `.parameters` | `pql.prepared_request(schema, query, values)` | `pql.read_answer(schema, query, answer)` |
 

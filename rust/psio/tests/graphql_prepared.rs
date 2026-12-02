@@ -4,8 +4,8 @@
 //! * the conformance corpus every client replays
 //!   (`conformance/pql/prepared.json`, against `prepared-schema.bin`),
 //!   recorded here from this service;
-//! * a prepared request answers, byte for byte, as the same query compiled
-//!   with its values in it;
+//! * a prepared request is answered as the same query compiled with its
+//!   values in it: the same data bytes, the same response;
 //! * what cannot be prepared, and why;
 //! * what a request's values must not be able to do (the twin of
 //!   `graphql_hardening.rs` for the values a request carries).
@@ -597,11 +597,20 @@ fn the_prepared_corpus_is_the_recorded_one() {
                     let reply = ask(&body, &limits);
                     let inline = inline.unwrap_or_else(|e| panic!("{} {call}: {e}", case.name));
                     assert_eq!(inline.signature, query.signature, "{}", case.name);
-                    assert_eq!(ask(&request(&inline), &limits), reply, "{} {call}: as the values in the query", case.name);
+                    // The same data bytes and the same response. (The whole
+                    // answer is not always the same bytes: the path of a
+                    // field error is in unit indices, and a value in the
+                    // heap takes a unit that a parameter does not.)
+                    let inline_reply = ask(&request(&inline), &limits);
+                    let data = |answer: &[u8]| match answer[0] {
+                        0 => answer[..5 + u32::from_le_bytes(answer[1..5].try_into().unwrap()) as usize].to_vec(),
+                        _ => answer.to_vec(),
+                    };
+                    assert_eq!(data(&inline_reply), data(&reply), "{} {call}: as the values in the query", case.name);
                     row["request"] = hex(&body).into();
                     row["answer"] = hex(&reply).into();
                     row["response"] = query.response_json(&schema, None, &reply).unwrap().into();
-                    assert_eq!(row["response"], inline.response_json(&schema, None, &reply).unwrap());
+                    assert_eq!(row["response"], inline.response_json(&schema, None, &inline_reply).unwrap());
                     answered += 1;
                 }
                 Err(_) => {
