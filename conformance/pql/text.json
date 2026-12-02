@@ -20,7 +20,7 @@
     "request": "e8e861630a6a886a7001000009000000003001000180010000300200028001000000"
   },
   {
-    "graphql": "{\n  items(filter: {min: 1, tags: [], color: \"RED\"}) {\n    id\n    color\n  }\n}",
+    "graphql": "{\n  items(filter: {min: 1, tags: [], color: RED}) {\n    id\n    color\n  }\n}",
     "name": "an input object and an enum",
     "request": "9a2199712416742c700100000600130001300200008100000000020011000c000000010000000c0000000c00000000"
   },
@@ -30,12 +30,12 @@
     "request": "a0ad8e5553ed64937001000006001a000130020000810000000003001800080000000400000008000000080000000a00000074307431"
   },
   {
-    "graphql": "{\n  a: scale(by: 1.5)\n  b: scale(by: 2, color: \"GREEN\")\n}",
+    "graphql": "{\n  a: scale(by: 1.5)\n  b: scale(by: 2, color: GREEN)\n}",
     "name": "floats and an optional enum",
     "request": "576f9c4d55487a2f700100000800110006200081000006200001080000851000000000000000f83f000000000000004001"
   },
   {
-    "graphql": "{\n  big(n: \"18446744073709551615\", m: \"-9007199254740993\")\n}",
+    "graphql": "{\n  big(n: 18446744073709551615, m: -9007199254740993)\n}",
     "name": "wide integers",
     "request": "4e6146039ba7a076700100000500100007200001000000850800ffffffffffffffffffffffffffffdfff"
   },
@@ -80,7 +80,7 @@
     "request": "04edddf41cfe14747001000008000800003002000580000009000620008100000000000000000440"
   },
   {
-    "graphql": "{\n  items(filter: {min: 2, tags: [], color: \"GREEN\"}) {\n    id\n  }\n}",
+    "graphql": "{\n  items(filter: {min: 2, tags: [], color: GREEN}) {\n    id\n  }\n}",
     "name": "a variable for an input object",
     "request": "65447774a1396bfc70010000050013000130010000810000000011000c000000020000000c0000000c00000001"
   },

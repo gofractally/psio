@@ -296,13 +296,27 @@ namespace psio::graphql::pql
       inline constexpr const char* too_large    = "the response is larger than this service allows";
       inline constexpr const char* other_fields = "the query was compiled for other definitions of the fields it uses";
       inline constexpr const char* too_costly = "the query costs more than this service allows";
+      // A field's arguments are given in ascending index, each at most once.
+      inline constexpr const char* argument_order = "arguments out of order or given twice";
+      // An argument value (an input object, at any depth) with members
+      // after the ones its type has.
+      inline constexpr const char* unknown_members = "an argument value with fields its type does not have";
+      inline constexpr const char* not_valid       = "an argument value that is not valid";
       // A stored row that is not what its type says.
       inline constexpr const char* stored_row = "a stored row is not a value of its type";
 
+      // An argument that gives a field's page size, and how its value is
+      // read: an integer of `bytes` bytes (0: not an integer, no page).
+      struct page_int
+      {
+         std::uint8_t bytes     = 0;
+         bool         is_signed = false;
+      };
       struct field_cost
       {
          std::uint32_t cost  = 1;
          std::int8_t   first = -1, last = -1;  // the arguments named `first` / `last`
+         page_int      first_int{}, last_int{};
       };
 
       // ── What a source type is on the wire ───────────────────────────
@@ -705,14 +719,20 @@ namespace psio::graphql::pql
 
       inline bool skip_args(context& c, std::uint32_t& at, std::uint32_t e, std::size_t params)
       {
+         // The index after the last argument given: they ascend, each once.
+         unsigned next = 0;
          for (;;)
          {
             if (at >= e)
                return c.fail("arguments run past the selection set");
-            const std::uint16_t a   = c.unit(at++);
-            const unsigned      src = (a >> 8) & 3;
-            if (((a >> 10) & 31u) >= params)
+            const std::uint16_t a     = c.unit(at++);
+            const unsigned      src   = (a >> 8) & 3;
+            const unsigned      index = (a >> 10) & 31u;
+            if (index >= params)
                return c.fail("no such argument");
+            if (index < next)
+               return c.fail(argument_order);
+            next = index + 1;
             // Also what a query without parameters gets for this source.
             if (src == PARAMETER && (a & 0xFFu) >= c.n_params)
                return c.fail(c.n_params == 0 ? "no such argument" : "no such parameter");
@@ -724,39 +744,49 @@ namespace psio::graphql::pql
       }
 
       // The page size a field's arguments give: the value of `first`, else
-      // of `last` (the units at `at` were checked by skip_args). A page size
-      // that is a parameter is the one this request gives.
+      // of `last` (the units at `at` were checked by skip_args), each read
+      // at the width its argument is declared with. A page size that is a
+      // parameter is the one this request gives.
       inline std::optional<std::uint32_t> page_size(const context& c, std::uint32_t at, field_cost cost)
       {
          std::optional<std::uint32_t> first, last;
-         // A 32-bit integer; a negative one is no page.
-         const auto page = [&](std::size_t from) -> std::optional<std::uint32_t> {
-            const std::uint8_t* bytes = c.value_bytes(from, 4);
+         // An integer of the argument's width; a negative one is no page,
+         // one past 32 bits is the largest page there is.
+         const auto page = [&](std::size_t from, page_int as) -> std::optional<std::uint32_t> {
+            const std::uint8_t* bytes = as.bytes ? c.value_bytes(from, as.bytes) : nullptr;
             if (!bytes)
                return std::nullopt;
-            std::int32_t n = 0;
-            std::memcpy(&n, bytes, 4);
-            return static_cast<std::uint32_t>(n < 0 ? 0 : n);
+            std::uint64_t value = 0;
+            for (std::size_t i = 0; i < as.bytes; ++i)
+               value |= std::uint64_t{bytes[i]} << (8 * i);
+            if (as.is_signed && (bytes[as.bytes - 1] & 0x80))
+               return 0;
+            return value > 0xFFFF'FFFFu ? 0xFFFF'FFFFu : static_cast<std::uint32_t>(value);
          };
          for (;;)
          {
             const std::uint16_t          a     = c.unit(at++);
             const int                    param = (a >> 10) & 31;
             const unsigned               src   = (a >> 8) & 3;
+            const bool                   is_first = param == cost.first, is_last = !is_first && param == cost.last;
+            const page_int               as    = is_first ? cost.first_int : is_last ? cost.last_int : page_int{};
             std::optional<std::uint32_t> value;
             if (src == 0)
-               value = a & 0xFFu;
+            {
+               if (as.bytes)
+                  value = a & 0xFFu;
+            }
             else if (src == 1)
-               value = page(c.unit(at++));
+               value = page(c.unit(at++), as);
             else if (src == PARAMETER)
             {
                const given_value given = parameter(c, static_cast<std::uint8_t>(a));
                if (given.kind == given_value::at)
-                  value = page(given.from);
+                  value = page(given.from, as);
             }
-            if (param == cost.first)
+            if (is_first)
                first = value;
-            else if (param == cost.last)
+            else if (is_last)
                last = value;
             if (a & 0x8000)
                return first ? first : last;
@@ -1896,25 +1926,43 @@ namespace psio::graphql::pql
          gd::ji::write_string(w, text, true);
          return w.err.empty();
       }
+      // What validation of the bytes does not ask of a decoded argument:
+      // that its strings are text, and that a value of an enum with names
+      // (PSIO_REFLECT_ENUM) is one of the named ones. PSSZ has an enum as its
+      // integer; an argument is a value the schema has a name for, as the
+      // Rust library's enums are, or the request is refused.
       template <typename P>
-      bool arg_is_text(const P& value)
+      bool arg_is_value(const P& value)
       {
-         if constexpr (gd::is_bytes_v<P> || std::is_arithmetic_v<P> || std::is_enum_v<P>)
+         if constexpr (std::is_enum_v<P>)
+         {
+            if constexpr (ReflectedEnum<P>)
+               return reflect_enum<P>::name_of(value).has_value();
+            else
+               return true;
+         }
+         else if constexpr (gd::is_bytes_v<P> || std::is_arithmetic_v<P>)
             return true;
          else if constexpr (gd::is_string_v<P>)
-            return string_is_text(std::string_view{value});
+         {
+            // (psio::utf8_string keeps its text in a std::string.)
+            if constexpr (requires { value.storage(); })
+               return string_is_text(std::string_view{value.storage()});
+            else
+               return string_is_text(std::string_view{value});
+         }
          else if constexpr (gd::ji::is_std_optional<P>::value)
-            return !value || arg_is_text(*value);
+            return !value || arg_is_value(*value);
          else if constexpr (requires { std::begin(value); std::end(value); })
          {
             for (const auto& item : value)
-               if (!arg_is_text(item))
+               if (!arg_is_value(item))
                   return false;
             return true;
          }
          else if constexpr (Reflected<P>)
             return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-               return (arg_is_text(value.*reflect<P>::template member_pointer<Is>) && ...);
+               return (arg_is_value(value.*reflect<P>::template member_pointer<Is>) && ...);
             }(std::make_index_sequence<reflect<P>::member_count>{});
          else
             return true;
@@ -1983,12 +2031,50 @@ namespace psio::graphql::pql
                   return c.fail("an argument value outside the heap");
                bytes = {reinterpret_cast<const char*>(value), size};
             }
-            if (!::psio::validate_pssz<P>(bytes).ok())
-               return c.fail("an argument value that is not valid");
+            // Exactly a value of the type: one with members the type does
+            // not have is not passed on with them dropped.
+            bool has_unknown = false;
+            if (!::psio::validate_pssz_compatible<P>(::psio::pssz{}, bytes, has_unknown).ok())
+               return c.fail(not_valid);
             out = ::psio::from_pssz<P>(::psio::trusted{bytes});
-            if (!arg_is_text(out))
-               return c.fail("an argument value that is not valid");
+            // What is there must be a value before what is not known is
+            // remarked on: one reason for one request, whichever service.
+            if (!arg_is_value(out))
+               return c.fail(not_valid);
+            if (has_unknown)
+               return c.fail(unknown_members);
             return true;
+         }
+      }
+
+      // The integer width of argument `want`, counting from `at` through the
+      // parameter type `P` as decode_param does.
+      template <typename P>
+      constexpr void page_int_in(std::size_t& at, std::size_t want, page_int& out) noexcept
+      {
+         using V = std::remove_cvref_t<P>;
+         if constexpr (gd::is_context_param_v<P&> || std::is_same_v<V, gd::context_slot>)
+            return;
+         else if constexpr (::psio::graphql::argument_group<V>)
+            [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+               (([&] {
+                   if constexpr (!gd::object_def<V>::template meta<Is>().hidden)
+                      page_int_in<typename reflect<V>::template member_type<Is>>(at, want, out);
+                }()),
+                ...);
+            }(std::make_index_sequence<reflect<V>::member_count>{});
+         else
+         {
+            if (at++ != want)
+               return;
+            if constexpr (gd::ji::is_std_optional<V>::value)
+            {
+               using Inner = typename V::value_type;
+               if constexpr (std::is_integral_v<Inner> && !std::is_same_v<Inner, bool> && sizeof(Inner) <= 4)
+                  out = {static_cast<std::uint8_t>(sizeof(Inner)), std::is_signed_v<Inner>};
+            }
+            else if constexpr (std::is_integral_v<V> && !std::is_same_v<V, bool> && sizeof(V) <= 4)
+               out = {static_cast<std::uint8_t>(sizeof(V)), std::is_signed_v<V>};
          }
       }
 
@@ -1998,7 +2084,13 @@ namespace psio::graphql::pql
       {
          if constexpr (::psio::graphql::argument_group<P>)
             return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-               return (decode_param(c, args, at, out.*reflect<P>::template member_pointer<Is>) && ...);
+               // A hidden member is no argument: it has no index.
+               return ([&] {
+                  if constexpr (gd::object_def<P>::template meta<Is>().hidden)
+                     return true;
+                  else
+                     return decode_param(c, args, at, out.*reflect<P>::template member_pointer<Is>);
+               }() && ...);
             }(std::make_index_sequence<reflect<P>::member_count>{});
          else
             return decode_arg(c, args, at++, out);
@@ -2068,7 +2160,8 @@ namespace psio::graphql::pql
          static bool scan(context& c, std::uint16_t u, std::uint32_t& at, std::uint32_t e, int depth, field_scan& fs)
          {
             constexpr field_desc described = gd::make_field<T, Mutation, I>();
-            constexpr field_cost cost{described.cost, described.first_arg, described.last_arg};
+            constexpr field_cost cost{described.cost, described.first_arg, described.last_arg,
+                                      page_int_of(described.first_arg), page_int_of(described.last_arg)};
             const std::uint32_t  start = at;
             bool                 ok    = false;
             if constexpr (std::is_void_v<value_t<T, I>>)
@@ -2095,6 +2188,26 @@ namespace psio::graphql::pql
                }
             }
             return ok;
+         }
+
+         // How argument `index` (as the units number them: argument groups
+         // spread into their members, context parameters not counted) is
+         // read when it is a page size: its integer width.
+         static constexpr page_int page_int_of(std::int8_t index) noexcept
+         {
+            page_int out;
+            if (index < 0)
+               return out;
+            using Args = typename gd::slot_types<T, I>::args;
+            std::size_t at = 0;
+            [&]<std::size_t... Ks>(std::index_sequence<Ks...>) {
+               (page_int_in<gd::arg_storage_t<std::tuple_element_t<Ks, Args>>>(at, static_cast<std::size_t>(index), out),
+                ...);
+            }(std::make_index_sequence<std::tuple_size_v<Args>>{});
+            if constexpr (gd::slot_value<T, I>::deferred)
+               page_int_in<gd::deferred_args_t<typename gd::slot_types<T, I>::result>>(
+                  at, static_cast<std::size_t>(index), out);
+            return out;
          }
 
          // Reads every argument and keeps none.
@@ -2556,14 +2669,18 @@ namespace psio::graphql::pql
          {
             // A query that says what it expects and does not fit the fields
             // here was compiled for other definitions of them.
-            if (signature && std::string_view{c.invalid} != too_deep)
+            // (Not a limit, nor units no compiler writes whatever it
+            // compiled for: those are not a matter of definitions.)
+            if (signature && std::string_view{c.invalid} != too_deep && std::string_view{c.invalid} != argument_order)
                c.invalid = other_fields;
             return false;
          }
-         if (lim.max_complexity && c.cost > *lim.max_complexity)
-            return c.fail(too_costly);
+         // The signature first: a client whose query is for other
+         // definitions must learn that before anything else it could be told.
          if (signature && *signature != c.signature)
             return c.fail(other_fields);
+         if (lim.max_complexity && c.cost > *lim.max_complexity)
+            return c.fail(too_costly);
          if (c.bad_argument)
             return c.fail(c.bad_argument);
          const std::size_t start = out.size();

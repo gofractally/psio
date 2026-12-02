@@ -25,6 +25,7 @@ type Query {
   maybe(fail: Boolean!): Item
   page(first: Int, after: String): ItemConnection!
   count: Int!
+  rows(first: Int, last: Int): [Item!]!
 }
 
 type Item {

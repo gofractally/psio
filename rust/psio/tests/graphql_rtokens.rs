@@ -625,7 +625,7 @@ fn the_requests_and_answers_are_the_recorded_ones() {
     let mut rows = Vec::new();
     for case in golden() {
         let query = Query::new(&schema, &case.text, None, &Variables::new(), Some(&handlers)).unwrap();
-        let body = request(&query);
+        let body = request(&query).unwrap();
         let reply = answer(&root, &body, &psio::graphql::Limits::default());
         let json = query.response_json(&schema, Some(&handlers), &reply).unwrap();
         rows.push(serde_json::json!({

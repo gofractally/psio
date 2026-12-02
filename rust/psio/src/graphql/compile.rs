@@ -216,6 +216,51 @@ fn json_string(text: &str, out: &mut String) {
     out.push('"');
 }
 
+/// The name of a member that an input object in `value` has and its type
+/// does not, if there is one. The JSON a value is encoded from is read as
+/// any JSON record is — unknown names are skipped — and a request must not
+/// carry what the service would not be told of, so the compiler looks
+/// first. `variable` gives the value of a variable inside `value`. A value
+/// that is not of the type's shape is the encoder's to refuse.
+fn unknown_member<'v>(
+    schema: &GqlSchema,
+    ty: &AnyType,
+    value: &'v Value,
+    variable: &dyn Fn(&str) -> Option<&'v Value>,
+    depth: usize,
+) -> Option<&'v str> {
+    if depth > 2 * MAX_DEPTH {
+        return None;
+    }
+    let value = match value {
+        Value::Variable(name) => variable(name)?,
+        other => other,
+    };
+    let ty = schema.ir.resolve(ty).ok()?;
+    let next = |ty: &AnyType, value: &'v Value| unknown_member(schema, ty, value, variable, depth + 1);
+    match (&ty.value, value) {
+        (AnyValue::Option(inner), value) => next(&inner.r#type, value),
+        (AnyValue::Custom(custom), value) if custom.id == "box" => next(&custom.r#type, value),
+        (AnyValue::Struct(crate::pssz_schema_ir::Struct { members, .. }) | AnyValue::Object(Object { members, .. }), Value::Object(given)) => {
+            given.iter().find_map(|(name, value)| match members.iter().find(|member| member.name == *name) {
+                Some(member) => next(&member.r#type, value),
+                None => Some(name.as_str()),
+            })
+        }
+        (AnyValue::List(List { r#type }), Value::List(items)) => items.iter().find_map(|item| next(r#type, item)),
+        (AnyValue::BoundedList(list), Value::List(items)) => items.iter().find_map(|item| next(&list.r#type, item)),
+        (AnyValue::Array(array), Value::List(items)) => items.iter().find_map(|item| next(&array.r#type, item)),
+        (AnyValue::Tuple(tuple), Value::List(items)) => {
+            tuple.members.iter().zip(items).find_map(|(member, item)| next(member, item))
+        }
+        _ => None,
+    }
+}
+
+/// What a client is told when a request is asked for of a query with
+/// parameters and no values: every client says it in these words.
+pub const NEEDS_VALUES: &str = "the query has parameters: a request needs their values";
+
 impl<'a> Compiler<'a> {
     /// A variable's value: what the request gives, else the definition's
     /// default. `Ok(None)`: defined, with neither.
@@ -235,11 +280,13 @@ impl<'a> Compiler<'a> {
         self.operation.variables.iter().position(|v| v.name == name)
     }
 
-    /// The use of parameter `definition` as the argument `arg`: its unit
-    /// (the parameter is numbered when the query is whole). Its first use
-    /// says what type it has and puts its default in the heap; every other
-    /// use must be at that type.
-    fn parameter_unit(&mut self, definition: usize, arg: &'a Arg, field: &'a AstField) -> Result<(), CompileError> {
+    /// A variable given to an argument as its whole value: its declared
+    /// type must be the argument's (the outer `!` aside), and one that may
+    /// be null needs a default to feed a required argument. This is asked
+    /// whether the variable's value is compiled in or is each request's, so
+    /// a text is refused the same way whichever is done with it. Returns
+    /// the default, when it is one that counts.
+    fn declared(&self, definition: usize, arg: &Arg, field: &AstField) -> Result<Option<&'a Value>, CompileError> {
         let operation: &'a Operation = self.operation;
         let variable = &operation.variables[definition];
         let (declared, required) = match &variable.ty {
@@ -267,6 +314,17 @@ impl<'a> Compiler<'a> {
                 ),
             );
         }
+        Ok(default)
+    }
+
+    /// The use of parameter `definition` as the argument `arg`: its unit
+    /// (the parameter is numbered when the query is whole). Its first use
+    /// says what type it has and puts its default in the heap; every other
+    /// use must be at that type.
+    fn parameter_unit(&mut self, definition: usize, arg: &'a Arg, field: &'a AstField) -> Result<(), CompileError> {
+        let operation: &'a Operation = self.operation;
+        let variable = &operation.variables[definition];
+        let default = self.declared(definition, arg, field)?;
         match &mut self.uses[definition] {
             Some(first) if first.arg.ty != arg.ty => {
                 return error(
@@ -296,6 +354,18 @@ impl<'a> Compiler<'a> {
         let schema = self.schema;
         let mut text = String::new();
         self.json(value, field.pos, 0, &mut text)?;
+        let variable = |name: &str| self.variables.get(name).or_else(|| {
+            self.operation.variables.iter().find(|v| v.name == name).and_then(|v| v.default.as_ref())
+        });
+        if let Some(name) = unknown_member(schema, &arg.ty, value, &variable, 0) {
+            return error(
+                field.pos,
+                format!(
+                    "Argument \"{}\" of field \"{}\" has a member \"{name}\" that its type does not have.",
+                    arg.name, field.name
+                ),
+            );
+        }
         let encoded = match self.handlers {
             Some(handlers) => json_to_pssz_with::<IJson>(&schema.ir, &arg.ty, text.as_bytes(), handlers),
             None => json_to_pssz::<IJson>(&schema.ir, &arg.ty, text.as_bytes()),
@@ -658,7 +728,15 @@ impl<'a> Compiler<'a> {
                             given.push((index, Given::Parameter(definition)));
                             continue;
                         }
-                        None => self.variable(variable, field.pos)?,
+                        None => {
+                            let value = self.variable(variable, field.pos)?;
+                            // Its value is compiled in; its declaration is
+                            // held to what a parameter's is.
+                            if let Some(definition) = self.operation.variables.iter().position(|v| v.name == *variable) {
+                                self.declared(definition, &described.args[index], field)?;
+                            }
+                            value
+                        }
                     },
                     other => Some(other),
                 };
@@ -953,6 +1031,12 @@ impl Query {
                 Some(value) => {
                     let mut text = String::new();
                     value_json(value, 0, &mut text).map_err(String::from)?;
+                    if let Some(name) = unknown_member(schema, &parameter.ty, value, &|_| None, 0) {
+                        return Err(format!(
+                            "Variable \"${}\" has a member \"{name}\" that its type does not have.",
+                            parameter.name
+                        ));
+                    }
                     let encoded = match handlers {
                         Some(handlers) => json_to_pssz_with::<IJson>(&schema.ir, &parameter.ty, text.as_bytes(), handlers),
                         None => json_to_pssz::<IJson>(&schema.ir, &parameter.ty, text.as_bytes()),
@@ -981,7 +1065,10 @@ impl Query {
         values: &Variables,
         handlers: Option<&CustomHandlers>,
     ) -> Result<Vec<u8>, String> {
-        let values = if self.parameters.is_empty() { Vec::new() } else { self.values(schema, values, handlers)? };
+        if self.parameters.is_empty() {
+            return super::service::request(self);
+        }
+        let values = self.values(schema, values, handlers)?;
         Ok(super::prepared::request(self.signature, &self.pql, &values))
     }
 
@@ -1085,7 +1172,8 @@ impl Query {
                 out.push('}');
                 Ok(out)
             }
-            Some(2) => Ok(request_error(super::exec::OTHER_DEFINITIONS.0)),
+            // Exactly that answer: one byte.
+            Some(2) if answer.len() == 1 => Ok(request_error(super::exec::OTHER_DEFINITIONS.0)),
             _ => Err(malformed()),
         }
     }
@@ -1127,7 +1215,7 @@ pub fn request_error(message: &str) -> String {
 /// members are `keys`, in order.
 pub fn derive_response(schema: &GqlSchema, pql: &[u8], keys: &[String]) -> Result<AnyType, &'static str> {
     const MALFORMED: &str = "malformed pql";
-    if pql.len() < 8 {
+    if pql.len() < 8 || pql[0] != b'p' || pql[1] != 1 || pql[2] > 1 {
         return Err(MALFORMED);
     }
     let count = usize::from(u16::from_le_bytes([pql[4], pql[5]]));

@@ -124,7 +124,7 @@
     "name": "variables, defaults and directives",
     "request": "04edddf41cfe14747001000008000800003002000580000009000620008100000000000000000440",
     "response": "{\"data\":{\"item\":{\"id\":5,\"note\":\"note 5\"},\"scale\":2.5}}",
-    "text": "query Q($id: Int!, $more: Boolean = false, $by: Float) {\n  item(id: $id) { id name @include(if: $more) note @skip(if: $more) }\n  scale(by: $by)\n}",
+    "text": "query Q($id: Int!, $more: Boolean = false, $by: Float!) {\n  item(id: $id) { id name @include(if: $more) note @skip(if: $more) }\n  scale(by: $by)\n}",
     "variables": "{\"id\": 5, \"by\": 2.5}"
   },
   {

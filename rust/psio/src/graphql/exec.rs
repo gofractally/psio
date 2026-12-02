@@ -368,35 +368,50 @@ impl<'q> Context<'q> {
     }
 
     /// The page size a field's arguments give: the value of `first`, else
-    /// of `last` (the units at `at` were checked by `skip_args`). A page
-    /// size that is a parameter is the one this request gives.
+    /// of `last` (the units at `at` were checked by `skip_args`), each read
+    /// at the width its argument is declared with. A page size that is a
+    /// parameter is the one this request gives.
     fn page_size(&self, mut at: u32, cost: FieldCost) -> Option<u32> {
         let (mut first, mut last) = (None, None);
-        // A 32-bit integer; a negative one is no page.
-        let page = |from: usize| {
-            self.value_bytes(from, 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]).max(0) as u32)
+        // An integer of the argument's width; a negative one is no page,
+        // one past 32 bits is the largest page there is.
+        let page = |from: usize, arg: PageArg| {
+            let bytes = self.value_bytes(from, usize::from(arg.bytes))?;
+            let mut raw = [0u8; 8];
+            raw[..bytes.len()].copy_from_slice(bytes);
+            let value = u64::from_le_bytes(raw);
+            if arg.signed && bytes.last().is_some_and(|top| top & 0x80 != 0) {
+                return Some(0);
+            }
+            Some(u32::try_from(value).unwrap_or(u32::MAX))
         };
         loop {
             let a = self.unit(at);
             at += 1;
             let (param, src) = (((a >> 10) & 31) as i8, (a >> 8) & 3);
-            let value = match src {
-                0 => Some(u32::from(a as u8)),
+            let arg = if param == cost.first.index { Some(cost.first) } else if param == cost.last.index { Some(cost.last) } else { None };
+            let from = match src {
                 1 => {
-                    let from = usize::from(self.unit(at));
                     at += 1;
-                    page(from)
+                    Some(usize::from(self.unit(at - 1)))
                 }
                 PARAMETER => match self.parameter(a as u8) {
-                    Ok(Given::At(from)) => page(from as usize),
+                    Ok(Given::At(from)) => Some(from as usize),
                     _ => None,
                 },
                 _ => None,
             };
-            if param == cost.first {
-                first = value;
-            } else if param == cost.last {
-                last = value;
+            if let Some(arg) = arg {
+                let value = match (src, from) {
+                    (0, _) => Some(u32::from(a as u8)),
+                    (_, Some(from)) => page(from, arg),
+                    _ => None,
+                };
+                if param == cost.first.index {
+                    first = value;
+                } else {
+                    last = value;
+                }
             }
             if a & 0x8000 != 0 {
                 return first.or(last);
@@ -405,6 +420,8 @@ impl<'q> Context<'q> {
     }
 
     fn skip_args(&self, at: &mut u32, end: u32, params: usize) -> Res<()> {
+        // The index after the last argument given: they ascend, each once.
+        let mut next = 0;
         loop {
             if *at >= end {
                 return Err(Invalid("arguments run past the selection set"));
@@ -412,9 +429,14 @@ impl<'q> Context<'q> {
             let a = self.unit(*at);
             *at += 1;
             let src = (a >> 8) & 3;
-            if usize::from((a >> 10) & 31) >= params {
+            let index = usize::from((a >> 10) & 31);
+            if index >= params {
                 return Err(Invalid("no such argument"));
             }
+            if index < next {
+                return Err(ARGUMENT_ORDER);
+            }
+            next = index + 1;
             if src == PARAMETER && 4 * usize::from(a as u8) >= self.params.len() {
                 // Also what a query without parameters gets for this source.
                 return Err(Invalid(if self.params.is_empty() { "no such argument" } else { "no such parameter" }));
@@ -576,20 +598,48 @@ pub const NO_FIELD: Invalid = Invalid("no such field");
 pub const RISING: Invalid = Invalid("a field failed and nothing above it can be null");
 pub const TOO_DEEP: Invalid = Invalid("selection sets nested too deeply");
 pub const TOO_COSTLY: Invalid = Invalid("the query costs more than this service allows");
+/// A field's arguments are given in ascending index, each at most once.
+pub const ARGUMENT_ORDER: Invalid = Invalid("arguments out of order or given twice");
+/// An argument value (an input object, at any depth) with members after
+/// the ones its type has.
+pub const UNKNOWN_MEMBERS: Invalid = Invalid("an argument value with fields its type does not have");
+/// An argument value that is not a value of the argument's type.
+pub const NOT_VALID: Invalid = Invalid("an argument value that is not valid");
 
-/// The scan of one field whose value is an `F`. `params`: how many arguments
-/// the field takes.
+/// An argument that gives a field's page size (`first` / `last`), and how
+/// its value is read: an integer of `bytes` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageArg {
+    /// The argument's index; -1: the field has no such argument.
+    pub index: i8,
+    pub bytes: u8,
+    pub signed: bool,
+}
+
+impl PageArg {
+    pub const NONE: PageArg = PageArg { index: -1, bytes: 0, signed: false };
+    /// Argument `index`, of type `P`, when `P` is an `Int` (an integer of
+    /// 8, 16 or 32 bits, or an optional one); otherwise none: a `first`
+    /// that is anything else is not a page size.
+    pub const fn of<P: Input>(index: usize) -> PageArg {
+        match P::INTEGER {
+            Some((bytes, signed)) if bytes <= 4 => PageArg { index: index as i8, bytes, signed },
+            _ => PageArg::NONE,
+        }
+    }
+}
+
 /// What a field costs and which of its arguments give its page size.
 #[derive(Clone, Copy)]
 pub struct FieldCost {
     pub cost: u32,
-    /// The indices of the arguments named `first` and `last`; -1: none.
-    pub first: i8,
-    pub last: i8,
+    /// The arguments named `first` and `last`.
+    pub first: PageArg,
+    pub last: PageArg,
 }
 
 impl FieldCost {
-    pub const PLAIN: FieldCost = FieldCost { cost: 1, first: -1, last: -1 };
+    pub const PLAIN: FieldCost = FieldCost { cost: 1, first: PageArg::NONE, last: PageArg::NONE };
 }
 
 /// The scan of one field whose value is an `F`. `params`: how many arguments
@@ -1163,7 +1213,7 @@ fn no_text<T: crate::json::JsonText>(value: &T) -> String {
 }
 
 macro_rules! number_leaf {
-    ($($ty:ty => $name:literal, $small:expr, $finite:expr);* $(;)?) => {$(
+    ($($ty:ty => $name:literal, $small:expr, $finite:expr, $integer:expr);* $(;)?) => {$(
         impl Output for $ty {
             const FIXED: Option<usize> = Some(::core::mem::size_of::<$ty>());
             const CAN_BE_EMPTY: bool = false;
@@ -1193,6 +1243,7 @@ macro_rules! number_leaf {
                 Ok((<$ty as ToPsszSchema>::schema(&mut registry.ir)?, false))
             }
             const WIRE: u64 = wire_signature::<$ty>();
+            const INTEGER: Option<(u8, bool)> = $integer;
             fn gql_type() -> String {
                 $name.into()
             }
@@ -1207,16 +1258,16 @@ macro_rules! number_leaf {
     )*};
 }
 number_leaf! {
-    u8 => "Int", |s: u8| Some(s), |_v: u8| true;
-    u16 => "Int", |s: u8| Some(u16::from(s)), |_v: u16| true;
-    u32 => "Int", |s: u8| Some(u32::from(s)), |_v: u32| true;
-    u64 => "UInt64", |s: u8| Some(u64::from(s)), |_v: u64| true;
-    i8 => "Int", |s: u8| i8::try_from(s).ok(), |_v: i8| true;
-    i16 => "Int", |s: u8| Some(i16::from(s)), |_v: i16| true;
-    i32 => "Int", |s: u8| Some(i32::from(s)), |_v: i32| true;
-    i64 => "Int64", |s: u8| Some(i64::from(s)), |_v: i64| true;
-    f32 => "Float", |_s: u8| None::<f32>, |v: f32| v.is_finite();
-    f64 => "Float", |_s: u8| None::<f64>, |v: f64| v.is_finite();
+    u8 => "Int", |s: u8| Some(s), |_v: u8| true, Some((1, false));
+    u16 => "Int", |s: u8| Some(u16::from(s)), |_v: u16| true, Some((2, false));
+    u32 => "Int", |s: u8| Some(u32::from(s)), |_v: u32| true, Some((4, false));
+    u64 => "UInt64", |s: u8| Some(u64::from(s)), |_v: u64| true, Some((8, false));
+    i8 => "Int", |s: u8| i8::try_from(s).ok(), |_v: i8| true, Some((1, true));
+    i16 => "Int", |s: u8| Some(i16::from(s)), |_v: i16| true, Some((2, true));
+    i32 => "Int", |s: u8| Some(i32::from(s)), |_v: i32| true, Some((4, true));
+    i64 => "Int64", |s: u8| Some(i64::from(s)), |_v: i64| true, Some((8, true));
+    f32 => "Float", |_s: u8| None::<f32>, |v: f32| v.is_finite(), None;
+    f64 => "Float", |_s: u8| None::<f64>, |v: f64| v.is_finite(), None;
 }
 
 // PSIO's time values: leaves, written as their tick count and read as text
@@ -1883,6 +1934,10 @@ pub trait Input: Sized {
     const WIRE: u64;
     /// The GraphQL type, without the outer `!`.
     fn gql_type() -> String;
+    /// An integer (or an optional one): its size in bytes, and whether it
+    /// is signed. An argument named `first` or `last` of such a type is the
+    /// field's page size, read at this width.
+    const INTEGER: Option<(u8, bool)> = None;
     /// The value when the argument is not given; `None`: it is required.
     fn absent() -> Option<Self> {
         None
@@ -1913,7 +1968,13 @@ pub fn read_pssz<T: PsszPack<Pssz> + PsszUnpack<Pssz>>(cx: &Context<'_>, src: u8
         let count = cx.value_bytes(heap, 2).ok_or(outside)?;
         cx.value_bytes(heap + 2, usize::from(u16::from_le_bytes([count[0], count[1]]))).ok_or(outside)?
     };
-    crate::pssz::decode_strict::<Pssz, T>(bytes).map_err(|_| Invalid("an argument value that is not valid"))
+    // Exactly a value of the type: one with members the type does not
+    // have is not passed on with them dropped.
+    match crate::pssz::decode_checked::<Pssz, T>(bytes) {
+        Ok(decoded) if decoded.has_unknown => Err(UNKNOWN_MEMBERS),
+        Ok(decoded) => Ok(decoded.value),
+        Err(_) => Err(NOT_VALID),
+    }
 }
 
 impl<T: Input> Input for Option<T> {
@@ -1921,6 +1982,7 @@ impl<T: Input> Input for Option<T> {
         Ok((T::arg(registry)?.0, true))
     }
     const WIRE: u64 = fold(T::WIRE, 0x6f70);
+    const INTEGER: Option<(u8, bool)> = T::INTEGER;
     fn gql_type() -> String {
         T::gql_type()
     }
@@ -2070,16 +2132,22 @@ fn run<R: Object>(
     }
     let end = cx.n_units;
     match (scan_set::<R>(&mut cx, 0, end, 0), signature) {
-        (Ok(_), _) if limits.max_complexity.is_some_and(|most| cx.cost > most) => return Err(TOO_COSTLY),
         (Ok(_), None) => (),
         (Ok(_), Some(expected)) if expected == cx.signature => (),
         (Ok(_), Some(_)) => return Err(OTHER_DEFINITIONS),
         (Err(invalid), None) => return Err(invalid),
-        (Err(invalid), Some(_)) if invalid == TOO_DEEP => return Err(invalid),
+        // Not a matter of definitions: a limit, and units no compiler writes
+        // whatever it compiled for.
+        (Err(invalid), Some(_)) if invalid == TOO_DEEP || invalid == ARGUMENT_ORDER => return Err(invalid),
         // A query that says what it expects and does not fit the fields
         // here (a slot that is gone, a field that became an object) was
         // compiled for other definitions: its signature cannot match.
         (Err(_), Some(_)) => return Err(OTHER_DEFINITIONS),
+    }
+    // The signature first: a client whose query is for other definitions
+    // must learn that before anything else it could be told.
+    if limits.max_complexity.is_some_and(|most| cx.cost > most) {
+        return Err(TOO_COSTLY);
     }
     if let Some(bad) = cx.bad_argument {
         return Err(bad);

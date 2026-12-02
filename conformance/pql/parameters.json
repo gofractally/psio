@@ -424,10 +424,8 @@
     "variables": "{\"n\": \"18446744073709551616\", \"m\": 0}"
   },
   {
-    "answer": "002c000000040000000400000010000000150000001a0000001f0000000403000000040400000004050000000406000000",
+    "compiles": false,
     "name": "an input object variable with a field it does not have",
-    "request": "65447774a1396bfc7001000005000e00013001000081000000000c00080000000300000008000000",
-    "response": "{\"data\":{\"items\":[{\"id\":3},{\"id\":4},{\"id\":5},{\"id\":6}]}}",
     "text": "query($f: Filter!) { items(filter: $f) { id } }",
     "variables": "{\"f\": {\"min\": 3, \"tags\": [], \"bogus\": 1}}"
   },

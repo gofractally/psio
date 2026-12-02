@@ -147,7 +147,7 @@ int main()
          return 1;
       }
       const std::vector<char> with_params = *body;
-      const std::vector<char> with_inline = inlined->request();
+      const std::vector<char> with_inline = inlined->request().value();
       pql::limits             lim;
       if (std::string_view{s.name}.ends_with("cost limit"))
          lim.max_complexity = 1'000'000;

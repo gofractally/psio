@@ -464,7 +464,7 @@ TEST_CASE("pql: field errors in tuples: paths, nulls and the answer bytes", "[gr
       outcome           out;
       std::vector<char> data;
       REQUIRE(api::execute(root, query->pql, data, out.errors) == nullptr);
-      const std::vector<char> request = query->request();
+      const std::vector<char> request = query->request().value();
       const std::vector<char> answer  = api::answer(root, request);
       REQUIRE(!answer.empty());
       CHECK(answer[0] == 0);
@@ -765,7 +765,7 @@ TEST_CASE("pql: stored rows answer as their decoded values do", "[graphql][pql][
       const std::string text = gen.set(m.schema.query, 2);
       INFO(text);
       const auto              query   = m.compile(text);
-      const std::vector<char> request = query.request();
+      const std::vector<char> request = query.request().value();
       const std::vector<char> from_values = decoded_api::answer(decoded, request);
       pql::spliced_records                = 0;
       const std::vector<char> from_rows   = stored_api::answer(stored, request);
@@ -812,7 +812,7 @@ TEST_CASE("pql: stored rows answer as their decoded values do", "[graphql][pql][
    {
       INFO(text);
       const auto              query   = m.compile(text);
-      const std::vector<char> request = query.request();
+      const std::vector<char> request = query.request().value();
       const std::vector<char> from_values = decoded_api::answer(decoded, request);
       const std::vector<char> from_rows   = stored_api::answer(stored, request);
       CHECK(hex(from_rows) == hex(from_values));
@@ -830,14 +830,14 @@ TEST_CASE("pql: stored rows answer as their decoded values do", "[graphql][pql][
    }
    {
       const auto query = m.compile("{ tag { label weight } }");
-      const auto json  = pql::read_answer(m.schema, query, stored_api::answer(stored, query.request()));
+      const auto json  = pql::read_answer(m.schema, query, stored_api::answer(stored, query.request().value()));
       REQUIRE(json.has_value());
       CHECK(*json == R"({"data":{"tag":{"label":"later","weight":9}}})");
    }
    {
       // A float without a text is a field error, from a row as from a value.
       const auto query = m.compile("{ row(at: 3) { id ratio } rows { id } }");
-      const auto json  = pql::read_answer(m.schema, query, stored_api::answer(stored, query.request()));
+      const auto json  = pql::read_answer(m.schema, query, stored_api::answer(stored, query.request().value()));
       REQUIRE(json.has_value());
       CHECK(json->starts_with(R"({"data":{"row":null,"rows":[{"id":1000},)"));
       CHECK(json->find("Cannot represent value") != std::string::npos);
@@ -1096,7 +1096,7 @@ TEST_CASE("pql: damaged stored rows are refused or answered, and never read out 
       CHECK((why == nullptr) == is_valid);
       cut_refused += why != nullptr;
       // The envelope says so.
-      const std::vector<char> answer = stored_api::answer(m.stored(), whole_item.request());
+      const std::vector<char> answer = stored_api::answer(m.stored(), whole_item.request().value());
       REQUIRE(!answer.empty());
       CHECK(answer[0] == (is_valid ? 0 : 1));
       if (!is_valid)
@@ -1220,7 +1220,7 @@ TEST_CASE("pql: a prepared request is answered as the query with its values in i
          REQUIRE(inline_query->pql[3] == 0);
          CHECK(inline_query->signature == prepared->signature);
          const std::vector<char> answer   = svc::answer(root, *body);
-         const std::vector<char> expected = svc::answer(root, inline_query->request());
+         const std::vector<char> expected = svc::answer(root, inline_query->request().value());
          REQUIRE(expected.at(0) == 0);
          // The data, byte for byte; and the whole answer unless a field
          // failed (a field error's path is in unit indices, and a value in
@@ -1308,7 +1308,7 @@ TEST_CASE("pql: a prepared query is not run against other definitions", "[graphq
    // Values after a query that has no parameters.
    const auto plain = pql::compile(schema, R"({ token(tokenId: "1") { id } })");
    REQUIRE(plain.has_value());
-   body = plain->request();
+   body = plain->request().value();
    body.insert(body.end(), {0, 0});
    CHECK(svc::answer(root, body) == std::vector<char>{1, 't', 'h', 'e', ' ', 's', 'i', 'z', 'e', ' ', 'd', 'o', 'e', 's',
                                                       ' ', 'n', 'o', 't', ' ', 'm', 'a', 't', 'c', 'h', ' ', 't', 'h',

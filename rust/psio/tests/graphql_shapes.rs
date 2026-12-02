@@ -657,7 +657,7 @@ fn the_answers_are_the_ones_the_cpp_library_gives() {
     let their_queries: Vec<Query> =
         texts.iter().map(|text| compile(&theirs, text).unwrap_or_else(|e| panic!("{text}: {e}"))).collect();
     let cases: String =
-        texts.iter().zip(&their_queries).map(|(text, query)| format!("{text}\t{}\n", hex(&request(query)))).collect();
+        texts.iter().zip(&their_queries).map(|(text, query)| format!("{text}\t{}\n", hex(&request(query).unwrap()))).collect();
     let cases_path = fixture("pql_cpp_shapes_cases.tsv");
     if std::env::var_os("PSIO_WRITE_FIXTURES").is_some() {
         std::fs::write(&cases_path, &cases).unwrap();

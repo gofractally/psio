@@ -1,0 +1,80 @@
+every integer width #0	20	112	12	3e8c2361371b24c5
+every integer width #1	28	101	15	03f0c19e42199346
+every integer width #2	39	87	18	6c32663a8bbb1c4b
+floats, a boolean, strings and an enum #0	18	102	24	dbbfcb060e38f024
+floats, a boolean, strings and an enum #1	36	84	24	9b24107c041d5d9f
+floats, a boolean, strings and an enum #2	21	108	15	32c4acf4d6f820e0
+nullable and defaulted #0	30	90	24	8c1ca885a126e296
+nullable and defaulted #1	51	72	21	b2649d916ac7ed32
+nullable and defaulted #2	30	78	36	e1c55b0f76057987
+nullable and defaulted #3	48	81	15	8125aad53ebc5c18
+nullable and defaulted #4	27	102	15	45d834c98802c22f
+lists as whole arguments #0	39	87	18	af71aae76e3290a6
+lists as whole arguments #1	30	93	21	680655503afd5512
+lists as whole arguments #2	15	99	30	555d0d174d1d55f4
+input objects as whole arguments #0	29	85	30	e6ec5f6d11516186
+input objects as whole arguments #1	30	84	30	91d1f2fc8cd8b965
+input objects as whole arguments #2	28	74	42	b623969fd139f9d2
+one parameter given to several arguments #0	24	84	36	855788fc9e70e0e7
+one parameter given to several arguments #1	42	75	27	4d78a1c1122aba81
+a page by parameters #0	24	57	63	171653fbfd6b1454
+a page by parameters #1	21	78	45	abe9ce9412a35252
+a page by parameters #2	18	66	60	58f53295815421dc
+a page by parameters #3	23	73	48	d92803459ad9bafa
+a page by parameters #4	10	68	66	45b6c2104a7a79f3
+a page by parameters #5	14	85	45	2b491e87ee1c442e
+a page by parameters #6	9	84	51	c9786cae8f1d70d2
+a page by parameters #7	15	63	66	a6edb1713761a3b6
+a page by parameters #8	18	69	57	aab7ad9d8643a58d
+a mutation #0	42	84	18	5b51bff96a110a15
+a mutation #1	27	105	12	2b3c145af2e5bab8
+parameters beside values in the query, and a field error #0	37	80	27	72dd40be11f858b3
+parameters beside values in the query, and a field error #1	20	70	54	2fbe49bc6d3ce9f0
+parameters beside values in the query, and a field error #2	42	60	42	96ba790d8eadad15
+a variable given its value when the query is prepared #0	30	93	21	d238f6265aa83417
+a variable given its value when the query is prepared #1	15	99	30	e6d34d5b9c69188e
+a variable no argument uses is not a parameter #0	42	87	15	5de3ab87466e9ec3
+a variable no argument uses is not a parameter #1	30	90	24	7790baef21d0f42f
+a default for a required argument #0	30	75	39	b5caf1d2c1db19a0
+a default for a required argument #1	18	96	30	b603b4f8e407c527
+no variables: the query as it always was #0	3	84	57	5ac4b3af9b023d9f
+page sizes of 16 and 8 bits #0	30	87	27	ce16371a69c024dd
+page sizes of 16 and 8 bits #1	18	93	33	ec65d038b5ea8776
+page sizes of 16 and 8 bits #2	24	105	15	2063cfbd3997229a
+page sizes of 16 and 8 bits #3	18	96	30	830c43d7cd6f8a16
+page sizes of 16 and 8 bits #4	16	98	30	24cb628a8fffb7dc
+page sizes of 16 and 8 bits #5	16	113	15	81db91633a3746e5
+page sizes of 16 and 8 bits #6	18	93	33	629f203ed334f967
+every kind of value written in the query #0	15	78	51	389a422e1724ec64
+every kind of value as a default #0	12	105	27	2c73517755dd1741
+every kind of value as a default #1	20	82	42	a5f59793ec08ac51
+every kind of value as a default #2	16	110	18	6b4c7f9f1d1cabfc
+raw: no values at all	0	144	0	6a48609eecaac6a9
+raw: the values cut in their count	0	144	0	0ed0cbb091714ef7
+raw: the values cut in their offsets	0	144	0	d70dd485b0cb779a
+raw: one value too few	0	144	0	9d604652844927e8
+raw: one value too many	0	144	0	d594c643e900929e
+raw: an offset inside the offsets	0	114	30	3a80e81a68635127
+raw: an offset past the values	0	75	69	80c1c075ecda37ce
+raw: an integer that runs past the values	18	78	48	798ea8499bd79a18
+raw: a string longer than the values	0	111	33	26bf486582b47402
+raw: a string that is not text	0	117	27	3d72930e262a5bec
+raw: a boolean that is neither	3	105	36	d79070f787b7d09a
+raw: an enum value that is not one	0	126	18	2804fea89724e419
+raw: a bounded string past its bound	0	123	21	b8104ab7b7094160
+raw: a required parameter without a value	0	111	33	60baf6258a1fc42c
+raw: null for a parameter declared non-null	0	126	18	acc72f6e711abda7
+raw: an input object that is not one	0	120	24	48c8605913ddc9f7
+raw: a list that is not one	0	126	18	6d58401bbba71adc
+raw: bytes after the values that no parameter uses	39	90	15	cc54f18bb5e30d2f
+raw: another signature	0	60	84	c33ae257ce5513f4
+raw: an argument that names a parameter the query does not have	0	66	78	28468b40c6cf47ed
+raw: a parameter with flags that mean nothing	0	144	0	23041a71272ae574
+raw: a default outside the heap	0	144	0	da6fe97f50924726
+raw: a mutation whose second field has no value	3	120	21	974399e1f4faad14
+raw: a query without parameters followed by values	0	144	0	c31e82fb7e1998b5
+raw: arguments out of order	0	135	9	8e9b0ca81962f351
+raw: an argument given twice	0	138	6	45b51c89bd6bb372
+raw: an input object with a member its type does not have	0	117	27	6058663d6847989d
+raw: a costly query compiled for other definitions	0	36	108	93705fbfed67ab99
+raw: a costly query	9	93	42	7b7e88ae732ff6f1

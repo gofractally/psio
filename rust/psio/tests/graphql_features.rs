@@ -364,7 +364,7 @@ fn a_request_says_what_it_expects_of_the_fields_it_uses() {
     assert_eq!(published.schema, schema_of::<Root>().unwrap());
     let query = Query::new(&published.schema, "{ count item(id: 2) { name } }", None, &Variables::new(), None).unwrap();
     let limits = Limits::default();
-    let reply = answer(&root, &request(&query), &limits);
+    let reply = answer(&root, &request(&query).unwrap(), &limits);
     assert_eq!(
         query.response_json(&published.schema, None, &reply).unwrap(),
         r#"{"data":{"count":0,"item":{"name":"item 2"}}}"#
@@ -372,7 +372,7 @@ fn a_request_says_what_it_expects_of_the_fields_it_uses() {
     // Compiled for other definitions: the service says so and runs nothing.
     let mut other = query.clone();
     other.signature ^= 1;
-    assert_eq!(answer(&root, &request(&other), &limits), [OTHER_SCHEMA]);
+    assert_eq!(answer(&root, &request(&other).unwrap(), &limits), [OTHER_SCHEMA]);
     assert_eq!(answer(&root, &[1, 2], &limits)[0], 1);
     // Every field has its own signature, and a query's depends on which
     // fields it uses and in what order.
@@ -577,7 +577,7 @@ fn the_conformance_corpus_is_the_recorded_one() {
         ),
         (
             "variables, defaults and directives",
-            "query Q($id: Int!, $more: Boolean = false, $by: Float) {\n  item(id: $id) { id name @include(if: $more) note @skip(if: $more) }\n  scale(by: $by)\n}",
+            "query Q($id: Int!, $more: Boolean = false, $by: Float!) {\n  item(id: $id) { id name @include(if: $more) note @skip(if: $more) }\n  scale(by: $by)\n}",
             r#"{"id": 5, "by": 2.5}"#,
         ),
         (
@@ -608,7 +608,7 @@ fn the_conformance_corpus_is_the_recorded_one() {
         let parsed = graphql::variables_from_json(variables).unwrap();
         let row = match Query::new(&schema, text, None, &parsed, None) {
             Ok(query) => {
-                let body = psio::graphql::service::request(&query);
+                let body = psio::graphql::service::request(&query).unwrap();
                 let reply = answer_with_mutation(&root, &mutation, &body, &Limits::default());
                 serde_json::json!({
                     "name": name, "text": text, "variables": variables,
@@ -1046,7 +1046,7 @@ fn the_parameter_corpus_is_the_recorded_one() {
             .and_then(|parsed| Query::new(&schema, text, None, &parsed, None).map_err(|e| e.to_string()));
         let row = match compiled {
             Ok(query) => {
-                let body = psio::graphql::service::request(&query);
+                let body = psio::graphql::service::request(&query).unwrap();
                 let reply = answer_with_mutation(&root, &mutation, &body, &Limits::default());
                 serde_json::json!({
                     "name": name, "text": text, "variables": variables,

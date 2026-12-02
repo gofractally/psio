@@ -311,7 +311,7 @@ pub fn derive(input: DeriveInput) -> syn::Result<TokenStream> {
             continue;
         }
         let field_cost = field_opts.cost.unwrap_or(1);
-        let cost = quote!(#g::FieldCost { cost: #field_cost, first: -1, last: -1 });
+        let cost = quote!(#g::FieldCost { cost: #field_cost, first: #g::exec::PageArg::NONE, last: #g::exec::PageArg::NONE });
         let field_name = field_opts.name.unwrap_or_else(|| camel(&ident.to_string()));
         // An id is a string in the response whatever the field holds: the
         // field's type, as the handlers see it, is `Id` of it.
@@ -633,7 +633,7 @@ pub fn object(args: TokenStream, mut block: ItemImpl) -> syn::Result<TokenStream
             text_parts.push(String::from("ID"));
         }
         let mut signature = quote!(<#out_ty as #g::Output>::WIRE);
-        let (mut first_arg, mut last_arg) = (-1i8, -1i8);
+        let (mut first_arg, mut last_arg) = (quote!(#g::exec::PageArg::NONE), quote!(#g::exec::PageArg::NONE));
         let method_cost = method_opts.cost.unwrap_or(1);
         for (index, input) in sig.inputs.iter().skip(1).enumerate() {
             let FnArg::Typed(typed) = input else { unreachable!() };
@@ -649,13 +649,12 @@ pub fn object(args: TokenStream, mut block: ItemImpl) -> syn::Result<TokenStream
             }
             let arg_name = camel(&pat.ident.to_string());
             let local = format_ident!("__arg{}", index);
-            // `first` / `last`: an integer that is this field's page size.
-            if matches!(type_text(ty).as_str(), "i32" | "u32" | "Option<i32>" | "Option<u32>") {
-                match arg_name.as_str() {
-                    "first" => first_arg = index as i8,
-                    "last" => last_arg = index as i8,
-                    _ => (),
-                }
+            // `first` / `last`: an integer (of any width, or an optional
+            // one) is this field's page size, read at its own width.
+            match arg_name.as_str() {
+                "first" => first_arg = quote!(#g::exec::PageArg::of::<#ty>(#index)),
+                "last" => last_arg = quote!(#g::exec::PageArg::of::<#ty>(#index)),
+                _ => (),
             }
             text_parts.push(arg_name.clone());
             text_parts.push(type_text(ty));
