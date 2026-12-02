@@ -24,11 +24,13 @@ from psio.pql import PqlCompileError, PqlError, PqlRequestError, parse_graphql
 
 from test_pql import RTOKENS_HANDLERS, corpus, load, rtokens_schema, schema as corpus_schema
 
-QUERIES = 22
-ANSWERED = 40
-NOT_SENT = 17
-NOT_PREPARED = 9
-REQUESTS = 24
+# The least the corpus holds (rows are added to it; none is taken away).
+QUERIES = 28
+ANSWERED = 51
+NOT_SENT = 20
+NOT_PREPARED = 12
+NOT_COMPILED = 8
+REQUESTS = 29
 
 
 def prepared_corpus() -> Any:
@@ -62,14 +64,24 @@ class PreparedCorpus(unittest.TestCase):
     def test_every_query_and_call_of_the_corpus(self) -> None:
         loaded = schema()
         recorded = prepared_corpus()
-        self.assertEqual(len(recorded["queries"]), QUERIES)
-        answered = not_sent = not_prepared = 0
+        self.assertGreaterEqual(len(recorded["queries"]), QUERIES)
+        answered = not_sent = not_prepared = not_compiled = 0
         for case in recorded["queries"]:
             name = case["name"]
             if case.get("prepares") is False:
-                with self.assertRaises(PqlCompileError, msg=name):
+                with self.assertRaises(PqlCompileError, msg=name) as refused:
                     pql.prepare(loaded, case["text"], case["bound"])
+                # In the words every client has for it.
+                self.assertEqual(refused.exception.message, case["message"], name)
                 not_prepared += 1
+                # Compiled for one request with these values, the text is refused as well, and for the
+                # same reason.
+                if "inline" in case:
+                    for variables in (case["inline"], json.loads(case["inline"])):
+                        with self.assertRaises(PqlCompileError, msg=name) as refused:
+                            pql.compile_query(loaded, case["text"], variables=variables)
+                        self.assertEqual(refused.exception.message, case["message"], name)
+                    not_compiled += 1
                 continue
             query = pql.prepare(loaded, case["text"], case["bound"])
             self.assertEqual(query.pql.hex(), case["query"], name)
@@ -84,7 +96,7 @@ class PreparedCorpus(unittest.TestCase):
             self.assertEqual(text, case["graphql"], name)
             again = pql.prepare(loaded, text)
             self.assertEqual((again.pql, again.signature, again.keys), (query.pql, query.signature, query.keys), name)
-            # (A default is the literal the text has: an enum's is written back as a string.)
+            # (A default is the literal the text has.)
             self.assertEqual([dataclasses.replace(p, default=None) for p in again.parameters],
                              [dataclasses.replace(p, default=None) for p in query.parameters], name)
             self.assertEqual([p.has_default for p in again.parameters], [p.has_default for p in query.parameters])
@@ -111,13 +123,15 @@ class PreparedCorpus(unittest.TestCase):
                 answer = bytes.fromhex(call["answer"])
                 self.assertEqual(pql.read_answer(loaded, query, answer), call["response"], what)
                 answered += 1
-        self.assertEqual((answered, not_sent, not_prepared), (ANSWERED, NOT_SENT, NOT_PREPARED))
+        for count, least in zip((answered, not_sent, not_prepared, not_compiled),
+                                (ANSWERED, NOT_SENT, NOT_PREPARED, NOT_COMPILED)):
+            self.assertGreaterEqual(count, least)
 
     def test_every_request_no_client_writes(self) -> None:
         loaded = schema()
         recorded = prepared_corpus()
         queries = {case["name"]: case for case in recorded["queries"]}
-        self.assertEqual(len(recorded["requests"]), REQUESTS)
+        self.assertGreaterEqual(len(recorded["requests"]), REQUESTS)
         for row in recorded["requests"]:
             case = queries[row["query"]]
             query = pql.prepare(loaded, case["text"], case["bound"])
@@ -341,6 +355,80 @@ class Requests(unittest.TestCase):
         self.refused(query, {"g": "x", "h": 1}, 'Variable "$g" has an invalid value: "x"')
         self.refused(query, {"g": 1.5, "h": 1}, 'Variable "$g" has an invalid value: 1.5')
 
+    def test_a_member_its_type_does_not_have_is_not_sent(self) -> None:
+        """An input object's members are the ones its type has: one that is not is refused, not dropped."""
+        argument = 'Argument "filter" of field "items" has a member "{}" that its type does not have.'
+        for text, variables, member in [
+            ("{ items(filter: {min: 1, tags: [], limit: 5}) { id } }", None, "limit"),
+            # The first one, in the order the value has them; names are compared exactly.
+            ("{ items(filter: {min: 1, Min: 2, tags: [], zzz: 1}) { id } }", None, "Min"),
+            ("query($f: Filter = {min: 1, tags: [], limit: 5}) { items(filter: $f) { id } }", None, "limit"),
+            ("query($f: Filter!) { items(filter: $f) { id } }", {"f": {"min": 1, "tags": [], "x": None}}, "x"),
+            # Through a variable inside the value.
+            ("query($c: Color) { items(filter: {min: 1, tags: [], colour: $c}) { id } }", {"c": "RED"}, "colour"),
+        ]:
+            with self.assertRaises(PqlCompileError, msg=text) as raised:
+                pql.compile_query(self.schema, text, variables=variables)
+            self.assertEqual(raised.exception.message, argument.format(member), text)
+            with self.assertRaises(PqlCompileError, msg=text) as raised:
+                pql.prepare(self.schema, text, variables)
+            self.assertEqual(raised.exception.message, argument.format(member), text)
+        query = pql.prepare(self.schema, "query($f: Filter!, $g: Filter) { items(filter: $f) { id } "
+                                         "filtered(filter: $g) }")
+        good = {"min": 1, "tags": []}
+        self.refused(query, {"f": {"min": 1, "tags": [], "limit": 5}},
+                     'Variable "$f" has a member "limit" that its type does not have.')
+        self.refused(query, {"f": good, "g": {"min": 1, "tags": [], "color": "RED", "Min": 2}},
+                     'Variable "$g" has a member "Min" that its type does not have.')
+        self.assertEqual(pql.prepared_request(self.schema, query, {"f": good, "g": good})[:8],
+                         query.signature.to_bytes(8, "little"))
+        # A value that is not an object is the encoder's to refuse, as before.
+        self.refused(query, {"f": [{"limit": 1}]}, 'Variable "$f" has an invalid value: [{"limit":1}]')
+
+    def test_a_request_needs_the_values_of_its_parameters(self) -> None:
+        query = pql.prepare(self.schema, "query($id: Int!) { item(id: $id) { id } }")
+        for asked in (query, dataclasses.replace(query, parameters=())):
+            with self.assertRaises(PqlRequestError) as raised:
+                asked.request
+            self.assertEqual(str(raised.exception), "the query has parameters: a request needs their values")
+        self.assertEqual(pql.NEEDS_VALUES, "the query has parameters: a request needs their values")
+        # A query without parameters has the request it always had, by either way of asking.
+        plain = pql.prepare(self.schema, "{ count }")
+        self.assertEqual(plain.request, plain.signature.to_bytes(8, "little") + plain.pql)
+        self.assertEqual(pql.prepared_request(self.schema, plain), plain.request)
+
+    def test_a_declared_type_is_checked_however_the_text_is_compiled(self) -> None:
+        """A variable given to an argument whole is held to its declaration whether its value is compiled in,
+        bound when the query is prepared, or each request's: the same text is refused in the same words."""
+        declared = 'Variable "$id" is declared "String" and argument "id" of field "item" takes "Int".'
+        nullable = ('Variable "$id" may be null and argument "id" of field "item" is required: declare it "Int!" '
+                    "or give it a default.")
+        for text, values, message in [
+            ("query($id: String!) { item(id: $id) { id } }", {"id": 3}, declared),
+            ("query($id: String = \"3\") { item(id: $id) { id } }", {}, declared),
+            ("query($id: Int) { item(id: $id) { id } }", {"id": 3}, nullable),
+            ("query($id: Int = null) { item(id: $id) { id } }", {"id": 3}, nullable),
+            ("query($v: [Int]!) { sum(values: $v) }", {"v": [1]},
+             'Variable "$v" is declared "[Int]" and argument "values" of field "sum" takes "[Int!]".'),
+        ]:
+            for compile_it in (lambda: pql.compile_query(self.schema, text, variables=values),
+                               lambda: pql.prepare(self.schema, text, values),
+                               lambda: pql.prepare(self.schema, text)):
+                with self.assertRaises(PqlCompileError, msg=text) as raised:
+                    compile_it()
+                self.assertEqual(raised.exception.message, message, text)
+        # What is declared as the argument is compiles as it did; a non-null variable may feed a nullable
+        # argument, and a nullable one a required argument when it has a default.
+        for text, values in [("query($id: Int!) { item(id: $id) { id } }", {"id": 3}),
+                             ("query($id: Int = 3) { item(id: $id) { id } }", {}),
+                             ("query($n: Int!) { page(first: $n) { nodes { id } } }", {"n": 3}),
+                             ("query($v: [Int!]!) { sum(values: $v) }", {"v": [1]})]:
+            self.assertEqual(pql.compile_query(self.schema, text, variables=values).pql[3], 0, text)
+        # A variable inside a list or an input object is part of a value, and not declared as the argument.
+        self.assertEqual(pql.compile_query(self.schema, "query($a: Int!) { sum(values: [$a, 2]) }",
+                                           variables={"a": 1}).pql,
+                         pql.compile_query(self.schema, "{ sum(values: [1, 2]) }").pql)
+
     def test_what_is_not_sent(self) -> None:
         query = pql.prepare(self.schema, 'query($s: String!, $id: Int = 1, $sep: String) { text(s: $s) '
                                          "item(id: $id) { id } join(words: [], sep: $sep) }")
@@ -414,12 +502,44 @@ class PreparedText(unittest.TestCase):
                          'mutation($p0: Int!, $p1: Int!, $p2: String = "anon") {\n  a: bump(by: $p0)\n'
                          "  rename(id: $p1, name: $p2)\n}")
         # Defaults of every kind are literals of the text.
-        text = ('query($f: Filter = {min: 2, tags: ["a", "b"], color: "RED"}, $v: [Int!] = [1, 2], $x: Float = 1.5, '
-                '$on: Boolean = true, $g: UInt64 = "18446744073709551615") {\n  items(filter: $f) {\n    id\n  }\n'
+        text = ('query($f: Filter = {min: 2, tags: ["a", "b"], color: RED}, $v: [Int!] = [1, 2], $x: Float = 1.5, '
+                '$on: Boolean = true, $g: UInt64 = 18446744073709551615) {\n  items(filter: $f) {\n    id\n  }\n'
                 "  sum(values: $v)\n  floats(x: $x, y: 2)\n  flag(on: $on)\n"
                 "  ints(a: 1, b: 1, c: 1, d: 1, e: 1, f: 1, g: $g, h: 1)\n}")
         defaults = pql.prepare(self.schema, text)
         self.assertEqual(pql.to_graphql(self.schema, defaults), text)
+
+    def test_every_kind_of_value_is_written_as_the_literal_graphql_has(self) -> None:
+        """An enum's value is its name and a wide integer an integer, wherever the type says so and nowhere
+        else; the text compiles to the same bytes."""
+        text = ('{\n  ints(a: 1, b: -2, c: 300, d: -300, e: 70000, f: -70000, g: 18446744073709551615, '
+                'h: -9223372036854775808)\n  color(c: GREEN)\n  opt(n: null, s: "RED", c: RED, on: false)\n'
+                '  join(words: ["GREEN", "18446744073709551615", "true"], sep: "RED")\n'
+                '  items(filter: {min: 1, tags: ["RED"], color: GREEN}) {\n    id\n  }\n'
+                "  filtered(filter: {min: 2, tags: [], color: null})\n}")
+        query = pql.compile_query(self.schema, text)
+        self.assertEqual(pql.to_graphql(self.schema, query), text)
+        # A string literal for an enum, or for a wide integer, is the same value and so the same bytes.
+        quoted = (text.replace("c: GREEN", 'c: "GREEN"').replace("c: RED", 'c: "RED"')
+                  .replace("color: GREEN", 'color: "GREEN"').replace("g: 18446744073709551615",
+                                                                     'g: "18446744073709551615"'))
+        self.assertNotEqual(quoted, text)
+        self.assertEqual(pql.compile_query(self.schema, quoted).pql, query.pql)
+        # A value with fields its type does not have cannot be written: the corpus has one, as a later
+        # version of `Filter` would write it, in a request's values.  Here it is in a query's heap.
+        row = next(r for r in prepared_corpus()["requests"]
+                   if r["name"] == "an input object with a member its type does not have")
+        case = next(c for c in prepared_corpus()["queries"] if c["name"] == row["query"])
+        body = bytes.fromhex(row["request"])
+        values = body[8 + len(bytes.fromhex(case["query"])):]
+        at = values[2] | values[3] << 8
+        later = values[at:at + 2 + (values[at] | values[at + 1] << 8)]
+        plain = pql.compile_query(self.schema, "{ filtered(filter: {min: 1, tags: []}) }")
+        units = plain.pql[8:8 + 2 * (plain.pql[4] | plain.pql[5] << 8)]
+        bad = plain.pql[:6] + len(later).to_bytes(2, "little") + units + later
+        with self.assertRaises(PqlError) as raised:
+            pql.to_graphql(self.schema, dataclasses.replace(plain, pql=bad))
+        self.assertEqual(str(raised.exception), "an argument value with fields its type does not have")
 
     def test_what_is_not_a_prepared_query_of_the_schema(self) -> None:
         query = pql.prepare(self.schema, "query($a: Int!, $b: Int = 5) { pair(a: $a, b: $b) }")
