@@ -527,27 +527,60 @@ namespace psio::graphql::pql
          return nullptr;
       }
 
-      // Whether every value of `type` has one size (then an argument value
-      // is in the heap as it is, else after a u16 byte count). The rule of
-      // the PSSZ codec's layout (pssz_ir.hpp), for a type whose metadata the
-      // codec has accepted. False (the return value): not a usable type.
-      inline bool fixed_layout(const ::psio::Schema& schema, const ::psio::AnyType& input, bool& fixed,
-                               std::size_t depth = 0)
+      // What a walk of a type found for the types beneath it, kept for the
+      // walk: a schema may refer to one type from many places (a type twelve
+      // names deep that names the next four times is sixteen million nodes
+      // when every reference is walked), and each is asked about once.
+      // `height`: how many nodes deep the walk went beneath the type. A walk
+      // refuses a node past kMaxValidationDepth, so what was found for a type
+      // near the top is not an answer for the same type met too far down.
+      // Only what a walk found is kept: a refusal ends the whole walk.
+      template <typename T>
+      struct walk_memo
+      {
+         struct entry
+         {
+            T           value;
+            std::size_t height;
+         };
+         std::unordered_map<const ::psio::AnyType*, entry> known;
+      };
+
+      inline bool fixed_layout_in(const ::psio::Schema& schema, const ::psio::AnyType& input, bool& fixed,
+                                  std::size_t depth, walk_memo<bool>& memo, std::size_t& height)
       {
          namespace st = ::psio::schema_types;
          namespace pd = ::psio::pssz_ir::detail;
          fixed        = false;
+         height       = 0;
          if (depth > ::psio::kMaxValidationDepth)
             return false;
          const ::psio::AnyType* type = wire(schema, input);
          if (!type)
             return false;
+         if (const auto found = memo.known.find(type); found != memo.known.end())
+         {
+            if (depth + found->second.height > ::psio::kMaxValidationDepth)
+               return false;
+            fixed  = found->second.value;
+            height = found->second.height;
+            return true;
+         }
+         // The node beneath this one, one deeper
+         auto beneath = [&](const ::psio::AnyType& child, bool& out)
+         {
+            std::size_t below = 0;
+            if (!fixed_layout_in(schema, child, out, depth + 1, memo, below))
+               return false;
+            height = std::max(height, below + 1);
+            return true;
+         };
          auto record = [&](const std::vector<st::Member>& members)
          {
             for (const auto& member : members)
             {
                bool child = false;
-               if (!member.type.get() || !fixed_layout(schema, *member.type, child, depth + 1))
+               if (!member.type.get() || !beneath(*member.type, child))
                   return false;
                if (!child)
                {
@@ -558,29 +591,36 @@ namespace psio::graphql::pql
             fixed = true;
             return true;
          };
+         bool ok = true;
          if (std::holds_alternative<st::Int>(type->value) || std::holds_alternative<st::Float>(type->value))
-         {
             fixed = true;
-            return true;
-         }
-         if (const auto* array = std::get_if<st::Array>(&type->value))
-            return array->type.get() && fixed_layout(schema, *array->type, fixed, depth + 1);
-         if (const auto* fields = std::get_if<st::Struct>(&type->value))
-            return record(fields->members);
-         if (const auto* object = std::get_if<st::Object>(&type->value))
-            return pd::dwnc(object->attributes) ? record(object->members) : true;
-         if (const auto* custom = std::get_if<st::Custom>(&type->value))
+         else if (const auto* array = std::get_if<st::Array>(&type->value))
+            ok = array->type.get() && beneath(*array->type, fixed);
+         else if (const auto* fields = std::get_if<st::Struct>(&type->value))
+            ok = record(fields->members);
+         else if (const auto* object = std::get_if<st::Object>(&type->value))
+            ok = pd::dwnc(object->attributes) ? record(object->members) : true;
+         else if (const auto* custom = std::get_if<st::Custom>(&type->value))
          {
             if (custom->id == "bool" || custom->id == "char" || custom->id == "bitvector")
-            {
                fixed = true;
-               return true;
-            }
-            if (pd::byte_adapter_id(custom->id))
-               return custom->type.get() && fixed_layout(schema, *custom->type, fixed, depth + 1);
-            return true;
+            else if (pd::byte_adapter_id(custom->id))
+               ok = custom->type.get() && beneath(*custom->type, fixed);
          }
-         return true;
+         if (ok)
+            memo.known[type] = {fixed, height};
+         return ok;
+      }
+
+      // Whether every value of `type` has one size (then an argument value
+      // is in the heap as it is, else after a u16 byte count). The rule of
+      // the PSSZ codec's layout (pssz_ir.hpp), for a type whose metadata the
+      // codec has accepted. False (the return value): not a usable type.
+      inline bool fixed_layout(const ::psio::Schema& schema, const ::psio::AnyType& input, bool& fixed)
+      {
+         walk_memo<bool> memo;
+         std::size_t     height = 0;
+         return fixed_layout_in(schema, input, fixed, 0, memo, height);
       }
 
       // ── The compiler ───────────────────────────────────────────────────
@@ -2605,78 +2645,105 @@ namespace psio::graphql::pql
          return std::all_of(text.begin(), text.end(), [](char c) { return ::psio::graphql::detail::name_char(c); });
       }
 
-      // The encoded size of a type fixed_layout() found fixed. False: not
-      // a type this client can size.
-      inline bool fixed_size(const ::psio::Schema& schema, const ::psio::AnyType& input, std::size_t& size,
-                             std::size_t depth = 0)
+      inline bool fixed_size_in(const ::psio::Schema& schema, const ::psio::AnyType& input, std::size_t& size,
+                                std::size_t depth, walk_memo<std::size_t>& memo, std::size_t& height)
       {
          namespace st = ::psio::schema_types;
          namespace pd = ::psio::pssz_ir::detail;
          size         = 0;
+         height       = 0;
          if (depth > ::psio::kMaxValidationDepth)
             return false;
          const ::psio::AnyType* type = wire(schema, input);
          if (!type)
             return false;
+         if (const auto found = memo.known.find(type); found != memo.known.end())
+         {
+            if (depth + found->second.height > ::psio::kMaxValidationDepth)
+               return false;
+            size   = found->second.value;
+            height = found->second.height;
+            return true;
+         }
+         auto beneath = [&](const ::psio::AnyType& child, std::size_t& out)
+         {
+            std::size_t below = 0;
+            if (!fixed_size_in(schema, child, out, depth + 1, memo, below))
+               return false;
+            height = std::max(height, below + 1);
+            return true;
+         };
          auto record = [&](const std::vector<st::Member>& members)
          {
             std::size_t total = 0;
             for (const auto& member : members)
             {
                std::size_t child = 0;
-               if (!member.type.get() || !fixed_size(schema, *member.type, child, depth + 1) ||
-                   child > 0xFFFF - total)
+               if (!member.type.get() || !beneath(*member.type, child) || child > 0xFFFF - total)
                   return false;
                total += child;
             }
             size = total;
             return true;
          };
+         bool ok = false;
          if (const auto* integer = std::get_if<st::Int>(&type->value))
          {
             size = integer->bits / 8;
-            return integer->bits >= 8 && integer->bits % 8 == 0;
+            ok   = integer->bits >= 8 && integer->bits % 8 == 0;
          }
-         if (const auto* real = std::get_if<st::Float>(&type->value))
+         else if (const auto* real = std::get_if<st::Float>(&type->value))
          {
             size = real->exp == 8 ? 4 : 8;
-            return true;
+            ok   = true;
          }
-         if (const auto* array = std::get_if<st::Array>(&type->value))
+         else if (const auto* array = std::get_if<st::Array>(&type->value))
          {
             std::size_t element = 0;
-            if (!array->type.get() || !fixed_size(schema, *array->type, element, depth + 1))
-               return false;
             // An argument value is in a heap of at most 64 KiB.
-            if (element && array->len > 0xFFFF / element)
-               return false;
-            size = element * static_cast<std::size_t>(array->len);
-            return true;
+            if (array->type.get() && beneath(*array->type, element) &&
+                !(element && array->len > 0xFFFF / element))
+            {
+               size = element * static_cast<std::size_t>(array->len);
+               ok   = true;
+            }
          }
-         if (const auto* fields = std::get_if<st::Struct>(&type->value))
-            return record(fields->members);
-         if (const auto* object = std::get_if<st::Object>(&type->value))
-            return pd::dwnc(object->attributes) && record(object->members);
-         if (const auto* custom = std::get_if<st::Custom>(&type->value))
+         else if (const auto* fields = std::get_if<st::Struct>(&type->value))
+            ok = record(fields->members);
+         else if (const auto* object = std::get_if<st::Object>(&type->value))
+            ok = pd::dwnc(object->attributes) && record(object->members);
+         else if (const auto* custom = std::get_if<st::Custom>(&type->value))
          {
             if (custom->id == "bool" || custom->id == "char")
             {
                size = 1;
-               return true;
+               ok   = true;
             }
-            if (custom->id == "bitvector")
+            else if (custom->id == "bitvector")
             {
                const ::psio::AnyType* bits = custom->type.get() ? custom->type->resolve(schema) : nullptr;
                const auto*            array = bits ? std::get_if<st::Array>(&bits->value) : nullptr;
-               if (!array || array->len > 8 * 0xFFFFull)
-                  return false;
-               size = static_cast<std::size_t>((array->len + 7) / 8);
-               return true;
+               if (array && array->len <= 8 * 0xFFFFull)
+               {
+                  size = static_cast<std::size_t>((array->len + 7) / 8);
+                  ok   = true;
+               }
             }
-            if (pd::byte_adapter_id(custom->id))
-               return custom->type.get() && fixed_size(schema, *custom->type, size, depth + 1);
+            else if (pd::byte_adapter_id(custom->id))
+               ok = custom->type.get() && beneath(*custom->type, size);
          }
-         return false;
+         if (ok)
+            memo.known[type] = {size, height};
+         return ok;
+      }
+
+      // The encoded size of a type fixed_layout() found fixed. False: not
+      // a type this client can size.
+      inline bool fixed_size(const ::psio::Schema& schema, const ::psio::AnyType& input, std::size_t& size)
+      {
+         walk_memo<std::size_t> memo;
+         std::size_t            height = 0;
+         return fixed_size_in(schema, input, size, 0, memo, height);
       }
 
       // A field's type as GraphQL writes it: non-null unless it is an

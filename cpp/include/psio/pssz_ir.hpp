@@ -73,6 +73,7 @@
 #include <string_view>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -484,6 +485,20 @@ template <std::size_t W> class Codec
       std::size_t width;
    };
    mutable std::vector<KnownWidth> widths;
+   // What the walks below found for a type, kept for the life of the codec.
+   // A schema names a type once and may refer to it from many places: a type
+   // twelve names deep, each naming the next four times, is fifty lines of
+   // schema and sixteen million nodes when every reference is walked. A walk
+   // asks about each resolved type once.
+   //
+   // The answer for a type does not depend on how the walk came to it. A
+   // walk cuts a reference to a type it is already inside of (a cycle), and
+   // that makes every type on the cycle unbounded, or not a fixed payload,
+   // from wherever the walk entered it: each of them is walked into again
+   // before the cycle closes. A type that is on no cycle is cut nowhere.
+   mutable std::unordered_map<const schema_types::AnyType *, bool> fixed_payloads;
+   // (per `reserve_cap`; only for a node no member lengthBound reaches)
+   mutable std::unordered_map<const schema_types::AnyType *, Bound> bounds[2];
    // The cap in effect at the value being read or written (automatic
    // profile): the explicit maxDynamicData of the nearest enclosing record
    // when there is one and it has a cap, none otherwise (the record has no
@@ -522,8 +537,20 @@ template <std::size_t W> class Codec
       std::size_t next;                                  // the member to lay out next
       Layout total;                                      // the record so far
       std::size_t n;                                     // the depth of the node
+      std::size_t deepest;                               // of the nodes beneath it so far
+      const void *key;                                   // what its layout is kept under
    };
    mutable std::vector<LayoutFrame> layout_frames;
+   // The layout of a fixed-layout record (by its members) or of an array,
+   // found before, and how many nodes deep the walk went beneath it: a walk
+   // refuses a node past kMaxValidationDepth, so a layout found near the top
+   // of a type is not one for the same type met further down.
+   struct KnownLayout
+   {
+      Layout layout;
+      std::size_t height;
+   };
+   mutable std::unordered_map<const void *, KnownLayout> layouts;
 
    // Restores `path` (the types a walk is inside of) to the length it had,
    // however the walk is left.
@@ -625,7 +652,9 @@ template <std::size_t W> class Codec
             PSIO_PSSZ_IR_TRY(resolve(*at, type));
             at = nullptr;
             result = false;
-            if (std::find(active.begin(), active.end(), type) == active.end())
+            if (auto known = fixed_payloads.find(type); known != fixed_payloads.end())
+               result = known->second;
+            else if (std::find(active.begin(), active.end(), type) == active.end())
             {
                // `below`: the node is what that one is.
                const schema_types::AnyType *below = nullptr;
@@ -693,6 +722,7 @@ template <std::size_t W> class Codec
                }
                result = frame.all;
             }
+            fixed_payloads[active.back()] = result;
             frames.pop_back();
             active.pop_back();
          }
@@ -729,6 +759,9 @@ template <std::size_t W> class Codec
          Bound total = 0;          // record / tuple: the sum; variant: the widest
          // The resolved type of the child being bounded.
          const schema_types::AnyType *child = nullptr;
+         // Where the node's bound is kept when it is known (`bounds`): no
+         // member lengthBound reached the node, so the bound is the type's.
+         std::unordered_map<const schema_types::AnyType *, Bound> *keep = nullptr;
       };
       std::vector<Frame> frames;
       PathFloor floor{active, active.size()};
@@ -767,6 +800,14 @@ template <std::size_t W> class Codec
                   done = true;
                }
             }
+            // The bound of the type itself, found before.
+            auto *const keep = reaching ? nullptr : &bounds[reserve ? 1 : 0];
+            if (!done && keep)
+               if (auto known = keep->find(type); known != keep->end())
+               {
+                  result = known->second;
+                  done = true;
+               }
             if (!done)
             {
                // The node either has its bound now (`result`), or waits for
@@ -904,6 +945,7 @@ template <std::size_t W> class Codec
                    type->value));
                if (wait)
                {
+                  wait->keep = keep;
                   active.push_back(type);
                   frames.push_back(*wait);
                   reserve = true;
@@ -994,6 +1036,8 @@ template <std::size_t W> class Codec
             }
             if (at)
                break;
+            if (frame.keep)
+               (*frame.keep)[active.back()] = result;
             frames.pop_back();
             active.pop_back();
          }
@@ -1522,14 +1566,43 @@ template <std::size_t W> class Codec
          ~Floor() { frames.erase(frames.begin() + static_cast<std::ptrdiff_t>(size), frames.end()); }
       } floor{frames, frames.size()};
       const schema_types::AnyType *at = start;
+      // The node at depth `n` is beneath the frame on top, if the walk has one.
+      auto reached = [&](std::size_t depth_reached)
+      {
+         if (frames.size() > floor.size && frames.back().deepest < depth_reached)
+            frames.back().deepest = depth_reached;
+      };
+      // A layout found before, for a node at depth `at_depth`: the walk it
+      // stands for would have gone `height` nodes deeper.
+      auto known = [&](const void *key, std::size_t at_depth, Layout &layout,
+                       bool &found) -> codec_status
+      {
+         found = false;
+         auto it = layouts.find(key);
+         if (it == layouts.end())
+            return codec_ok();
+         if (it->second.height)
+            PSIO_PSSZ_IR_TRY(depth(at_depth + it->second.height));
+         reached(at_depth + it->second.height);
+         layout = it->second.layout;
+         found = true;
+         return codec_ok();
+      };
       if (record)
-         frames.push_back({record, nullptr, 0, {true, 0, false}, n});
+      {
+         bool found;
+         PSIO_PSSZ_IR_TRY(known(record, n, out, found));
+         if (found)
+            return codec_ok();
+         frames.push_back({record, nullptr, 0, {true, 0, false}, n, n, record});
+      }
       Layout result;
       while (true)
       {
          if (at)
          {
             PSIO_PSSZ_IR_TRY(depth(n));
+            reached(n);
             const schema_types::AnyType *type;
             PSIO_PSSZ_IR_TRY(resolve(*at, type));
             at = nullptr;
@@ -1555,21 +1628,34 @@ template <std::size_t W> class Codec
                    }
                    else if constexpr (std::is_same_v<T, schema_types::Array>)
                    {
+                      bool found;
+                      PSIO_PSSZ_IR_TRY(known(&t, n, result, found));
+                      if (found)
+                         return codec_ok();
                       // The element's layout, `len` times (below).
                       PSIO_PSSZ_IR_TRY(inner(t.type, at));
-                      frames.push_back({nullptr, &t, 0, {}, n});
+                      frames.push_back({nullptr, &t, 0, {}, n, n, &t});
                       ++n;
                       return codec_ok();
                    }
                    else if constexpr (std::is_same_v<T, schema_types::Struct>)
                    {
-                      frames.push_back({&t.members, nullptr, 0, {true, 0, false}, n});
+                      bool found;
+                      PSIO_PSSZ_IR_TRY(known(&t.members, n, result, found));
+                      if (!found)
+                         frames.push_back({&t.members, nullptr, 0, {true, 0, false}, n, n, &t.members});
                       return codec_ok();
                    }
                    else if constexpr (std::is_same_v<T, schema_types::Object>)
                    {
                       if (dwnc(t.attributes))
-                         frames.push_back({&t.members, nullptr, 0, {true, 0, false}, n});
+                      {
+                         bool found;
+                         PSIO_PSSZ_IR_TRY(known(&t.members, n, result, found));
+                         if (!found)
+                            frames.push_back(
+                                {&t.members, nullptr, 0, {true, 0, false}, n, n, &t.members});
+                      }
                       return codec_ok();
                    }
                    else if constexpr (std::is_same_v<T, schema_types::Tuple> ||
@@ -1661,7 +1747,10 @@ template <std::size_t W> class Codec
                   frame.total.size = 0;
                result = frame.total;
             }
+            const std::size_t deepest = frame.deepest;
+            layouts[frame.key] = {result, deepest - frame.n};
             frames.pop_back();
+            reached(deepest);
          }
       }
    }
