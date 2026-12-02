@@ -175,6 +175,10 @@ export {
   loadSchema,
   compileQuery,
   compileDocument,
+  prepareQuery,
+  prepareDocument,
+  preparedRequest,
+  preparedValues,
   readAnswer,
   deriveResponseType,
   requestError,
@@ -189,6 +193,7 @@ export {
   PqlSchemaError,
   PqlCompileError,
   PqlAnswerError,
+  PqlRequestError,
   type PqlSchemaValue,
   type PqlObjectType,
   type PqlUnionType,
@@ -198,6 +203,8 @@ export {
   type PqlQuery,
   type PqlVariables,
   type PqlCompileOptions,
+  type PqlPrepareOptions,
+  type PqlParameter,
   type PqlReadOptions,
   type PqlPost,
   type PqlTransport,
@@ -211,3 +218,21 @@ export { isIntrospection, introspect } from './pql-introspection.js';
 
 // A schema as SDL, and a compiled query back as GraphQL text.
 export { toSdl, toGraphql, PqlTextError } from './pql-text.js';
+
+// A query prepared ahead of time. The build-time half (it compiles): a schema
+// and a text to a JSON artifact, and TypeScript types for it.
+export { prepareArtifact, queryArtifact, artifactTypes, type PqlArtifactTypesOptions } from './pql-artifact.js';
+
+// The run-time half: requests from, and answers read with, an artifact. It
+// imports neither the GraphQL parser nor the compiler (also `psio/pql-prepared`).
+export {
+  loadPrepared,
+  PqlPrepared,
+  PqlArtifactError,
+  PQL_ARTIFACT_FORMAT,
+  PQL_ARTIFACT_VERSION,
+  type PqlArtifact,
+  type PqlArtifactParameter,
+  type PqlPreparedOptions,
+  type PqlResponse,
+} from './pql-prepared.js';
