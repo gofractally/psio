@@ -34,12 +34,17 @@
 //! Every read is bounds-checked: malformed bytes are an error, never a panic.
 
 use super::json::{CustomHandlers, SchemaJsonError};
-use super::{auto_width, can_be_empty, dwnc, failure, layout_of, validate_with, NestedBytes, Options};
+use super::{auto_width, can_be_empty, dwnc, failure, layout_of, validate_with, NestedBytes, Options, ReadLimits};
 use crate::json::{JsonFormat, JsonText, Writer};
 use crate::pssz::PsszResult;
 use crate::pssz_schema_ir::{wire_custom_id, AnyType, AnyValue, Member, Schema};
 
 const MAX_DEPTH: usize = 64;
+/// The most nodes a type may expand to and still be prepared (the C++
+/// transcoder's `max_nodes`). A schema names a type once and may refer to it
+/// from many places, so a few kilobytes of schema can be millions of nodes
+/// expanded; such a type is given to `pssz_to_json` whole.
+const MAX_NODES: usize = 1 << 16;
 
 type ToText = dyn Fn(&[u8]) -> PsszResult<String> + Send + Sync;
 type Check = super::json::Check;
@@ -253,14 +258,22 @@ impl<'a> Builder<'a> {
 }
 
 /// The deepest nesting of a value of `ty`; `None` when the type is recursive
-/// (or names a type the schema does not have).
-fn static_depth<'a>(schema: &'a Schema, ty: &'a AnyType, active: &mut Vec<&'a str>, depth: usize) -> Option<usize> {
-    if depth > MAX_DEPTH {
+/// (or names a type the schema does not have), or expands to more than
+/// `MAX_NODES` nodes (`steps` counts them).
+fn static_depth<'a>(
+    schema: &'a Schema,
+    ty: &'a AnyType,
+    active: &mut Vec<&'a str>,
+    depth: usize,
+    steps: &mut usize,
+) -> Option<usize> {
+    *steps += 1;
+    if depth > MAX_DEPTH || *steps > MAX_NODES {
         return None;
     }
     let mut deepest = depth;
     let mut child = |ty: &'a AnyType, active: &mut Vec<&'a str>| -> Option<()> {
-        deepest = deepest.max(static_depth(schema, ty, active, depth + 1)?);
+        deepest = deepest.max(static_depth(schema, ty, active, depth + 1, steps)?);
         Some(())
     };
     match &ty.value {
@@ -269,7 +282,8 @@ fn static_depth<'a>(schema: &'a Schema, ty: &'a AnyType, active: &mut Vec<&'a st
                 return None;
             }
             active.push(&t.r#type);
-            let inner = schema.get(&t.r#type).and_then(|inner| static_depth(schema, inner, active, depth));
+            let inner =
+                schema.get(&t.r#type).and_then(|inner| static_depth(schema, inner, active, depth, steps));
             active.pop();
             return inner;
         }
@@ -353,7 +367,7 @@ impl<'a> JsonTranscoder<'a> {
         // A deferred node starts that count again, so a type that can nest
         // near the limit (a recursive type, through a box) is deferred whole:
         // then the limit is the other function's, exactly.
-        let root = match static_depth(schema, root, &mut Vec::new(), 0) {
+        let root = match static_depth(schema, root, &mut Vec::new(), 0, &mut 0) {
             Some(depth) if depth <= MAX_DEPTH / 2 => builder.node(root, 0)?,
             _ => builder.defer(root),
         };
@@ -376,9 +390,21 @@ impl<'a> JsonTranscoder<'a> {
     /// Appends the JSON text of the value `bytes` to `out`. On an error `out`
     /// is returned to its length on entry.
     pub fn transcode(&self, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), SchemaJsonError> {
+        self.transcode_within(bytes, out, &ReadLimits::default())
+    }
+
+    /// [`JsonTranscoder::transcode`], reading under `limits` (counted down
+    /// here: one budget for the value, and for whatever else the caller
+    /// reads with the same `limits`).
+    pub fn transcode_within(
+        &self,
+        bytes: &[u8],
+        out: &mut Vec<u8>,
+        limits: &ReadLimits,
+    ) -> Result<(), SchemaJsonError> {
         let start = out.len();
         let mut writer = Writer::appending(std::mem::take(out), self.ijson);
-        let result = self.write(&self.root, bytes, &mut writer, 0);
+        let result = self.write(&self.root, bytes, &mut writer, 0, limits);
         *out = writer.into_bytes();
         if result.is_err() {
             out.truncate(start);
@@ -393,7 +419,14 @@ impl<'a> JsonTranscoder<'a> {
         String::from_utf8(out).map_err(|_| malformed("json: string is not valid UTF-8"))
     }
 
-    fn write(&self, node: &Node<'a>, bytes: &[u8], w: &mut Writer, depth: usize) -> Result<(), SchemaJsonError> {
+    fn write(
+        &self,
+        node: &Node<'a>,
+        bytes: &[u8],
+        w: &mut Writer,
+        depth: usize,
+        limits: &ReadLimits,
+    ) -> Result<(), SchemaJsonError> {
         if depth > MAX_DEPTH {
             return Err(malformed("json: max depth exceeded"));
         }
@@ -434,7 +467,7 @@ impl<'a> JsonTranscoder<'a> {
                 let bits = u64::from_le_bytes(wide);
                 match members.iter().find(|(value, _)| *value == bits) {
                     Some((_, name)) => w.string(name.as_bytes())?,
-                    None => return self.write(&Node::Int { size: *size, signed: *signed }, bytes, w, depth),
+                    None => return self.write(&Node::Int { size: *size, signed: *signed }, bytes, w, depth, limits),
                 }
             }
             Node::Text => w.string(bytes)?,
@@ -443,7 +476,7 @@ impl<'a> JsonTranscoder<'a> {
                     return Err(malformed("pssz transcode: a custom value of the wrong size"));
                 }
                 if let Some(wire) = wire {
-                    let options = Options { handlers: self.handlers, nested: NestedBytes::Typed };
+                    let options = Options { handlers: self.handlers, nested: NestedBytes::Typed, limits: Some(limits) };
                     if validate_with(self.schema, wire, bytes, options)? {
                         return Err(malformed("pssz transcode: a record with fields its type does not list"));
                     }
@@ -457,9 +490,9 @@ impl<'a> JsonTranscoder<'a> {
             }
             Node::Option { selector, inner } => match (*selector, bytes) {
                 (true, [0]) | (false, []) => w.raw("null"),
-                (true, [1, rest @ ..]) => self.write(inner, rest, w, depth + 1)?,
+                (true, [1, rest @ ..]) => self.write(inner, rest, w, depth + 1, limits)?,
                 (true, _) => return Err(malformed("pssz transcode: an optional selector that is not 0 or 1")),
-                (false, _) => self.write(inner, bytes, w, depth + 1)?,
+                (false, _) => self.write(inner, bytes, w, depth + 1, limits)?,
             },
             Node::List { element, fixed: Some(size), .. } => {
                 if bytes.len() % *size != 0 {
@@ -470,7 +503,7 @@ impl<'a> JsonTranscoder<'a> {
                     if i > 0 {
                         w.raw(",");
                     }
-                    self.write(element, item, w, depth + 1)?;
+                    self.write(element, item, w, depth + 1, limits)?;
                 }
                 w.raw("]");
             }
@@ -491,7 +524,7 @@ impl<'a> JsonTranscoder<'a> {
                         if i > 0 {
                             w.raw(",");
                         }
-                        self.write(element, &bytes[start..end], w, depth + 1)?;
+                        self.write(element, &bytes[start..end], w, depth + 1, limits)?;
                         start = end;
                     }
                 }
@@ -533,7 +566,7 @@ impl<'a> JsonTranscoder<'a> {
                     }
                     match field.fixed {
                         Some(size) => {
-                            self.write(&field.node, &body[field.at..field.at + size], w, depth + 1)?;
+                            self.write(&field.node, &body[field.at..field.at + size], w, depth + 1, limits)?;
                             last_absent = false;
                         }
                         None => {
@@ -548,7 +581,7 @@ impl<'a> JsonTranscoder<'a> {
                             let payload = &body[start..end];
                             last_absent = field.optional
                                 && if field.selector { payload == [0] } else { payload.is_empty() };
-                            self.write(&field.node, payload, w, depth + 1)?;
+                            self.write(&field.node, payload, w, depth + 1, limits)?;
                             heap = end;
                         }
                     }
@@ -563,16 +596,15 @@ impl<'a> JsonTranscoder<'a> {
             }
             Node::Untagged { members } => match bytes.split_first() {
                 Some((selector, payload)) if usize::from(*selector) < members.len() => {
-                    self.write(&members[usize::from(*selector)], payload, w, depth + 1)?
+                    self.write(&members[usize::from(*selector)], payload, w, depth + 1, limits)?
                 }
                 _ => return Err(malformed("pssz transcode: a variant selector out of range")),
             },
             Node::Deferred(ty) => {
-                let text = match (self.ijson, self.handlers) {
-                    (true, Some(h)) => super::json::pssz_to_json_with::<crate::IJson>(self.schema, ty, bytes, h),
-                    (true, None) => super::json::pssz_to_json::<crate::IJson>(self.schema, ty, bytes),
-                    (false, Some(h)) => super::json::pssz_to_json_with::<crate::Json>(self.schema, ty, bytes, h),
-                    (false, None) => super::json::pssz_to_json::<crate::Json>(self.schema, ty, bytes),
+                let text = if self.ijson {
+                    super::json::pssz_to_json_within::<crate::IJson>(self.schema, ty, bytes, self.handlers, limits)
+                } else {
+                    super::json::pssz_to_json_within::<crate::Json>(self.schema, ty, bytes, self.handlers, limits)
                 }?;
                 if text.1 {
                     return Err(malformed("pssz transcode: a record with fields its type does not list"));

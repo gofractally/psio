@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
 from . import ir as _ir
-from ._core import WIRE_CUSTOM_IDS
+from ._core import WIRE_CUSTOM_IDS, ReadLimits
 from .errors import PsioError
 from .graphql_parser import (
     Directive, Document, Field as AstField, FragmentSpread, GraphqlParseError, InlineFragment, Operation, Pos,
@@ -288,9 +288,17 @@ class PqlSchema:
         """Every index the compiler follows is in range (the reference indexes unchecked)."""
         n_objects, n_unions = len(self.objects), len(self.unions)
 
+        # (The counts are the ones a query can address, as the Rust and C++ clients check them: 12 bits
+        # of slot, 5 of argument index, 8 of union member, 64 levels of option and list.)
+        count = "pql schema: a count is more than a query can address"
+
         def composite(ty: FieldType) -> None:
+            depth = 0
             while ty.kind in ("option", "list"):
                 assert ty.inner is not None
+                if depth >= 64:
+                    raise PqlSchemaError(count)
+                depth += 1
                 ty = ty.inner
             if ty.kind == "object" and not ty.index < n_objects:    # type: ignore[operator]
                 raise PqlSchemaError("pql schema: a field refers to an object type that is not there")
@@ -301,11 +309,17 @@ class PqlSchema:
         if any(not root < n_objects for root in roots):
             raise PqlSchemaError("pql schema: a root is not an object type of the schema")
         for u in self.unions:
+            if len(u.members) > 255:
+                raise PqlSchemaError(count)
             if any(not m < n_objects for m in u.members):
                 raise PqlSchemaError("pql schema: a union member is not an object type of the schema")
         for o in self.objects:
+            if len(o.slots) > 0x0FFF:
+                raise PqlSchemaError(count)
             for f in o.slots:
                 if f is not None:
+                    if len(f.args) > 32:
+                        raise PqlSchemaError(count)
                     composite(f.ty)
 
     def to_bytes(self) -> bytes:
@@ -1468,7 +1482,7 @@ def _reader_of(schema: PqlSchema, query: PqlQuery, handlers: Optional[Mapping[st
 
 
 def read_answer(schema: PqlSchema, query: PqlQuery, answer: Any, *, handlers: Optional[Mapping[str, Any]] = None,
-                plain: bool = False) -> str:
+                plain: bool = False, limits: Optional[ReadLimits] = None) -> str:
     """The GraphQL response, as JSON text, for what a service answered (Rust ``Query::response_json_as``).
 
     ``{"data":...}``, with ``"errors":[{"message","locations","path"}]`` when
@@ -1477,7 +1491,12 @@ def read_answer(schema: PqlSchema, query: PqlQuery, answer: Any, *, handlers: Op
     Members are in query order.  A 64-bit integer beyond 2^53 - 1 is a string
     (I-JSON), unless ``plain``: then every integer is a number.
 
-    Raises :class:`PqlAnswerError` for an answer that cannot be read.
+    ``limits``: what reading the answer may do (``psio.ReadLimits``, counted down in the object given).
+    An answer and the schema it is read with come from a service the caller does not control, so the
+    default limits are on; ``ReadLimits.none()`` for a service that is the caller's own.
+
+    Raises :class:`PqlAnswerError` for an answer that cannot be read; its ``__cause__`` is a
+    ``psio.ReadLimitError`` when the answer was refused under the limits.
     """
     if not isinstance(answer, (bytes, bytearray, memoryview)):
         raise PqlAnswerError(_MALFORMED_ANSWER)
@@ -1507,7 +1526,7 @@ def read_answer(schema: PqlSchema, query: PqlQuery, answer: Any, *, handlers: Op
             # null.  (A record is never empty: it has its header.)
             out = ['{"data":', "null"]
         else:
-            out = ['{"data":', _reader_of(schema, query, handlers, bool(plain)).to_json(data)]
+            out = ['{"data":', _reader_of(schema, query, handlers, bool(plain)).to_json(data, limits=limits)]
     except PqlError:
         raise
     except PsioError as e:
@@ -2217,6 +2236,7 @@ class _TextWriter:
         self.types = _schema_types(schema)
         self.units = units
         self.count = len(units) // 2
+        self.limits = ReadLimits()
         self.heap = heap
         self.keys = keys
         self.key = 0
@@ -2445,7 +2465,8 @@ class _TextWriter:
             raise PqlError(outside)
         try:
             # Fields the schema does not know cannot be written as text: they are refused.
-            json = codec.pssz_to_json(heap[offset:offset + size], "ijson", reject_unknown=True)
+            # (One budget for the argument values of the query.)
+            json = codec.pssz_to_json(heap[offset:offset + size], "ijson", reject_unknown=True, limits=self.limits)
         except PsioError as e:
             raise PqlError(f"an argument value that is not valid: {e}") from e
         _graphql_value(json, self.out)

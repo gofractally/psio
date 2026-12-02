@@ -108,6 +108,15 @@ namespace psio::graphql::pql
       // Every 64-bit integer a JSON number (psio::json) instead of the
       // I-JSON rule (a string beyond 2^53 - 1).
       bool plain = false;
+      // What reading the answer may do (pssz_ir::read_limits), counted down
+      // in the object pointed to: one object given to several read_answer
+      // calls is one budget for all of them. Null: the defaults, for this
+      // answer alone. An answer and the schema it is read with come from a
+      // service the caller does not control, so there is no way to leave
+      // the limits out by accident; point to `read_limits::none()` for a
+      // service that is the caller's own. An answer refused under them is
+      // an error whose text is pssz_ir::read_limit_message.
+      ::psio::pssz_ir::read_limits* limits = nullptr;
    };
 
    namespace client_detail
@@ -357,7 +366,19 @@ namespace psio::graphql::pql
          kind        k    = kind::null;
          bool        flag = false;
          std::string text{};  // a variable's name, a number's characters, a string, an enum value
-         std::vector<std::pair<std::string, value>> items{};  // list elements (no names), object members
+         // List elements (no names), object members. The element is a type
+         // of its own, defined below: a std::pair of a type that is not yet
+         // complete cannot be the element of a member vector under
+         // libstdc++ (Clang on Linux), though libc++ and GCC accept it.
+         struct entry;
+         std::vector<entry> items;
+      };
+      struct value::entry
+      {
+         std::string first{};
+         value       second{};
+         entry() = default;
+         entry(std::string name, value held) : first(std::move(name)), second(std::move(held)) {}
       };
 
       using variables_map = std::map<std::string, value, std::less<>>;
@@ -556,27 +577,60 @@ namespace psio::graphql::pql
          return nullptr;
       }
 
-      // Whether every value of `type` has one size (then an argument value
-      // is in the heap as it is, else after a u16 byte count). The rule of
-      // the PSSZ codec's layout (pssz_ir.hpp), for a type whose metadata the
-      // codec has accepted. False (the return value): not a usable type.
-      inline bool fixed_layout(const ::psio::Schema& schema, const ::psio::AnyType& input, bool& fixed,
-                               std::size_t depth = 0)
+      // What a walk of a type found for the types beneath it, kept for the
+      // walk: a schema may refer to one type from many places (a type twelve
+      // names deep that names the next four times is sixteen million nodes
+      // when every reference is walked), and each is asked about once.
+      // `height`: how many nodes deep the walk went beneath the type. A walk
+      // refuses a node past kMaxValidationDepth, so what was found for a type
+      // near the top is not an answer for the same type met too far down.
+      // Only what a walk found is kept: a refusal ends the whole walk.
+      template <typename T>
+      struct walk_memo
+      {
+         struct entry
+         {
+            T           value;
+            std::size_t height;
+         };
+         std::unordered_map<const ::psio::AnyType*, entry> known;
+      };
+
+      inline bool fixed_layout_in(const ::psio::Schema& schema, const ::psio::AnyType& input, bool& fixed,
+                                  std::size_t depth, walk_memo<bool>& memo, std::size_t& height)
       {
          namespace st = ::psio::schema_types;
          namespace pd = ::psio::pssz_ir::detail;
          fixed        = false;
+         height       = 0;
          if (depth > ::psio::kMaxValidationDepth)
             return false;
          const ::psio::AnyType* type = wire(schema, input);
          if (!type)
             return false;
+         if (const auto found = memo.known.find(type); found != memo.known.end())
+         {
+            if (depth + found->second.height > ::psio::kMaxValidationDepth)
+               return false;
+            fixed  = found->second.value;
+            height = found->second.height;
+            return true;
+         }
+         // The node beneath this one, one deeper
+         auto beneath = [&](const ::psio::AnyType& child, bool& out)
+         {
+            std::size_t below = 0;
+            if (!fixed_layout_in(schema, child, out, depth + 1, memo, below))
+               return false;
+            height = std::max(height, below + 1);
+            return true;
+         };
          auto record = [&](const std::vector<st::Member>& members)
          {
             for (const auto& member : members)
             {
                bool child = false;
-               if (!member.type.get() || !fixed_layout(schema, *member.type, child, depth + 1))
+               if (!member.type.get() || !beneath(*member.type, child))
                   return false;
                if (!child)
                {
@@ -587,29 +641,36 @@ namespace psio::graphql::pql
             fixed = true;
             return true;
          };
+         bool ok = true;
          if (std::holds_alternative<st::Int>(type->value) || std::holds_alternative<st::Float>(type->value))
-         {
             fixed = true;
-            return true;
-         }
-         if (const auto* array = std::get_if<st::Array>(&type->value))
-            return array->type.get() && fixed_layout(schema, *array->type, fixed, depth + 1);
-         if (const auto* fields = std::get_if<st::Struct>(&type->value))
-            return record(fields->members);
-         if (const auto* object = std::get_if<st::Object>(&type->value))
-            return pd::dwnc(object->attributes) ? record(object->members) : true;
-         if (const auto* custom = std::get_if<st::Custom>(&type->value))
+         else if (const auto* array = std::get_if<st::Array>(&type->value))
+            ok = array->type.get() && beneath(*array->type, fixed);
+         else if (const auto* fields = std::get_if<st::Struct>(&type->value))
+            ok = record(fields->members);
+         else if (const auto* object = std::get_if<st::Object>(&type->value))
+            ok = pd::dwnc(object->attributes) ? record(object->members) : true;
+         else if (const auto* custom = std::get_if<st::Custom>(&type->value))
          {
             if (custom->id == "bool" || custom->id == "char" || custom->id == "bitvector")
-            {
                fixed = true;
-               return true;
-            }
-            if (pd::byte_adapter_id(custom->id))
-               return custom->type.get() && fixed_layout(schema, *custom->type, fixed, depth + 1);
-            return true;
+            else if (pd::byte_adapter_id(custom->id))
+               ok = custom->type.get() && beneath(*custom->type, fixed);
          }
-         return true;
+         if (ok)
+            memo.known[type] = {fixed, height};
+         return ok;
+      }
+
+      // Whether every value of `type` has one size (then an argument value
+      // is in the heap as it is, else after a u16 byte count). The rule of
+      // the PSSZ codec's layout (pssz_ir.hpp), for a type whose metadata the
+      // codec has accepted. False (the return value): not a usable type.
+      inline bool fixed_layout(const ::psio::Schema& schema, const ::psio::AnyType& input, bool& fixed)
+      {
+         walk_memo<bool> memo;
+         std::size_t     height = 0;
+         return fixed_layout_in(schema, input, fixed, 0, memo, height);
       }
 
       // A variable's declared type as text: `[String!]!`. (`nonnull`: bit i
@@ -1727,14 +1788,72 @@ namespace psio::graphql::pql
       return static_cast<std::uint32_t>(hash ^ (hash >> 32));
    }
 
-   // A service's schema from the bytes it publishes.
+   namespace client_detail
+   {
+      // Whether every index in `schema` is in range and every count is one
+      // a query can address: what Rust's GqlSchema::check refuses, this
+      // refuses. A schema that passes can be compiled against and read with
+      // without an index being out of range at any use.
+      inline bool indices_in_range(const published_schema& schema)
+      {
+         const std::uint64_t objects = schema.objects.size();
+         const std::uint64_t unions  = schema.unions.size();
+         if (schema.query >= objects || (schema.mutation && *schema.mutation >= objects))
+            return false;
+         const auto type_ok = [&](const field_type& outer)
+         {
+            const field_type* t = &outer;
+            for (std::uint32_t depth = 0;; ++depth)
+            {
+               if (std::holds_alternative<leaf_type>(t->value))
+                  return true;
+               if (const auto* o = std::get_if<object_ref>(&t->value))
+                  return o->index < objects;
+               if (const auto* u = std::get_if<union_ref>(&t->value))
+                  return u->index < unions;
+               if (depth >= 64)
+                  return false;
+               const auto* option = std::get_if<option_of>(&t->value);
+               const auto& inner  = option ? option->type : std::get<list_of>(t->value).type;
+               if (!inner.get())
+                  return false;
+               t = inner.get();
+            }
+         };
+         for (const object_type& object : schema.objects)
+         {
+            if (object.slots.size() > 0x0FFF)  // a field unit names a slot in 12 bits; 0xFFF is __typename
+               return false;
+            for (const auto& slot : object.slots)
+               if (slot && (slot->args.size() > 32 || !type_ok(slot->type)))
+                  return false;
+         }
+         for (const union_type& u : schema.unions)
+         {
+            if (u.members.size() > 255)
+               return false;
+            for (const std::uint32_t member : u.members)
+               if (member >= objects)
+                  return false;
+         }
+         return true;
+      }
+   }  // namespace client_detail
+
+   // A service's schema from the bytes it publishes. The bytes are not
+   // trusted: they are validated as a published_schema, and every index in
+   // the schema is checked here (as Rust's GqlSchema::from_bytes does), so
+   // that no use of a schema that was read meets one out of range.
    inline std::expected<published_schema, std::string> read_schema(std::span<const char> bytes)
    {
       PSIO_PQL_CLIENT_TRY
       {
          if (const auto status = ::psio::validate_strict<published_schema>(::psio::pssz{}, bytes); !status.ok())
             return std::unexpected(std::string{status.error().what});
-         return ::psio::from_pssz<published_schema>(bytes);
+         auto schema = ::psio::from_pssz<published_schema>(bytes);
+         if (!client_detail::indices_in_range(schema))
+            return std::unexpected(std::string{"graphql: a schema index is out of range"});
+         return schema;
       }
       PSIO_PQL_CLIENT_CATCH(return std::unexpected(std::string{caught_.what()});)
    }
@@ -2106,13 +2225,19 @@ namespace psio::graphql::pql
                reader = std::make_shared<const cd::answer_reader>(schema.ir, query.response, options.handlers);
                query.reader.set(reader);
             }
-            if (!reader->transcoder.transcode(!options.plain, data, out).ok())
+            ::psio::pssz_ir::read_limits  defaults{};
+            ::psio::pssz_ir::read_limits* given = options.limits ? options.limits : &defaults;
+            // As they were before the answer was read: the second read
+            // below exists for its message and must not count twice.
+            ::psio::pssz_ir::read_limits before = *given;
+            if (!reader->transcoder.transcode(!options.plain, data, out, nullptr, given).ok())
             {
+               ::psio::pssz_ir::read_limits& limits = before;
                const auto status =
                   options.plain ? ::psio::pssz_ir::pssz_to_json(schema.ir, query.response, ::psio::json{}, data,
-                                                                out, nullptr, options.handlers)
+                                                                out, nullptr, options.handlers, nullptr, &limits)
                                 : ::psio::pssz_ir::pssz_to_json(schema.ir, query.response, ::psio::ijson{}, data,
-                                                                out, nullptr, options.handlers);
+                                                                out, nullptr, options.handlers, nullptr, &limits);
                if (!status.ok())
                   return std::unexpected(std::string{status.error().what});
             }
@@ -2969,78 +3094,105 @@ namespace psio::graphql::pql
          return std::all_of(text.begin(), text.end(), [](char c) { return ::psio::graphql::detail::name_char(c); });
       }
 
-      // The encoded size of a type fixed_layout() found fixed. False: not
-      // a type this client can size.
-      inline bool fixed_size(const ::psio::Schema& schema, const ::psio::AnyType& input, std::size_t& size,
-                             std::size_t depth = 0)
+      inline bool fixed_size_in(const ::psio::Schema& schema, const ::psio::AnyType& input, std::size_t& size,
+                                std::size_t depth, walk_memo<std::size_t>& memo, std::size_t& height)
       {
          namespace st = ::psio::schema_types;
          namespace pd = ::psio::pssz_ir::detail;
          size         = 0;
+         height       = 0;
          if (depth > ::psio::kMaxValidationDepth)
             return false;
          const ::psio::AnyType* type = wire(schema, input);
          if (!type)
             return false;
+         if (const auto found = memo.known.find(type); found != memo.known.end())
+         {
+            if (depth + found->second.height > ::psio::kMaxValidationDepth)
+               return false;
+            size   = found->second.value;
+            height = found->second.height;
+            return true;
+         }
+         auto beneath = [&](const ::psio::AnyType& child, std::size_t& out)
+         {
+            std::size_t below = 0;
+            if (!fixed_size_in(schema, child, out, depth + 1, memo, below))
+               return false;
+            height = std::max(height, below + 1);
+            return true;
+         };
          auto record = [&](const std::vector<st::Member>& members)
          {
             std::size_t total = 0;
             for (const auto& member : members)
             {
                std::size_t child = 0;
-               if (!member.type.get() || !fixed_size(schema, *member.type, child, depth + 1) ||
-                   child > 0xFFFF - total)
+               if (!member.type.get() || !beneath(*member.type, child) || child > 0xFFFF - total)
                   return false;
                total += child;
             }
             size = total;
             return true;
          };
+         bool ok = false;
          if (const auto* integer = std::get_if<st::Int>(&type->value))
          {
             size = integer->bits / 8;
-            return integer->bits >= 8 && integer->bits % 8 == 0;
+            ok   = integer->bits >= 8 && integer->bits % 8 == 0;
          }
-         if (const auto* real = std::get_if<st::Float>(&type->value))
+         else if (const auto* real = std::get_if<st::Float>(&type->value))
          {
             size = real->exp == 8 ? 4 : 8;
-            return true;
+            ok   = true;
          }
-         if (const auto* array = std::get_if<st::Array>(&type->value))
+         else if (const auto* array = std::get_if<st::Array>(&type->value))
          {
             std::size_t element = 0;
-            if (!array->type.get() || !fixed_size(schema, *array->type, element, depth + 1))
-               return false;
             // An argument value is in a heap of at most 64 KiB.
-            if (element && array->len > 0xFFFF / element)
-               return false;
-            size = element * static_cast<std::size_t>(array->len);
-            return true;
+            if (array->type.get() && beneath(*array->type, element) &&
+                !(element && array->len > 0xFFFF / element))
+            {
+               size = element * static_cast<std::size_t>(array->len);
+               ok   = true;
+            }
          }
-         if (const auto* fields = std::get_if<st::Struct>(&type->value))
-            return record(fields->members);
-         if (const auto* object = std::get_if<st::Object>(&type->value))
-            return pd::dwnc(object->attributes) && record(object->members);
-         if (const auto* custom = std::get_if<st::Custom>(&type->value))
+         else if (const auto* fields = std::get_if<st::Struct>(&type->value))
+            ok = record(fields->members);
+         else if (const auto* object = std::get_if<st::Object>(&type->value))
+            ok = pd::dwnc(object->attributes) && record(object->members);
+         else if (const auto* custom = std::get_if<st::Custom>(&type->value))
          {
             if (custom->id == "bool" || custom->id == "char")
             {
                size = 1;
-               return true;
+               ok   = true;
             }
-            if (custom->id == "bitvector")
+            else if (custom->id == "bitvector")
             {
                const ::psio::AnyType* bits = custom->type.get() ? custom->type->resolve(schema) : nullptr;
                const auto*            array = bits ? std::get_if<st::Array>(&bits->value) : nullptr;
-               if (!array || array->len > 8 * 0xFFFFull)
-                  return false;
-               size = static_cast<std::size_t>((array->len + 7) / 8);
-               return true;
+               if (array && array->len <= 8 * 0xFFFFull)
+               {
+                  size = static_cast<std::size_t>((array->len + 7) / 8);
+                  ok   = true;
+               }
             }
-            if (pd::byte_adapter_id(custom->id))
-               return custom->type.get() && fixed_size(schema, *custom->type, size, depth + 1);
+            else if (pd::byte_adapter_id(custom->id))
+               ok = custom->type.get() && beneath(*custom->type, size);
          }
-         return false;
+         if (ok)
+            memo.known[type] = {size, height};
+         return ok;
+      }
+
+      // The encoded size of a type fixed_layout() found fixed. False: not
+      // a type this client can size.
+      inline bool fixed_size(const ::psio::Schema& schema, const ::psio::AnyType& input, std::size_t& size)
+      {
+         walk_memo<std::size_t> memo;
+         std::size_t            height = 0;
+         return fixed_size_in(schema, input, size, 0, memo, height);
       }
 
       // A field's type as GraphQL writes it: non-null unless it is an
@@ -3173,6 +3325,9 @@ namespace psio::graphql::pql
          std::span<const char>                  heap_;
          const std::vector<std::string>&        keys_;
          const ::psio::pssz_ir::CustomHandlers* handlers_;
+         // What reading the argument values may do between them: one budget
+         // for the query (pssz_ir::read_limits, the defaults).
+         ::psio::pssz_ir::read_limits           limits_{};
          // The parameter table, and per parameter the argument that first
          // uses it: its type is the parameter's.
          std::span<const char>                  parameters_{};
@@ -3386,7 +3541,8 @@ namespace psio::graphql::pql
             std::string json;
             bool        has_unknown = false;
             const auto  status =
-               ::psio::pssz_ir::pssz_to_json(schema_.ir, type, ::psio::ijson{}, bytes, json, &has_unknown, handlers_);
+               ::psio::pssz_ir::pssz_to_json(schema_.ir, type, ::psio::ijson{}, bytes, json, &has_unknown, handlers_,
+                                             nullptr, &limits_);
             if (!status.ok())
                return fail("an argument value that is not valid: " + std::string{status.error().what});
             if (has_unknown)

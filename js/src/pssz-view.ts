@@ -26,7 +26,7 @@
 //
 // This file is internal. The public API is `pssz.ts`.
 
-import { Codec, Node, PsszError, boundCount, wrapSome, type DecodeContext } from './pssz-core.js';
+import { Codec, Node, PsszError, boundCount, wrapSome, type DecodeContext, type PsszReadLimits } from './pssz-core.js';
 
 function bytesError(message: string): never {
   throw new PsszError('bytes', message);
@@ -65,8 +65,8 @@ export abstract class PsszView<T = unknown> {
    * Decodes this value in full, with everything `decode` checks. Unknown
    * appended optional fields are dropped unless `rejectUnknown`.
    */
-  toValue(options?: { rejectUnknown?: boolean }): T {
-    const ctx: DecodeContext = { allowUnknown: !options?.rejectUnknown, hasUnknown: false };
+  toValue(options?: { rejectUnknown?: boolean; limits?: PsszReadLimits }): T {
+    const ctx: DecodeContext = { allowUnknown: !options?.rejectUnknown, hasUnknown: false, limits: options?.limits };
     return guarded(() => this.codec.decodeAt(
       this.ref, this.input, this.start, this.end, this.depth, ctx, this.cap, this.memberCount,
     )) as T;

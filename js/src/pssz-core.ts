@@ -19,7 +19,11 @@ import { jsonTextValue, jsonValueText } from './pssz-json.js';
  * - `json`: JSON / I-JSON text was rejected.
  * - `internal`: a defect in this library (never expected).
  */
-export type PsszErrorKind = 'schema' | 'value' | 'bytes' | 'json' | 'internal';
+/**
+ * `limit`: the value was refused under the reader's `PsszReadLimits`. The
+ * bytes were not found malformed; the read was not done.
+ */
+export type PsszErrorKind = 'schema' | 'value' | 'bytes' | 'json' | 'internal' | 'limit';
 
 /** The only error the PSSZ / JSON entry points throw or return. */
 export class PsszError extends Error {
@@ -46,7 +50,31 @@ export const MAX_DEPTH = 64;
 // A fixed-count array of zero-size elements carries no bytes, so its count is
 // not bounded by the input. C++ materializes any count; this port refuses
 // more than this many rather than loop on a schema-supplied number.
-const ZERO_SIZE_ARRAY_LIMIT = 1 << 20;
+/**
+ * What a reader will do for a value. These are limits of the reader, not
+ * rules of PSSZ: the bytes of a value refused under them are still that
+ * value, and a reader given other limits reads them (C++
+ * `pssz_ir::read_limits`, Rust `ReadLimits`).
+ *
+ * `zeroSizeElements`: a fixed-count array of elements that take no bytes (an
+ * empty record, an array of none) has nothing in the input behind its count;
+ * the schema says how many there are, and a schema from elsewhere can say
+ * 2^60. Such arrays nest and sit beside each other, so the limit is on how
+ * many zero-size elements the whole read may produce. It is counted down in
+ * the object given: one object given to several calls is one budget for all
+ * of them. `Infinity` turns it off.
+ */
+export interface PsszReadLimits {
+  zeroSizeElements: number;
+}
+/** What a read is given when it is given no limits. */
+export const DEFAULT_ZERO_SIZE_ELEMENTS = 1 << 20;
+/** The message of a value refused under `PsszReadLimits` (error kind `limit`). */
+export const READ_LIMIT_MESSAGE = "pssz IR: the value has more zero-size elements than the reader's limit";
+/** The default limits, for one read or to share between several. */
+export function defaultReadLimits(): PsszReadLimits {
+  return { zeroSizeElements: DEFAULT_ZERO_SIZE_ELEMENTS };
+}
 
 const U64_MAX = (1n << 64n) - 1n;
 
@@ -848,6 +876,8 @@ export interface DecodeContext {
   hasUnknown: boolean;
   /** A "json" node decodes to its stored text (a `PsszJsonText`), for the text walk. */
   jsonText?: boolean;
+  /** What the read may still do; absent: the defaults, for this read alone. */
+  limits?: PsszReadLimits;
 }
 
 function bytesError(message: string): never {
@@ -2207,7 +2237,7 @@ export class Codec {
     let keys: Uint8Array[];
     if (this.keyHasNested(node) && !this.opaqueNested && this.state.opaque === 0) {
       keys = this.rawly(() => {
-        const raw: DecodeContext = { allowUnknown: ctx.allowUnknown, hasUnknown: false };
+        const raw: DecodeContext = { allowUnknown: ctx.allowUnknown, hasUnknown: false, limits: (ctx.limits ??= defaultReadLimits()) };
         return this.assocKeys(node, this.decodeSequence(node, bytes, start, end, n, raw, cap, count));
       });
     } else keys = this.assocKeys(node, items);
@@ -2697,8 +2727,12 @@ export class Codec {
     if (info.fixed) {
       // The count is checked against the input before anything is built.
       if (count * info.size !== size) bytesError('pssz IR: fixed sequence span mismatch');
-      if (!info.size && count > ZERO_SIZE_ARRAY_LIMIT)
-        bytesError('pssz IR: zero-size array count exceeds the implementation limit');
+      if (!info.size && count) {
+        // Nothing in the input stands behind the count.
+        const limits = (ctx.limits ??= defaultReadLimits());
+        if (!(count <= limits.zeroSizeElements)) throw new PsszError('limit', READ_LIMIT_MESSAGE);
+        limits.zeroSizeElements -= count;
+      }
       for (let i = 0; i < count; ++i) {
         const at = start + i * info.size;
         out.push(this.decodeAt(node.textChild, bytes, at, at + info.size, n + 1, ctx, cap));

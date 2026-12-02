@@ -37,7 +37,8 @@ from .api import (  # noqa: F401
     validate_key, validate_pssz,
 )
 from .evolution import Compatibility, equivalent, evolves_from  # noqa: F401
-from .errors import DecodeError, EncodeError, InternalError, JsonError, PsioError, SchemaError  # noqa: F401
+from .errors import DecodeError, EncodeError, InternalError, JsonError, PsioError, ReadLimitError, SchemaError  # noqa: F401
+from ._core import DEFAULT_ZERO_SIZE_ELEMENTS, READ_LIMIT, ReadLimits  # noqa: F401
 from .interface import Interface, Method, interface, interface_of, method  # noqa: F401
 from .ir import IR_VERSION  # noqa: F401
 from ._names import is_hash_name, method_to_number, name_to_number, number_to_method, number_to_name  # noqa: F401
@@ -54,7 +55,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "formats",
-    "ir", "pql", "interface", "SchemaMethod", "Annotated", "Bits", "DecodeError", "DurationMs", "DurationNs", "DurationSec", "DurationUs",
+    "ir", "pql", "interface", "SchemaMethod", "Annotated", "Bits", "DecodeError", "ReadLimitError", "ReadLimits", "READ_LIMIT", "DEFAULT_ZERO_SIZE_ELEMENTS", "DurationMs", "DurationNs", "DurationSec", "DurationUs",
     "EncodeError", "Handler", "IR_VERSION", "Interface", "InternalError", "JsonError", "ListView", "Method", "NaN",
     "PsioError", "RawString", "RecordView", "Schema", "SchemaError", "SchemaType", "Some", "Status", "TimePointMs",
     "TimePointNs", "TimePointSec", "TimePointUs", "TupleView", "Variant", "VariantView", "View", "alt",

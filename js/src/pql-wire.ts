@@ -260,7 +260,12 @@ function fromJsValue(x: unknown, depth: number): GraphqlValue {
       return { kind: 'Int', text: x.toString() };
     case 'number':
       if (!Number.isFinite(x)) throw new Error('a number that is not finite');
-      if (Number.isInteger(x) && Math.abs(x) < 2 ** 63 && !Object.is(x, -0)) return { kind: 'Int', text: BigInt(x).toString() };
+      // Only an integer a number holds exactly is an integer value. Past
+      // 2^53 a number is whatever double is nearest to what was written, and
+      // an integer argument given it would be sent a value its caller did
+      // not write: it is a float, which an integer argument refuses. A
+      // 64-bit integer beyond 2^53 is given as a bigint or a string.
+      if (Number.isSafeInteger(x) && !Object.is(x, -0)) return { kind: 'Int', text: BigInt(x).toString() };
       return { kind: 'Float', text: floatText(x) };
     case 'object': {
       if (Array.isArray(x)) return { kind: 'List', items: x.map((item) => fromJsValue(item, depth + 1)) };

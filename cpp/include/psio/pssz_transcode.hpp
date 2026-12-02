@@ -671,6 +671,9 @@ class JsonTranscoder
       const CustomHandlers::Handler *const *handler;  // by Node::custom
       bool unknown = false;
       codec_status status{};
+      // What the nodes given to pssz_to_json may still do between them: one
+      // budget for the value (read_limits).
+      read_limits *limits = nullptr;
    };
    static bool fail(Walk &walk, const char *what)
    {
@@ -690,15 +693,16 @@ class JsonTranscoder
 
    template <typename Tag>
    codec_status existing_as(Tag tag, const schema_types::AnyType &type, std::span<const char> bytes,
-                         std::string &out, bool *has_unknown) const
+                         std::string &out, bool *has_unknown, read_limits *limits) const
    {
-      return pssz_to_json(*schema_, type, tag, bytes, out, has_unknown, handlers_);
+      return pssz_to_json(*schema_, type, tag, bytes, out, has_unknown, handlers_, nullptr, limits);
    }
    codec_status existing(bool ijson, const schema_types::AnyType &type,
-                         std::span<const char> bytes, std::string &out, bool *has_unknown) const
+                         std::span<const char> bytes, std::string &out, bool *has_unknown,
+                         read_limits *limits = nullptr) const
    {
-      return ijson ? existing_as(::psio::ijson{}, type, bytes, out, has_unknown)
-                   : existing_as(::psio::json{}, type, bytes, out, has_unknown);
+      return ijson ? existing_as(::psio::ijson{}, type, bytes, out, has_unknown, limits)
+                   : existing_as(::psio::json{}, type, bytes, out, has_unknown, limits);
    }
 
    // The registry's handlers of the ids in use, when each is still what the
@@ -1062,7 +1066,8 @@ class JsonTranscoder
          std::string text;
          bool unknown = false;
          auto status =
-             existing(walk.ijson, *node.type, std::span<const char>{p, size}, text, &unknown);
+             existing(walk.ijson, *node.type, std::span<const char>{p, size}, text, &unknown,
+                      walk.limits);
          if (!status.ok())
          {
             walk.status = std::move(status);
@@ -1120,9 +1125,14 @@ class JsonTranscoder
    // Appends the JSON (`ijson` false) or I-JSON text of the `root` value
    // `bytes` to `out`, which is unchanged on failure. `has_unknown`, on
    // success: whether unknown appended optional fields were dropped.
+   // `limits`: what the read may do (read_limits), counted down here; null
+   // for the defaults.
    [[nodiscard]] codec_status transcode(bool ijson, std::span<const char> bytes, std::string &out,
-                                        bool *has_unknown = nullptr) const
+                                        bool *has_unknown = nullptr, read_limits *limits = nullptr) const
    {
+      read_limits defaults{};
+      if (!limits)
+         limits = &defaults;
       static constexpr std::size_t inline_spans = 64, inline_handlers = 8;
       const CustomHandlers::Handler *few[inline_handlers];
       std::vector<const CustomHandlers::Handler *> many;
@@ -1133,7 +1143,7 @@ class JsonTranscoder
          bound = many.data();
       }
       if (root_.what == kind::deferred || !bind(bound))
-         return existing(ijson, *type_, bytes, out, has_unknown);
+         return existing(ijson, *type_, bytes, out, has_unknown, limits);
 
       field_span local[inline_spans];
       std::unique_ptr<field_span[]> heap;
@@ -1146,6 +1156,7 @@ class JsonTranscoder
       const std::size_t start = out.size();
       writer w{out, ijson ? "ijson" : "json", false};
       Walk walk{w, ijson, spans, bound};
+      walk.limits = limits;
       const bool ok = write(root_, bytes.data(), bytes.size(), walk) && written(walk);
       w.finish();
       if (!ok)
@@ -1159,9 +1170,9 @@ class JsonTranscoder
    }
    template <::psio::detail::json_impl::json_family Fmt>
    [[nodiscard]] codec_status transcode(Fmt, std::span<const char> bytes, std::string &out,
-                                        bool *has_unknown = nullptr) const
+                                        bool *has_unknown = nullptr, read_limits *limits = nullptr) const
    {
-      return transcode(Fmt::i_json, bytes, out, has_unknown);
+      return transcode(Fmt::i_json, bytes, out, has_unknown, limits);
    }
 };
 } // namespace psio::pssz_ir

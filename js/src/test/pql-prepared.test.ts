@@ -394,7 +394,16 @@ test('pql prepared: the values of a request', () => {
   assert.equal(both({ g: 18446744073709551615n, h: -9223372036854775808n }), wide);
   assert.equal(both({ g: '18446744073709551615', h: '-9223372036854775808' }), wide);
   assert.equal(both('{"g": "18446744073709551615", "h": "-9223372036854775808"}'), wide);
-  assert.equal(both({ g: 2 ** 53, h: -(2 ** 53) }), both({ g: 9007199254740992n, h: -9007199254740992n }));
+  // A number is an integer only where it holds every integer exactly: up to
+  // 2^53 - 1. From 2^53 a number is the double nearest to what was written
+  // (2^53 + 1 is 2^53), so it is refused and the value is given as a bigint
+  // or a string, as for an inline argument (pql.test.ts).
+  assert.equal(
+    both({ g: Number.MAX_SAFE_INTEGER, h: Number.MIN_SAFE_INTEGER }),
+    both({ g: 9007199254740991n, h: -9007199254740991n }),
+  );
+  assert.throws(() => preparedRequest(schema, query, { g: 2 ** 53, h: 0 }), /has an invalid value/);
+  assert.throws(() => preparedRequest(schema, query, { g: 0, h: -(2 ** 53) }), /has an invalid value/);
   // As an inline argument has it.
   const inline = compileQuery(schema, '{ ints(a: 1, b: 1, c: 1, d: 1, e: 1, f: 1, g: 18446744073709551615, h: -9223372036854775808) }');
   assert.equal(toHex(inline.pql.subarray(inline.pql.length - 16)), wide.slice(20));

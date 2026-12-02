@@ -1284,6 +1284,13 @@ target_compile_definitions(psio_graphql_pql_client_tests PRIVATE
    PSIO_PQL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../../rust/psio/tests/fixtures"
    PSIO_PQL_CONFORMANCE="${CMAKE_CURRENT_SOURCE_DIR}/../../conformance/pql")
 
+# The pql client given a well-formed hostile schema together with hostile
+# answers (gofractally/psio#24). PSIO_PQL_HOSTILE_ROUNDS sets how many
+# schemas are made (default 400).
+psio_add_test(psio_graphql_pql_hostile_schema_tests graphql_pql_hostile_schema_tests.cpp)
+target_compile_definitions(psio_graphql_pql_hostile_schema_tests PRIVATE
+   PSIO_PQL_CONFORMANCE="${CMAKE_CURRENT_SOURCE_DIR}/../../conformance/pql")
+
 # PSSZ bytes straight to JSON text (pssz_transcode.hpp), against the
 # schema-driven codec: over the shared PSSZ vectors and the pql corpora.
 psio_add_test(psio_pssz_transcode_tests pssz_transcode_tests.cpp)

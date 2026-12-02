@@ -1028,6 +1028,24 @@ impl Query {
         answer: &[u8],
         plain: bool,
     ) -> Result<String, String> {
+        // An answer and the schema it is read with come from a service the
+        // caller does not control: the default limits are on.
+        self.response_json_within(schema, handlers, answer, plain, &crate::pssz::dynamic::ReadLimits::default())
+    }
+
+    /// [`Query::response_json_as`], reading the answer under `limits`
+    /// ([`ReadLimits`](crate::pssz::dynamic::ReadLimits), counted down
+    /// here; `ReadLimits::none()` for a service that is the caller's own).
+    /// An answer refused under them is an error whose text contains
+    /// [`READ_LIMIT`](crate::pssz::dynamic::READ_LIMIT).
+    pub fn response_json_within(
+        &self,
+        schema: &GqlSchema,
+        handlers: Option<&CustomHandlers>,
+        answer: &[u8],
+        plain: bool,
+        limits: &crate::pssz::dynamic::ReadLimits,
+    ) -> Result<String, String> {
         let malformed = || String::from("the answer is not a pql response");
         match answer.first() {
             Some(1) => {
@@ -1048,7 +1066,10 @@ impl Query {
                     out.extend_from_slice(b"null");
                 } else {
                     let reader = if plain { self.plain_reader(schema, handlers) } else { self.reader(schema, handlers) };
-                    reader.map_err(|e| e.to_string())?.transcode(data, &mut out).map_err(|e| format!("{e:?}"))?;
+                    reader
+                        .map_err(|e| e.to_string())?
+                        .transcode_within(data, &mut out, limits)
+                        .map_err(|e| format!("{e:?}"))?;
                 }
                 let mut out = String::from_utf8(out).map_err(|_| malformed())?;
                 if !errors.is_empty() {

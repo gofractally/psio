@@ -37,7 +37,7 @@ import {
   fastWrite, validating as inValidatingMode, memberBoundAdmits, nestedMember, normalizeMember, normalizeSchema, normalizeType, parseCap, parseLengthBound,
   parseMaxFields, reservedCustomId, settleMember,
   type DecodeContext, type IrAnyType, type IrAttribute, type IrFunc, type IrFunctionType, type IrInterface, type IrSchema,
-  type OrderTable, type OrderTree, type PsszCustomHandler, type PsszErrorKind, type PsszSchemaInput,
+  type OrderTable, type OrderTree, type PsszCustomHandler, type PsszErrorKind, type PsszReadLimits, type PsszSchemaInput,
   type PsszTypeInput,
 } from './pssz-core.js';
 import { jsonToValue, valueToJson, type JsonFormat } from './pssz-json.js';
@@ -47,6 +47,7 @@ import { viewAt } from './pssz-view.js';
 
 export {
   PsszError, PsszNaN, PsszNegativeZero, PsszJsonText, IR_VERSION,
+  DEFAULT_ZERO_SIZE_ELEMENTS, READ_LIMIT_MESSAGE, defaultReadLimits, type PsszReadLimits,
   type PsszErrorKind, type IrSchema, type IrAnyType, type IrMember, type IrAttribute, type IrTypeValue,
   type IrEnum, type IrEnumerator, type IrFunc, type IrFunctionType, type IrResource, type IrInterface, type IrWorld, type IrUse,
   type CompactEnumerator, type PsszCustomHandler,
@@ -103,6 +104,11 @@ export interface PsszDecodeOptions {
    * not know (default: accept and drop them, as `validate` reports).
    */
   rejectUnknown?: boolean;
+  /**
+   * What the read may do (`PsszReadLimits`), counted down in the object
+   * given. Absent: the defaults, for this read alone.
+   */
+  limits?: PsszReadLimits;
 }
 export interface PsszToJsonOptions extends PsszDecodeOptions {
   /**
@@ -282,7 +288,7 @@ export class PsszType<T = unknown, V = unknown> {
   decode(bytes: Uint8Array, options?: PsszDecodeOptions): T {
     return validating(() => {
       const input = asBytes(bytes);
-      const ctx: DecodeContext = { allowUnknown: !options?.rejectUnknown, hasUnknown: false };
+      const ctx: DecodeContext = { allowUnknown: !options?.rejectUnknown, hasUnknown: false, limits: options?.limits };
       return this.read(input, ctx) as T;
     });
   }
@@ -409,7 +415,7 @@ export class PsszType<T = unknown, V = unknown> {
     // The decode runs the handlers' checks; the writer need not repeat them.
     // A json value is carried as its text: every number as it was written.
     return validating(() => {
-      const ctx: DecodeContext = { allowUnknown: !options?.rejectUnknown, hasUnknown: false, jsonText: true };
+      const ctx: DecodeContext = { allowUnknown: !options?.rejectUnknown, hasUnknown: false, jsonText: true, limits: options?.limits };
       return valueToJson(this.codec, this.ref, format, this.read(asBytes(bytes), ctx), false, options?.ambiguousUntagged ?? false);
     });
   }

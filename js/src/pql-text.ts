@@ -18,7 +18,7 @@
 import { PqlError, pqlArgCodec, type PqlArg, type PqlField, type PqlFieldType, type PqlQuery, type PqlSchema } from './pql.js';
 import { PQL_PARAM_DEFAULT, PQL_PARAM_REQUIRED, sameWire } from './pql-wire.js';
 import { customScalars } from './pql-introspection.js';
-import type { PsszCustomHandlers } from './pssz.js';
+import { defaultReadLimits, type PsszCustomHandlers, type PsszReadLimits } from './pssz.js';
 
 const SET = 0x1000;
 const ARGS = 0x2000;
@@ -404,6 +404,8 @@ class Writer {
    * after a u16 byte count unless the type has a fixed size — as a GraphQL
    * literal.
    */
+  private readonly limits: PsszReadLimits = defaultReadLimits();
+
   private heapValue(arg: PqlArg, offset: number): void {
     const outside = 'an argument value outside the heap';
     const codec = this.codec(arg);
@@ -419,7 +421,8 @@ class Writer {
     let json: string;
     try {
       // (Fields the schema does not know cannot be written as text: refused.)
-      json = codec.type.psszToJson(heap.slice(start, start + size), 'ijson', { rejectUnknown: true });
+      // One budget for the argument values of the query.
+      json = codec.type.psszToJson(heap.slice(start, start + size), 'ijson', { rejectUnknown: true, limits: this.limits });
     } catch (e) {
       fail(`an argument value that is not valid: ${e instanceof Error ? e.message : String(e)}`, e);
     }

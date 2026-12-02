@@ -501,6 +501,28 @@ class Corpus(unittest.TestCase):
             compiled += 1
         self.assertEqual((compiled, refused), (COMPILED, REFUSED))
 
+    def test_every_case_of_the_parameter_corpus(self) -> None:
+        """Queries with parameters (``conformance/pql/parameters.json``): every kind of argument, written
+        in the query and given through a variable, and the values a client refuses."""
+        loaded = schema()
+        with open(os.path.join(CONFORMANCE, "pql", "parameters.json"), encoding="utf-8") as f:
+            cases = json.load(f)
+        compiled = refused = 0
+        for case in cases:
+            name = case["name"]
+            if case.get("compiles") is False:
+                with self.assertRaises((PqlCompileError, GraphqlParseError), msg=name):
+                    pql.compile_query(loaded, case["text"], variables=case["variables"])
+                refused += 1
+                continue
+            query = pql.compile_query(loaded, case["text"], variables=case["variables"])
+            self.assertEqual(query.request.hex(), case["request"], name)
+            self.assertEqual(pql.read_answer(loaded, query, bytes.fromhex(case["answer"])), case["response"], name)
+            again = pql.compile_query(loaded, case["text"], variables=json.loads(case["variables"]))
+            self.assertEqual(again, query, name)
+            compiled += 1
+        self.assertTrue(compiled > 40 and refused > 15, (compiled, refused))
+
     def test_plain_json_writes_wide_integers_as_numbers(self) -> None:
         loaded = schema()
         case = next(c for c in corpus() if c["name"] == "scalars and flatten")
@@ -541,9 +563,10 @@ CPP_HANDLERS = {
     "AccountName": psio.Handler(to_text=lambda v: f"acct-{v['value']}", from_text=_decimal_text("acct-")),
     "AccountNumber": psio.Handler(to_text=lambda v: f"a{v['value']}", from_text=_decimal_text("a")),
 }
-CPP_CASES = 150
+#: Per model: 150 generated queries, then those with arguments (``with_arguments`` in the Rust test).
+CPP_CASES = {"gqlt": 193, "gqls": 164}
 #: Per model: the answers with field errors, and those of them whose data is null.
-CPP_ERRORS = {"gqlt": (87, 75), "gqls": (0, 0)}
+CPP_ERRORS = {"gqlt": (88, 75), "gqls": (0, 0)}
 
 
 class CppCorpus(unittest.TestCase):
@@ -561,7 +584,7 @@ class CppCorpus(unittest.TestCase):
         loaded = pql.load_schema(data)
         self.assertEqual(loaded.to_bytes(), data)
         cases, results = lines("cases"), lines("results")
-        self.assertEqual((len(cases), len(results)), (CPP_CASES, CPP_CASES))
+        self.assertEqual((len(cases), len(results)), (CPP_CASES[name], CPP_CASES[name]))
         with_errors = null_data = 0
         for case, result in zip(cases, results):
             text, request = case.split("\t")
@@ -1099,7 +1122,7 @@ class Text(unittest.TestCase):
                                               handlers=CPP_HANDLERS)
                     self.assertEqual((again.request, again.keys), (query.request, query.keys), line[:60])
                     count += 1
-        self.assertEqual(count, RTOKENS_CASES + 2 * CPP_CASES)
+        self.assertEqual(count, RTOKENS_CASES + sum(CPP_CASES.values()))
 
     def test_what_is_not_a_query_of_the_schema(self) -> None:
         loaded = schema()

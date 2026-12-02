@@ -15,6 +15,7 @@ import {
   GraphqlParseError, PqlAnswerError, PqlClient, PqlCompileError, PqlError, PqlSchemaError, compileQuery,
   deriveResponseType, fromHex, loadSchema, nameToNumber, numberToName, parseGraphql, pqlFold, pqlSchemaHash,
   introspect, isIntrospection, readAnswer, toGraphql, toSdl, PqlTextError, requestError, toHex, PQL_SIGNATURE_START,
+  DEFAULT_ZERO_SIZE_ELEMENTS, PsszError, PsszJsonTranscoder, PsszSchema, READ_LIMIT_MESSAGE, defaultReadLimits,
   type GraphqlField, type GraphqlValue, type PqlPost, type PsszCustomHandlers,
 } from '../index.js';
 
@@ -60,6 +61,59 @@ test('pql: published schemas decode and re-encode to the same bytes', () => {
     assert.ok(schema.objects.length > 0);
     assert.equal(schema.objects[schema.query].name.length > 0, true);
   }
+});
+
+// Queries with parameters (conformance/pql/parameters.json): every kind of
+// argument, written in the query and given through a variable, and the
+// values a client refuses.
+test('pql conformance: conformance/pql/parameters.json', () => {
+  const schema = loadSchema(bytesOf(SCHEMA));
+  const rows: Case[] = jsonOf('conformance/pql/parameters.json');
+  let compiled = 0;
+  let refused = 0;
+  for (const c of rows) {
+    if (c.compiles === false) {
+      assert.throws(
+        () => compileQuery(schema, c.text, { variables: c.variables }),
+        (e: unknown) => e instanceof PqlCompileError || e instanceof GraphqlParseError,
+        c.name,
+      );
+      ++refused;
+      continue;
+    }
+    const query = compileQuery(schema, c.text, { variables: c.variables });
+    assert.equal(toHex(query.request), c.request, `${c.name}: request`);
+    assert.equal(readAnswer(schema, query, fromHex(c.answer!)), c.response, `${c.name}: response`);
+    // The same variables as a parsed object: JSON.parse cannot hold an
+    // integer past 2^53, so that row is given as bigints below.
+    if (!c.name.includes('past 2^53')) {
+      const parsed = compileQuery(schema, c.text, { variables: JSON.parse(c.variables ?? '{}') });
+      assert.equal(toHex(parsed.request), c.request, `${c.name}: request (variables as an object)`);
+    }
+    ++compiled;
+  }
+  assert.ok(compiled > 40 && refused > 15, `${compiled} compiled, ${refused} refused`);
+
+  // A 64-bit variable as a JS value: a bigint or a string is the integer; a
+  // number past 2^53 is not the integer its caller wrote, and is refused
+  // instead of being sent rounded.
+  const wide = 'query($n: UInt64!, $m: Int64!) { big(n: $n, m: $m) }';
+  const past = rows.find((r) => r.name === '64-bit variables past 2^53 as numbers')!;
+  assert.equal(
+    toHex(compileQuery(schema, wide, { variables: { n: 18446744073709551615n, m: -9007199254740993n } }).request),
+    past.request,
+  );
+  assert.equal(
+    toHex(compileQuery(schema, wide, { variables: { n: '18446744073709551615', m: '-9007199254740993' } }).request),
+    past.request,
+  );
+  for (const variables of [{ n: 7, m: -9007199254740993 }, { n: 9007199254740993, m: -1 }, { n: 2 ** 64, m: 0 }])
+    assert.throws(() => compileQuery(schema, wide, { variables }), PqlCompileError, JSON.stringify(variables));
+  // The largest integers a number holds exactly are integers.
+  compileQuery(schema, wide, { variables: { n: Number.MAX_SAFE_INTEGER, m: Number.MIN_SAFE_INTEGER } });
+  // A float argument takes any finite number.
+  compileQuery(schema, 'query($by: Float!) { scale(by: $by) }', { variables: { by: 1e300 } });
+  compileQuery(schema, 'query($by: Float!) { scale(by: $by) }', { variables: { by: 2 ** 60 } });
 });
 
 test('pql conformance: conformance/pql/cases.json', () => {
@@ -160,9 +214,10 @@ for (const model of ['gqlt', 'gqls']) {
       if (json.startsWith('{"data":null')) ++dataNull;
       ++passed;
     });
-    assert.equal(passed, 150);
+    // 150 generated queries, then those with arguments (`with_arguments` in the Rust test).
+    assert.equal(passed, model === 'gqlt' ? 193 : 164);
     if (model === 'gqlt') {
-      assert.equal(withErrors, 87);
+      assert.equal(withErrors, 88);
       assert.ok(dataNull > 0);
     }
   });
@@ -218,7 +273,7 @@ test('pql text: every corpus query round-trips through its text', () => {
     const lines = readFileSync(repo(`rust/psio/tests/fixtures/pql_cpp_${model}_cases.tsv`), 'utf8').split('\n');
     for (const line of lines) if (line.length > 0) roundTrip(schema, line.slice(0, line.indexOf('\t')), cppHandlers);
   }
-  assert.equal(count, 310);
+  assert.equal(count, 10 + 193 + 164);
 });
 
 test('pql text robustness: truncated and mutated pql', () => {
@@ -925,4 +980,37 @@ test('pql introspection: a leading U+FEFF in a type name is not dropped', () => 
     introspect(schema, 'query($n: String!) { __type(name: $n) { name } }', { variables: { n: `﻿${name}` } }),
     '{"data":{"__type":null}}',
   );
+});
+
+test('pssz read limits: the zero-size element limit is the reader\'s to set', () => {
+  // 3,000 arrays of 1,000 empty records: 3,003,000 elements with no bytes behind them.
+  const schema = new PsszSchema({
+    Empty: { Struct: {} },
+    Inner: { Array: { type: 'Empty', len: 1000 } },
+    Outer: { Array: { type: 'Inner', len: 3000 } },
+    // Each array within 2^20; the product is not.
+    Deep: { Array: { type: { Array: { type: 'Empty', len: 1 << 20 } }, len: 1 << 20 } },
+  });
+  const outer = schema.type('Outer');
+  const nothing = new Uint8Array(0);
+
+  // The defaults refuse it, as a refusal and not as malformed bytes.
+  assert.throws(() => outer.decode(nothing), (e: unknown) => e instanceof PsszError && e.kind === 'limit' && e.message === READ_LIMIT_MESSAGE);
+  assert.throws(() => schema.type('Deep').decode(nothing), (e: unknown) => e instanceof PsszError && e.kind === 'limit');
+  assert.throws(() => new PsszJsonTranscoder(schema.type('Deep')).toJson(nothing), (e: unknown) => e instanceof PsszError && e.kind === 'limit');
+
+  // A reader that says so reads it.
+  const read = outer.decode(nothing, { limits: { zeroSizeElements: Infinity } }) as unknown[][];
+  assert.equal(read.length, 3000);
+  assert.equal(read[2999].length, 1000);
+
+  // One budget across calls.
+  const budget = { zeroSizeElements: 5_000_000 };
+  outer.psszToJson(nothing, 'json', { limits: budget });
+  assert.equal(budget.zeroSizeElements, 5_000_000 - 3_003_000);
+  assert.throws(() => outer.psszToJson(nothing, 'json', { limits: budget }), (e: unknown) => e instanceof PsszError && e.kind === 'limit');
+
+  // Bytes that are wrong are not a refusal under the limits.
+  assert.throws(() => outer.decode(new Uint8Array(1)), (e: unknown) => e instanceof PsszError && e.kind === 'bytes');
+  assert.equal(defaultReadLimits().zeroSizeElements, DEFAULT_ZERO_SIZE_ELEMENTS);
 });

@@ -53,6 +53,13 @@ class JsonError(PsioError, ValueError):
     kind = "json"
 
 
+class ReadLimitError(PsioError, ValueError):
+    """The value was refused under the reader's ``ReadLimits``.  The bytes were not found malformed: the
+    read was not done, and a reader given other limits reads them."""
+
+    kind = "limit"
+
+
 class InternalError(PsioError):
     """A defect in this library (never expected)."""
 

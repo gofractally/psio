@@ -46,7 +46,7 @@
 // `PqlClient` does so itself.
 
 import {
-  PsszSchema, type IrAnyType, type IrMember, type IrSchema, type PsszCustomHandlers, type PsszSchemaInput,
+  PsszSchema, defaultReadLimits, type IrAnyType, type IrMember, type IrSchema, type PsszCustomHandlers, type PsszReadLimits, type PsszSchemaInput,
   type PsszType, type PsszTypeInput,
 } from './pssz.js';
 import { PsszJsonTranscoder } from './pssz-transcode.js';
@@ -268,10 +268,16 @@ export class PqlSchema implements PqlSchemaValue {
     const object = (index: number) => {
       if (!(index >= 0 && index < this.objects.length)) throw new PqlSchemaError('pql schema: an object index is out of range');
     };
+    // (The counts are the ones a query can address, as the Rust and C++
+    // clients check them: 12 bits of slot, 5 of argument index, 8 of union
+    // member, 64 levels of option and list.)
+    const count = () => new PqlSchemaError('pql schema: a count is more than a query can address');
     const fieldType = (ty: PqlFieldType): void => {
-      for (;;) {
-        if (ty.type === 'Option' || ty.type === 'List') ty = ty.value;
-        else break;
+      for (let depth = 0; ; ++depth) {
+        if (ty.type === 'Option' || ty.type === 'List') {
+          if (depth >= 64) throw count();
+          ty = ty.value;
+        } else break;
       }
       if (ty.type === 'Object') object(ty.value);
       else if (ty.type === 'Union' && !(ty.value < this.unions.length))
@@ -279,8 +285,18 @@ export class PqlSchema implements PqlSchemaValue {
     };
     object(this.query);
     if (this.mutation !== null) object(this.mutation);
-    for (const union of this.unions) union.members.forEach(object);
-    for (const type of this.objects) for (const slot of type.slots) if (slot) fieldType(slot.ty);
+    for (const union of this.unions) {
+      if (union.members.length > 255) throw count();
+      union.members.forEach(object);
+    }
+    for (const type of this.objects) {
+      if (type.slots.length > 0x0fff) throw count();
+      for (const slot of type.slots) {
+        if (!slot) continue;
+        if (slot.args.length > 32) throw count();
+        fieldType(slot.ty);
+      }
+    }
   }
 
   /** The schema as the bytes a service publishes. */
@@ -1140,6 +1156,15 @@ export interface PqlReadOptions {
    * them). Default: I-JSON, an integer beyond 2^53 - 1 a string.
    */
   plain?: boolean;
+  /**
+   * What reading the answer may do (`PsszReadLimits`, counted down in the
+   * object given). An answer and the schema it is read with come from a
+   * service the caller does not control, so the default limits are on;
+   * `{ zeroSizeElements: Infinity }` for a service that is the caller's
+   * own. An answer refused under them is a `PqlAnswerError` whose message
+   * is `READ_LIMIT_MESSAGE`.
+   */
+  limits?: PsszReadLimits;
 }
 
 // The reader of a query's response data, per query, handlers and text
@@ -1175,7 +1200,7 @@ function readerOf(
  */
 export function readAnswer(schema: PqlSchema, query: PqlQuery, answer: Uint8Array, options?: PqlReadOptions): string {
   return readAnswerFrame(query, answer, (data) =>
-    readerOf(schema, query, options?.handlers, options?.plain ? 'json' : 'ijson').toJson(data));
+    readerOf(schema, query, options?.handlers, options?.plain ? 'json' : 'ijson').toJson(data, options?.limits ?? defaultReadLimits()));
 }
 
 // ── The client (service.rs) ─────────────────────────────────────────────────

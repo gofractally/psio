@@ -16,7 +16,7 @@
 use super::compile::Query;
 use super::exec::{ARGS, ON, PARAM_DEFAULT, PARAM_REQUIRED, SET, TYPENAME};
 use super::schema::{Field, FieldType, GqlSchema};
-use crate::pssz::dynamic::json::{pssz_to_json, pssz_to_json_with, CustomHandlers};
+use crate::pssz::dynamic::json::{pssz_to_json_within, CustomHandlers};
 use crate::pssz::Pssz;
 use crate::pssz_schema_ir::AnyValue;
 use crate::IJson;
@@ -308,6 +308,7 @@ struct Writer<'a> {
     key: usize,
     handlers: Option<&'a CustomHandlers>,
     out: String,
+    limits: crate::pssz::dynamic::ReadLimits,
     /// The parameter table, and per parameter the argument that first uses
     /// it: its type is the parameter's.
     parameters: &'a [u8],
@@ -569,10 +570,8 @@ impl<'a> Writer<'a> {
             let start = offset + 2;
             self.heap.get(start..start + usize::from(u16::from_le_bytes([count[0], count[1]]))).ok_or(outside)?
         };
-        let decoded = match self.handlers {
-            Some(handlers) => pssz_to_json_with::<IJson>(&schema.ir, ty, bytes, handlers),
-            None => pssz_to_json::<IJson>(&schema.ir, ty, bytes),
-        };
+        // One budget for the argument values of the query.
+        let decoded = pssz_to_json_within::<IJson>(&schema.ir, ty, bytes, self.handlers, &self.limits);
         let (json, has_unknown) = decoded.map_err(|e| format!("an argument value that is not valid: {e}"))?;
         if has_unknown {
             // Fields the schema does not know cannot be written as text.
@@ -637,6 +636,7 @@ pub fn to_graphql(schema: &GqlSchema, query: &Query, handlers: Option<&CustomHan
         parameters: &pql[units_end..heap_at],
         used: vec![None; parameter_count],
         names: &query.parameters,
+        limits: crate::pssz::dynamic::ReadLimits::default(),
     };
     writer.set(root, 0, unit_count, 0)?;
     if writer.key != query.keys.len() {

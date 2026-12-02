@@ -2011,13 +2011,18 @@ template <psio::detail::json_impl::json_family Fmt>
                                         std::span<const char> bytes, std::string &out,
                                         bool *has_unknown = nullptr,
                                         const CustomHandlers *custom = nullptr,
-                                        const JsonNames *names = nullptr)
+                                        const JsonNames *names = nullptr,
+                                        read_limits *limits = nullptr)
 {
    // The decode runs the handlers' checks; the writer need not repeat them.
+   // `limits`: what the read may do (read_limits), counted down here; null
+   // for the defaults.
    const CustomHandlers *registry = names && names->handlers() ? names->handlers() : custom;
    Value value;
    bool unknown = false;
-   if (auto status = decode_auto(schema, root, bytes, value, unknown, registry); !status.ok())
+   if (auto status = decode_auto(schema, root, bytes, value, unknown, registry,
+                                 nested_bytes::typed, limits);
+       !status.ok())
       return status;
    if (auto status = value_to_json(schema, root, format, value, out, custom, names, false);
        !status.ok())

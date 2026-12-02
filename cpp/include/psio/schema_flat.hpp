@@ -763,7 +763,8 @@ namespace psio::schema_flat
          std::uint16_t lower_record(kind k, const std::vector<Member>& members,
                                     const std::vector<Attribute>& attributes)
          {
-            pending p{.k = k};
+            pending p{};
+            p.k = k;
             p.members     = lower_members(members);
             p.ax          = {count(members.size()), 0};
             p.member_slot = 1;
@@ -777,13 +778,16 @@ namespace psio::schema_flat
          }
          std::uint16_t lower_unary(kind k, const AnyType& elem)
          {
-            pending p{.k = k, .direct = true};
+            pending p{};
+            p.k = k;
+            p.direct = true;
             p.a = lower(elem);
             return emit(p);
          }
          std::uint16_t lower_sized(kind k, const AnyType& elem, std::uint64_t n)
          {
-            pending p{.k = k};
+            pending p{};
+            p.k = k;
             p.ax.push_back(lower(elem));
             p.flags = n <= 0xFFFF ? 0 : n <= 0xFFFFFFFFull ? 1 : 2;
             for (unsigned w = 0; w < (1u << p.flags); ++w)
@@ -813,7 +817,8 @@ namespace psio::schema_flat
          }
          std::uint16_t lower_alt(const schema_types::Tuple& v)
          {
-            pending p{.k = kind::tuple};
+            pending p{};
+            p.k = kind::tuple;
             p.ax.push_back(count(v.members.size()));
             for (const auto& m : v.members)
                p.ax.push_back(lower(*m));
@@ -821,7 +826,9 @@ namespace psio::schema_flat
          }
          std::uint16_t lower_alt(const schema_types::Int& v)
          {
-            pending p{.k = kind::int_, .flags = static_cast<std::uint8_t>(v.isSigned ? 1 : 0)};
+            pending p{};
+            p.k = kind::int_;
+            p.flags = static_cast<std::uint8_t>(v.isSigned ? 1 : 0);
             if (v.bits <= 0xFFFF)
             {
                p.direct = true;
@@ -836,28 +843,34 @@ namespace psio::schema_flat
          }
          std::uint16_t lower_alt(const schema_types::Float& v)
          {
-            pending p{.k = kind::float_};
+            pending p{};
+            p.k = kind::float_;
             p.ax = {static_cast<std::uint16_t>(v.exp & 0xFFFF), static_cast<std::uint16_t>(v.exp >> 16),
                     static_cast<std::uint16_t>(v.mantissa & 0xFFFF), static_cast<std::uint16_t>(v.mantissa >> 16)};
             return emit(p);
          }
          std::uint16_t lower_alt(const schema_types::Custom& v)
          {
-            pending p{.k = kind::custom};
+            pending p{};
+            p.k = kind::custom;
             p.ax.push_back(lower(*v.type));
             p.ax.push_back(str(v.id));
             return emit(p);
          }
          std::uint16_t lower_alt(const schema_types::Resource& v)
          {
-            pending       p{.k = kind::resource, .unique = true};
+            pending p{};
+            p.k      = kind::resource;
+            p.unique = true;
             const range_t fn = lower_funcs(v.methods), at = attr_run(v.attributes);
             p.ax = {str(v.name), fn.count, fn.first, at.count, at.first};
             return emit(p);
          }
          std::uint16_t lower_alt(const schema_types::Type& v)
          {
-            pending p{.k = kind::type, .direct = true};
+            pending p{};
+            p.k = kind::type;
+            p.direct = true;
             if (auto it = named_.find(std::string_view{v.type}); it != named_.end())
                p.a = it->second;
             else
@@ -869,7 +882,8 @@ namespace psio::schema_flat
          }
          std::uint16_t lower_alt(const schema_types::Enum& v)
          {
-            pending p{.k = kind::enum_};
+            pending p{};
+            p.k = kind::enum_;
             for (const auto& e : v.members)
                if (e.value > 0xFFFF)
                   p.flags = 1;

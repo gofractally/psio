@@ -47,7 +47,7 @@ from __future__ import annotations
 import struct
 from typing import Any, Callable, Dict, List, NoReturn, Optional, Tuple
 
-from ._core import MAX_DEPTH, ROOT, Codec, Ctx, Node, _bytes, validating
+from ._core import MAX_DEPTH, ROOT, Codec, Ctx, Node, ReadLimits, _bytes, validating
 from ._json import _ESCAPE, SAFE_INTEGER, format_float, quote, value_to_json
 from ._time import text_of
 from .errors import DecodeError, EncodeError, InternalError, PsioError, SchemaError
@@ -576,7 +576,12 @@ class _Builder:
             else:
                 steps.append((lead, 2, emit, at, at + size))
                 layout_code += "%dx" % size
-        unpack = struct.Struct(layout_code).unpack_from
+        try:
+            unpack = struct.Struct(layout_code).unpack_from
+        except struct.error:
+            # A fixed region `struct` will not describe (a schema can declare one of any size): the
+            # record is `pssz_to_json`'s, whose refusal of it is the one reported.
+            raise _Whole() from None
         if struct.calcsize(layout_code) != known:
             raise SchemaError("pssz transcode: a record layout that does not add up")
         # Pruning is mandatory: the last slot a writer emits is never an absent optional.
@@ -722,7 +727,7 @@ class PsszJsonTranscoder:
     every value.
     """
 
-    __slots__ = ("_type", "_format", "_reject_unknown", "_root", "_counts")
+    __slots__ = ("_type", "_format", "_reject_unknown", "_root", "_ctx", "_counts")
 
     def __init__(self, type: SchemaType, format: str = "ijson", *, reject_unknown: bool = False) -> None:
         if not isinstance(type, SchemaType):
@@ -734,6 +739,7 @@ class PsszJsonTranscoder:
         self._reject_unknown = bool(reject_unknown)
         #: None: the whole type is given to ``pssz_to_json``.
         self._root: Optional[Emit] = None
+        self._ctx: Optional[Ctx] = None
         self._counts = (0, 1)
         codec, ref = type._codec, type._ref
         try:
@@ -745,6 +751,8 @@ class PsszJsonTranscoder:
                     or _height(ref, {}) > MAX_DEPTH // 2):
                 raise _Whole()
             builder = _Builder(codec, format == "ijson", not reject_unknown)
+            # The nodes given to the codec read under this context: its limits are set for each read.
+            self._ctx = builder.ctx
             root = builder.node(ref)
             if getattr(root, "deferred", False):
                 raise _Whole()
@@ -759,12 +767,18 @@ class PsszJsonTranscoder:
         to the codec of ``pssz_to_json``."""
         return self._counts
 
-    def to_json(self, data: Any) -> str:
+    def to_json(self, data: Any, *, limits: Optional[ReadLimits] = None) -> str:
         """The JSON / I-JSON text of the value ``data``.  Raises a ``PsioError`` for bytes ``pssz_to_json``
-        refuses."""
+        refuses.  ``limits``: what the read may do (``ReadLimits``, counted down in the object given: one
+        budget for the value); the defaults, for this read alone, when none are given.
+
+        Not for two threads at once: the limits of a read, like its record of unknown fields, are held in
+        the transcoder for the length of the call."""
         root = self._root
         if root is None:
-            return self._type.pssz_to_json(data, self._format, reject_unknown=self._reject_unknown)
+            return self._type.pssz_to_json(data, self._format, reject_unknown=self._reject_unknown, limits=limits)
+        assert self._ctx is not None
+        self._ctx.limits = limits if limits is not None else ReadLimits()
         raw = data if type(data) is bytes else _as_bytes(data)
         try:
             return validating(lambda: root(raw, 0, len(raw)))      # type: ignore[no-any-return, misc]

@@ -228,6 +228,10 @@ namespace
       std::vector<corpus> out;
       out.push_back({"conformance", schema_from(conformance("schema.bin")), json_cases(conformance("cases.json")),
                      CustomHandlers{}});
+      // Queries with parameters: every kind of argument, written and through
+      // a variable, and the values a client refuses.
+      out.push_back({"parameters", schema_from(conformance("schema.bin")),
+                     json_cases(conformance("parameters.json")), CustomHandlers{}});
       out.push_back({"rtokens", schema_from(fixture("gql_schema_rtokens.bin")),
                      json_cases(fixture("pql_rust_rtokens.json")), rtokens_handlers()});
       for (const char* model : {"gqlt", "gqls"})
@@ -309,7 +313,8 @@ TEST_CASE("pql client: the C++ fixture models", "[graphql][pql][client]")
       const corpus c{model, schema_from(fixture(std::string{"pql_cpp_"} + model + "_schema.bin")),
                      tsv_cases(model), cpp_model_handlers()};
       std::size_t  rejected = 0;
-      REQUIRE(c.cases.size() == 150);
+      // 150 generated queries, then those with arguments (with_arguments in the Rust test).
+      REQUIRE(c.cases.size() == (std::string_view{model} == "gqlt" ? 193u : 164u));
       CHECK(check(c, rejected) == c.cases.size());
    }
 }
