@@ -18,7 +18,9 @@ answer, and the rules both sides follow. It covers
 4. [the client API](#5-the-client-api) in each language, and
    [preparing ahead of time](#6-preparing-ahead-of-time);
 5. [a handle instead of the query](#7-a-handle-instead-of-the-query) (designed, not built);
-6. [the conformance corpus](#8-conformance).
+6. [the conformance corpus](#8-conformance);
+7. [what a service guarantees](#9-what-a-service-guarantees): the safety
+   rules, in one place.
 
 The implementations: Rust `psio::graphql` (service and client), C++
 `psio/graphql/pql.hpp` (service) and `pql_client.hpp` (client), TypeScript
@@ -57,8 +59,10 @@ under a union   per member type selected, in ascending member index:
 ```
 
 `argument` is the index of the argument in the field's definition; the
-arguments given are in ascending index, and `last` marks the final one. An
-argument that is not given has no unit.
+arguments given are in ascending index, each at most once, and `last` marks
+the final one. An argument that is not given has no unit. A service refuses
+units in any other order (*arguments out of order or given twice*): no
+compiler writes them, and one argument must not have two values.
 
 ### 1.2 The heap
 
@@ -98,6 +102,30 @@ an argument a value its type does not have is refused (answer `1`) before
 any field runs: a mutation is all of its fields or none. With a signature,
 units that do not fit the service's fields at all (a slot that is gone) are
 answered `2`.
+
+**The order of the checks** is the same in every service, so that a request
+with several faults gets one answer whichever service it is sent to:
+
+1. the header, the sizes it gives, the unit limit, and (with parameters)
+   the values' frame and the parameter table: `1`;
+2. the units, scanned once: nesting too deep and arguments out of order are
+   `1` whatever the signature says (neither is a matter of definitions);
+   anything else that does not fit is `2` with a signature, `1` with its
+   reason without one;
+3. the signature: `2`. A client whose query is for other definitions learns
+   that before anything else it could be told about the query (its cost,
+   its argument values), because whatever else is true it must compile
+   again;
+4. the cost limit, when the service has one: `1`;
+5. the argument values, the first one in unit order that is not a value of
+   its type: `1`. A value that does not decode is *an argument value that
+   is not valid* (so is an enum value that has no name: on the wire an
+   enum is its integer, and a service takes only the values its schema
+   names); one that decodes but has members after the ones its type has is
+   *an argument value with fields its type does not have* — an input
+   object written by a later version of the type is not passed on with
+   its new members dropped;
+6. the fields run; the response-size limit holds while they do.
 
 ## 3. Parameters
 
@@ -226,7 +254,10 @@ is on what this request's answer is. The cost limit (off unless a service
 sets it) multiplies by the page size a field's `first` / `last` argument
 gives: when that argument is a parameter, by the value this request gives it
 (its default when none is given; the assumed list size when it is null or
-not given without a default). A cap a resolver puts on a page (`first.min(100)`)
+not given without a default). A page-size argument is one named `first` or
+`last` whose type is `Int` (8, 16 or 32 bits, signed or not), and its value
+is read at the width it is declared with; a negative one is a page of
+nothing. A cap a resolver puts on a page (`first.min(100)`)
 is the resolver's, and holds whatever a request asks.
 
 **The signature** is unchanged: the fold of the fields' signatures. A field's
@@ -248,9 +279,14 @@ query and the same text compiled with its values in it have one signature.
 
 ## 4. What a compiler does with variables
 
-Compiling for one request (`Query::new`, `compile`), as before: every
-variable is replaced by the value the request gives it, or its default, and
-the query has no parameters.
+Compiling for one request (`Query::new`, `compile`): every variable is
+replaced by the value the request gives it, or its default, and the query
+has no parameters. A variable given to an argument as its whole value is
+held to rule 3 below exactly as a parameter is, and refused in the same
+words: a text is accepted or refused the same way whether it is compiled
+for one request or prepared, so an adaptor may take either path. (Rules 1,
+2 and 4 are about parameters only: a text they stop from being prepared
+still compiles for one request.)
 
 *Preparing* (`Query::prepare`, `prepare`): a variable given a value at that
 moment (the *bound* variables, usually none) is replaced as before; every
@@ -267,8 +303,15 @@ other variable an argument uses is a parameter. The rules:
    decides what is selected, and so the type of the answer. Bind it.
 3. **The declared type is the argument's.** `$id: Int!` may be given to an
    argument whose GraphQL type is `Int` (the outer `!` aside); anything else
-   is refused. A non-null variable may feed a nullable argument. A nullable
-   variable may feed a required argument only if it has a default.
+   is refused (*Variable "$id" is declared "String" and argument "id" of
+   field "item" takes "Int".*). A non-null variable may feed a nullable
+   argument. A nullable variable may feed a required argument only if it
+   has a default (*Variable "$id" may be null and argument "id" of field
+   "item" is required: declare it "Int!" or give it a default.*). This is
+   asked of every variable given to an argument whole — a parameter, one
+   bound when the query is prepared, one whose value is compiled in — and
+   not of a variable inside a list or an input object, whose value is
+   judged where it is encoded.
 4. **One parameter, one wire type.** Given to several arguments, they must
    have the same wire type (`Int` is the name of six: a `u8` argument and a
    `u32` argument cannot share a parameter).
@@ -280,12 +323,26 @@ other variable an argument uses is a parameter. The rules:
    are decided) is not a parameter.
 7. At most 255 parameters.
 
+**An input object has the members of its type and no others.** A member the
+type does not have is refused wherever a value is turned into bytes — a
+literal, a default, a variable's value, a request's value — and not dropped:
+*Argument "filter" of field "items" has a member "limit" that its type does
+not have.* when compiling, *Variable "$f" has a member "limit" that its
+type does not have.* when making a request. A request cannot carry data the
+service does not understand without the sender being told.
+
 **Making a request** from named values (`request(values)`): for each
 parameter, a name that is absent is *not given* (refused by the client when
 the parameter is REQUIRED without a default), `null` is null (refused when
 the parameter is REQUIRED, or any argument it feeds is required), anything
 else is encoded as the parameter's wire type (refused when it is not a value
 of it). Names the query does not have are ignored.
+
+A query with parameters has no request without their values: the function
+that makes the request of a compiled query from the query alone (Rust
+`service::request`, C++ `compiled_query::request()`, TypeScript
+`query.request`, Python `PqlQuery.request()`) refuses one, in every
+language with *the query has parameters: a request needs their values*.
 
 **Back to text** (`to_graphql`): a prepared query is written with its
 variables again — `query($first: Int = 25, $after: String) {…}` — each with
@@ -294,12 +351,20 @@ decoded from the heap. Preparing that text gives the same query bytes. The
 names are the ones it was prepared with, or `$p0`, `$p1`, … when only the
 bytes are at hand.
 
+A value is written as the literal GraphQL has for its type, so that the
+text is one a GraphQL service of the same schema takes: an enum's value as
+its name (`color: GREEN`, not `"GREEN"`), an integer as an integer whatever
+its size (`18446744073709551615`, not the string I-JSON has for it), an
+input object with its member names bare. A value with members its type
+does not have has no text (*an argument value with fields its type does
+not have*).
+
 ## 5. The client API
 
 | | prepare | one request | read |
 |---|---|---|---|
-| Rust | `Query::prepare(&schema, text, op, &bound, handlers)` → `Query` with `.parameters` | `query.request(&schema, &values, handlers)`; typed: `prepared::Values` + `prepared::request(signature, pql, &values)` | `query.response_json(..)`; typed: `prepared::read::<T>(answer)` |
-| C++ | `pql::prepare(schema, text, {.variables = bound})` → `compiled_query` with `.parameters` | `pql::request(schema, query, values_json)` (`pql::parameter_values` for the values alone) | `pql::read_answer(..)` |
+| Rust | `Query::prepare(&schema, text, op, &bound, handlers)` → `Query` with `.parameters` | `query.request(&schema, &values, handlers)`; typed: `prepared::Values` + `prepared::request(signature, pql, &values)`; without parameters: `service::request(&query)` → `Result` | `query.response_json(..)`; typed: `prepared::read::<T>(answer)` |
+| C++ | `pql::prepare(schema, text, {.variables = bound})` → `compiled_query` with `.parameters` | `pql::request(schema, query, values_json)` (`pql::parameter_values` for the values alone); without parameters: `query.request()` → `std::expected` | `pql::read_answer(..)` |
 | TypeScript | `prepareQuery(schema, text, { bound })` → `PqlQuery` with `.parameters` | `preparedRequest(schema, query, values)`; ahead of time: `loadPrepared(artifact).request(values)` | `readAnswer(schema, query, answer)`; ahead of time: `.readAnswer(answer)` / `.read(answer)` |
 | Python | `pql.prepare(schema, text, bound)` → `PqlQuery` with `.parameters` | `pql.prepared_request(schema, query, values)` | `pql.read_answer(schema, query, answer)` |
 
@@ -480,7 +545,13 @@ request has today.
 
   ```text
   queries[]   name, text, bound (JSON: the variables bound when it is prepared)
-              prepares: false                    — it cannot be prepared; or
+              prepares: false                    — it cannot be prepared:
+                message                          — why, in the words every
+                                                   client has for it
+                inline?                          — variables (JSON) with
+                                                   which compiling the text
+                                                   for one request is refused
+                                                   too, with that message; or
               query (hex), signature (hex, 8 bytes), graphql (the text it is
               written back as), parameters[] { name, type, required,
               nullable, default: bool },
@@ -489,9 +560,11 @@ request has today.
                         request (hex), answer (hex), response (the GraphQL JSON),
                         max_complexity?          — the cost limit the service had }
   requests[]  name, query (the name of the prepared query it was made from),
-              request (hex), answer (hex), response — requests no client
-              writes: values cut short, offsets that point nowhere, values
-              that are not of their type, a table that is not one
+              request (hex), answer (hex), response, max_complexity? —
+              requests no client writes: values cut short, offsets that
+              point nowhere, values that are not of their type, a table that
+              is not one, arguments out of order or given twice, an input
+              object with members its type does not have
   ```
 
   Every client prepares each text and must get the same query bytes,
@@ -499,3 +572,59 @@ request has today.
   bytes from each call's variables (or refuse them), and read the same
   response from each answer. A service of the same schema must give the
   same answers.
+
+  The corpus holds a query for every kind of value written in the text and
+  one for every kind as a default: each is written back as the literal
+  GraphQL has for it, and that text prepares to the same bytes.
+
+* **Two services, one answer.** The C++ test
+  `cpp/tests/graphql_pql_differential_tests.cpp` has the corpus's service
+  written again in C++. It gives every request of `prepared.json` the
+  recorded answer, byte for byte. Both it and the Rust test then make the
+  same seeded mutants of every request (bytes overwritten, bits flipped,
+  the request cut or extended, units swapped, the signature changed),
+  answer each under three sets of limits, and must agree on a digest of the
+  answers per request (`rust/psio/tests/fixtures/pql_differential.tsv`):
+  the data, the field errors, and every refusal with its reason. (A field's
+  signature is a constant of each service's own code, so each service is
+  sent its own signature for the query; everything after it is the same.)
+
+## 9. What a service guarantees
+
+The safety rules of the sections above, in one place. They hold for every
+request, whoever wrote its bytes, and in every implementation.
+
+1. **Nothing in a request makes a service read outside the request.** Every
+   unit, heap offset, parameter number, value offset and byte count is
+   checked against the size of what it is in before it is used. An
+   argument value in the heap is not read past the heap's end into the
+   values; a parameter's value cannot reach the query's heap or the offset
+   table. Bytes that nothing refers to are not looked at.
+2. **Every argument is read and validated before any field runs.** The scan
+   decodes each argument of the request once, exactly as the field will be
+   given it: strictly a value of the argument's type (a string is text, a
+   boolean is 0 or 1, a bounded value is within its bound, an enum's value
+   is one the schema names, an input object has the members of its type and
+   no others), given at most once, required ones present and not null. A
+   request with one wrong argument is refused whole, so a refused mutation
+   has run nothing.
+3. **A query is run only against the definitions it was compiled for.** The
+   signature is checked before the cost limit and before any argument's
+   value; a mismatch is answer `2` and nothing runs.
+4. **The same request gets the same bytes from every implementation**: the
+   same data, the same field errors, or the same refusal with the same
+   reason, the checks made in the same order (section 2). The differential
+   test of section 8 holds the C++ and the Rust service to it.
+5. **Limits.** At most 8192 units (by default) and 32 levels of selection
+   sets in a query, 255 parameters, 65535 bytes of heap and 65535 of
+   values, 32 arguments to a field. The answer — data and field errors —
+   is at most the service's response limit (8 MiB by default), checked
+   while it is written. A service that sets a cost limit refuses, before
+   anything runs, a query that costs more by the estimate of section 3.3,
+   which uses the page sizes this request gives, each read at its own
+   width. A resolver's own caps hold whatever a request asks.
+6. **A client is told.** What a compiler will not send, it refuses with a
+   reason at compile time or when the request is made (a value that is not
+   of its type, a member the type does not have, a query with parameters
+   and no values); what a service will not run, it answers `1` with the
+   reason or `2`. Nothing is dropped silently on either side.
