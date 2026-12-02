@@ -117,20 +117,101 @@ pub enum NestedBytes {
     Opaque,
 }
 
+/// What a reader will do for a value. These are limits of the reader, not
+/// rules of PSSZ: the bytes of a value refused under them are still that
+/// value, and a reader given other limits reads them (C++
+/// `pssz_ir::read_limits`).
+///
+/// `zero_size_elements`: a fixed-count array of elements that take no bytes
+/// (an empty record, an array of none) has nothing in the input behind its
+/// count; the schema says how many there are, and a schema from elsewhere
+/// can say 2^60. Such arrays nest and sit beside each other, so the limit is
+/// on how many zero-size elements the whole read may produce, counted down
+/// as they are produced. One `ReadLimits` given to several calls is one
+/// budget for all of them. [`ReadLimits::none`] turns it off: for a reader
+/// whose schemas are its own, or one that runs under a time limit of its
+/// host, as a wasm service does.
+#[derive(Debug)]
+pub struct ReadLimits {
+    zero_size_elements: Cell<usize>,
+}
+impl ReadLimits {
+    /// What a read is given when it is given nothing.
+    pub const DEFAULT_ZERO_SIZE_ELEMENTS: usize = 1 << 20;
+    const UNLIMITED: usize = usize::MAX;
+    /// At most `zero_size_elements` elements that take no bytes.
+    pub fn new(zero_size_elements: usize) -> Self {
+        Self { zero_size_elements: Cell::new(zero_size_elements) }
+    }
+    /// No limit.
+    pub fn none() -> Self {
+        Self::new(Self::UNLIMITED)
+    }
+    /// How many zero-size elements may still be produced (`None`: any number).
+    pub fn zero_size_elements(&self) -> Option<usize> {
+        let left = self.zero_size_elements.get();
+        (left != Self::UNLIMITED).then_some(left)
+    }
+    fn zero_size(&self, count: usize) -> PsszResult<()> {
+        let left = self.zero_size_elements.get();
+        if left != Self::UNLIMITED {
+            if count > left {
+                return Err(failure(READ_LIMIT));
+            }
+            self.zero_size_elements.set(left - count);
+        }
+        Ok(())
+    }
+}
+impl Default for ReadLimits {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_ZERO_SIZE_ELEMENTS)
+    }
+}
+/// The message of a value refused under [`ReadLimits`]: the bytes were not
+/// found malformed, the read was not done.
+pub const READ_LIMIT: &str = "pssz dynamic: the value has more zero-size elements than the reader's limit";
+/// Whether `error` is a refusal under [`ReadLimits`].
+pub fn refused_by_read_limits(error: &PsszError) -> bool {
+    error.message() == READ_LIMIT
+}
+
 /// What a binary entry point is given besides the schema: the registry of
 /// custom handlers (their `check`s run, and a strict registry requires a
-/// handler for every custom node) and how `Nested` bytes are treated.
+/// handler for every custom node), how `Nested` bytes are treated, and what
+/// a read may do (`None`: [`ReadLimits::default`], for this call alone).
 #[derive(Clone, Copy, Default)]
 pub struct Options<'a> {
     pub handlers: Option<&'a CustomHandlers>,
     pub nested: NestedBytes,
+    pub limits: Option<&'a ReadLimits>,
 }
 impl<'a> Options<'a> {
     pub fn handlers(handlers: &'a CustomHandlers) -> Self {
-        Self { handlers: Some(handlers), nested: NestedBytes::Typed }
+        Self { handlers: Some(handlers), nested: NestedBytes::Typed, limits: None }
     }
     pub fn opaque_nested() -> Self {
-        Self { handlers: None, nested: NestedBytes::Opaque }
+        Self { handlers: None, nested: NestedBytes::Opaque, limits: None }
+    }
+    /// These options, reading under `limits`.
+    pub fn limits(self, limits: &'a ReadLimits) -> Self {
+        Self { limits: Some(limits), ..self }
+    }
+}
+
+/// The limits a codec reads under: the caller's, or its own defaults (shared
+/// with the codecs it makes for the inner values of the same read).
+#[derive(Clone)]
+enum Limits<'a> {
+    Given(&'a ReadLimits),
+    Own(std::rc::Rc<ReadLimits>),
+}
+impl Limits<'_> {
+    fn get(&self) -> &ReadLimits {
+        match self {
+            Limits::Given(limits) => limits,
+            Limits::Own(limits) => limits,
+        }
     }
 }
 
@@ -1069,6 +1150,8 @@ struct Codec<'a> {
     /// The error returned is a handler's (a violated invariant, or a
     /// missing handler under a strict registry), not a structural one.
     check_failed: Cell<bool>,
+    /// What the read may still do (`ReadLimits`).
+    limits: Limits<'a>,
 }
 
 impl<'a> Codec<'a> {
@@ -1089,6 +1172,10 @@ impl<'a> Codec<'a> {
             handlers: options.handlers.filter(|handlers| handlers.checks_values()),
             opaque: options.nested == NestedBytes::Opaque,
             check_failed: Cell::new(false),
+            limits: match options.limits {
+                Some(limits) => Limits::Given(limits),
+                None => Limits::Own(std::rc::Rc::new(ReadLimits::default())),
+            },
         })
     }
     /// The automatic-profile codec of the same schema: the profile of the
@@ -1105,6 +1192,7 @@ impl<'a> Codec<'a> {
             handlers: if handlers { self.handlers } else { None },
             opaque,
             check_failed: Cell::new(false),
+            limits: self.limits.clone(),
         }
     }
     /// The `check`s of the custom nodes `input` passes through on the way to
@@ -1973,6 +2061,7 @@ impl<'a> Codec<'a> {
                 handlers: None,
                 opaque: true,
                 check_failed: Cell::new(false),
+                limits: self.limits.clone(),
             };
             let wire = raw.decode_sequence(shape.element, bytes, shape.max, false, w, n)?;
             raw.assoc_keys(&shape, &wire)?
@@ -2379,6 +2468,10 @@ impl<'a> Codec<'a> {
         if element.fixed {
             if count.checked_mul(element.size) != Some(bytes.len()) {
                 return Err(failure("pssz dynamic: fixed array span mismatch"));
+            }
+            if element.size == 0 {
+                // Nothing in the input stands behind the count.
+                self.limits.get().zero_size(count)?;
             }
             spans
                 .try_reserve(count)

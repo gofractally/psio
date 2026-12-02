@@ -1951,6 +1951,25 @@ pub fn pssz_to_json<F: JsonFormat>(
     Ok((text, decoded.has_unknown))
 }
 
+/// [`pssz_to_json`] / [`pssz_to_json_with`], reading under `limits`
+/// ([`super::ReadLimits`], counted down here).
+pub fn pssz_to_json_within<F: JsonFormat>(
+    schema: &Schema,
+    root: &AnyType,
+    bytes: &[u8],
+    handlers: Option<&CustomHandlers>,
+    limits: &super::ReadLimits,
+) -> Result<(String, bool), SchemaJsonError> {
+    let options = Options { handlers, nested: super::NestedBytes::Typed, limits: Some(limits) };
+    let decoded = super::decode_compatible_with::<Pssz>(schema, root, bytes, options)?;
+    let text = match handlers {
+        // The decode ran the handlers' checks; the writer need not repeat them.
+        Some(handlers) => write_value::<F>(schema, root, &decoded.value, Some(handlers), false)?,
+        None => from_value::<F>(schema, root, &decoded.value, None)?,
+    };
+    Ok((text, decoded.has_unknown))
+}
+
 /// [`pssz_to_json`] with the handlers of the schema's custom text forms.
 pub fn pssz_to_json_with<F: JsonFormat>(
     schema: &Schema,

@@ -1249,6 +1249,7 @@ template <std::size_t W> class Codec
          Codec<0> codec(schema, customs);
          codec.opaque_nested = opaque_nested;
          codec.allow_unknown = allow_unknown;
+         codec.limits = limits ? limits : &own_limits;  // one budget, the inner value's too
          auto status = codec.decode_at(type, bytes, out, n);
          has_unknown |= codec.has_unknown;
          check_failed |= codec.check_failed;

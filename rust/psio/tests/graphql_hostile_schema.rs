@@ -164,3 +164,37 @@ fn a_hostile_schema_with_hostile_answers_is_an_answer_or_an_error() {
     );
     assert!(read + refused == files.len());
 }
+
+/// The limit on zero-size elements is the reader's, not the format's: off,
+/// the same bytes are read; on, they are refused, and the refusal says so.
+#[test]
+fn the_zero_size_element_limit_is_the_readers_to_set() {
+    use psio::pssz::dynamic::{self, json, Options, ReadLimits};
+    use psio::pssz::schema_ir::{AnyType, AnyValue, Array, Schema, Struct};
+    use psio::{Json, Pssz};
+    let schema = Schema::default();
+    let empty = AnyType::new(AnyValue::Struct(Struct { members: vec![], attributes: vec![] }));
+    let inner = AnyType::new(AnyValue::Array(Array { r#type: Box::new(empty), len: 1000 }));
+    let ty = AnyType::new(AnyValue::Array(Array { r#type: Box::new(inner), len: 3000 })); // 3,000,000 elements
+
+    // The defaults refuse it, as a refusal and not as malformed bytes.
+    let refused = dynamic::decode_compatible::<Pssz>(&schema, &ty, &[]).unwrap_err();
+    assert!(dynamic::refused_by_read_limits(&refused), "{refused:?}");
+
+    // A reader that says so reads it.
+    let none = ReadLimits::none();
+    let read = dynamic::decode_compatible_with::<Pssz>(&schema, &ty, &[], Options::default().limits(&none));
+    assert!(read.is_ok());
+    assert_eq!(none.zero_size_elements(), None);
+
+    // One budget across calls: 3,003,000 are asked for (the 3,000 outer
+    // elements take no bytes either), twice.
+    let budget = ReadLimits::new(5_000_000);
+    assert!(json::pssz_to_json_within::<Json>(&schema, &ty, &[], None, &budget).is_ok());
+    assert_eq!(budget.zero_size_elements(), Some(5_000_000 - 3_003_000));
+    assert!(json::pssz_to_json_within::<Json>(&schema, &ty, &[], None, &budget).is_err());
+
+    // Bytes that are wrong are not a refusal under the limits.
+    let wrong = dynamic::decode_compatible::<Pssz>(&schema, &ty, &[0]).unwrap_err();
+    assert!(!dynamic::refused_by_read_limits(&wrong), "{wrong:?}");
+}
