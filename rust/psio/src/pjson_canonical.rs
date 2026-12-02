@@ -588,7 +588,8 @@ fn number(raw: &[u8], out: &mut Vec<u8>, mode: Mode) -> PjsonResult<()> {
     match d.as_integer() {
         Some(whole) => push_integer(out, d.neg, whole),
         None => {
-            let mantissa = if d.neg { -(d.mag as i128) } else { d.mag as i128 };
+            // (The least mantissa, -2^127, is its own negation.)
+            let mantissa = if d.neg { (d.mag as i128).wrapping_neg() } else { d.mag as i128 };
             push_decimal_frame(out, ((mantissa << 1) ^ (mantissa >> 127)) as u128, d.scale);
         }
     }
