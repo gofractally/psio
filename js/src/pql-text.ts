@@ -7,7 +7,8 @@
 //   pql become field names again, its response keys become aliases, and its
 //   argument values become literals. Compiling that text gives the same pql
 //   and the same keys, so a query that was stored or sent as bytes can be
-//   shown, logged or edited.
+//   shown, logged or edited. The parameters of a prepared query are written
+//   as its variables again.
 // * `toSdl` writes the schema in GraphQL's schema definition language.
 //
 // pql and keys may come from anywhere, so every unit, heap offset and schema
@@ -15,6 +16,7 @@
 // `PqlTextError` and nothing else.
 
 import { PqlError, pqlArgCodec, type PqlArg, type PqlField, type PqlFieldType, type PqlQuery, type PqlSchema } from './pql.js';
+import { PQL_PARAM_DEFAULT, PQL_PARAM_REQUIRED, sameWire } from './pql-wire.js';
 import { customScalars } from './pql-introspection.js';
 import type { PsszCustomHandlers } from './pssz.js';
 
@@ -203,7 +205,16 @@ class Writer {
     private readonly heap: Uint8Array,
     private readonly keys: readonly string[],
     private readonly handlers: PsszCustomHandlers | undefined,
-  ) {}
+    /** The parameter table: 4 bytes per parameter. */
+    private readonly parameters: Uint8Array,
+    /** The parameters' names, when they are known. */
+    private readonly names: readonly { name: string }[],
+  ) {
+    this.used = new Array<PqlArg | null>(parameters.length / 4).fill(null);
+  }
+
+  /** Per parameter, the argument that first uses it: its type is the parameter's. */
+  private readonly used: (PqlArg | null)[];
 
   /** The unit at `at`, which must be inside the set that ends at `end`. */
   private unit(at: number, end: number): number {
@@ -327,14 +338,57 @@ class Writer {
           if (!arg.optional) fail('null for an argument that is not optional');
           this.out.push('null');
           break;
-        default:
-          fail(MALFORMED);
+        default: {
+          const number = unit & 0xff;
+          if (number >= this.used.length) fail('no such parameter');
+          const first = this.used[number];
+          if (!first) this.used[number] = arg;
+          else if (first.type_name !== arg.type_name || !sameWire(first.ty, arg.ty))
+            fail('a parameter given to arguments of different types');
+          this.out.push('$', this.parameterName(number));
+        }
       }
       if (unit & 0x8000) break;
     }
     if (field.args.some((arg, index) => !arg.optional && !given.has(index))) fail('a required argument is missing');
     this.out.push(')');
     return at;
+  }
+
+  /** The name of parameter `number`: the one the query was prepared with, or `p<number>` when the names are not known. */
+  private parameterName(number: number): string {
+    if (this.names.length === 0) return `p${number}`;
+    const name = this.names[number]?.name;
+    if (typeof name !== 'string' || !NAME.test(name)) fail(`the parameter name ${JSON.stringify(name)} is not a GraphQL name`);
+    return name;
+  }
+
+  /**
+   * The definitions of the parameters, as `($a: Int!, $b: String = "x") `.
+   * The body is written already: what uses a parameter says its type.
+   */
+  definitions(): string {
+    const body = this.out.splice(0);
+    this.out.push('(');
+    this.used.forEach((arg, number) => {
+      if (!arg) fail('a parameter that no argument uses');
+      const entry = this.parameters.subarray(4 * number, 4 * number + 4);
+      const flags = entry[0] | (entry[1] << 8);
+      const offset = entry[2] | (entry[3] << 8);
+      if (flags & ~(PQL_PARAM_REQUIRED | PQL_PARAM_DEFAULT)) fail(MALFORMED);
+      if (number > 0) this.out.push(', ');
+      this.out.push('$', this.parameterName(number), ': ', arg.type_name);
+      if (flags & PQL_PARAM_REQUIRED) this.out.push('!');
+      else if (!arg.optional && !(flags & PQL_PARAM_DEFAULT)) fail('a parameter that may be null for an argument that is required');
+      if (flags & PQL_PARAM_DEFAULT) {
+        this.out.push(' = ');
+        this.heapValue(arg, offset);
+      } else if (offset !== 0) fail(MALFORMED);
+    });
+    this.out.push(') ');
+    const text = this.out.join('');
+    this.out.splice(0, this.out.length, ...body);
+    return text;
   }
 
   private codec(arg: PqlArg) {
@@ -384,37 +438,52 @@ class Writer {
  * `... on Member { ... }` for each member; an argument value in the heap is
  * decoded with the schema and written as a literal.
  *
- * Fragments, variables and directives are not recovered: the compiler
- * resolved them, and pql does not hold them.
+ * Fragments, directives and the variables that were given a value when the
+ * query was compiled are not recovered: the compiler resolved them, and pql
+ * does not hold them. The parameters of a prepared query are written as its
+ * variables again — `query($id: Int!, $first: Int = 25) {` — each with the
+ * type of the argument it is given to and its default, and preparing that
+ * text (`prepareQuery`) gives the same pql. Their names are those of
+ * `query.parameters`; `$p0`, `$p1`, … when that is absent or empty.
  *
  * `query.pql` and `query.keys` need not come from the compiler: anything
  * that is not a well-formed query against `schema` throws a `PqlTextError`.
  */
 export function toGraphql(
-  schema: PqlSchema, query: Pick<PqlQuery, 'pql' | 'keys'>, options?: { handlers?: PsszCustomHandlers },
+  schema: PqlSchema, query: Pick<PqlQuery, 'pql' | 'keys'> & { parameters?: readonly { name: string }[] },
+  options?: { handlers?: PsszCustomHandlers },
 ): string {
   try {
     const pql = query?.pql;
     const keys = query?.keys;
     if (!(pql instanceof Uint8Array) || !Array.isArray(keys)) fail('not a pql query');
-    if (pql.length < 8 || pql[0] !== 0x70 || pql[1] !== 1 || pql[3] !== 0) fail('not a pql query');
+    if (pql.length < 8 || pql[0] !== 0x70 || pql[1] !== 1) fail('not a pql query');
+    const parameterCount = pql[3];
     const unitCount = pql[4] | (pql[5] << 8);
     const heapBytes = pql[6] | (pql[7] << 8);
     const unitsEnd = 8 + 2 * unitCount;
-    if (pql.length !== unitsEnd + heapBytes) fail('the size does not match the header');
+    const heapAt = unitsEnd + 4 * parameterCount;
+    if (pql.length !== heapAt + heapBytes) fail('the size does not match the header');
     let root: number;
     let prefix = '';
-    if (pql[2] === 0) root = schema.query;
-    else if (pql[2] === 1) {
+    if (pql[2] === 0) {
+      root = schema.query;
+      if (parameterCount > 0) prefix = 'query';
+    } else if (pql[2] === 1) {
       if (schema.mutation === null) fail('a mutation for a schema that has none');
       root = schema.mutation;
-      prefix = 'mutation ';
+      prefix = parameterCount > 0 ? 'mutation' : 'mutation ';
     } else fail('not a pql query');
-    const writer = new Writer(schema, pql.subarray(8, unitsEnd), pql.subarray(unitsEnd), keys, options?.handlers);
-    writer.out.push(prefix);
+    const names = query.parameters ?? [];
+    if (!Array.isArray(names)) fail('the parameter names are not a list');
+    if (names.length !== 0 && names.length !== parameterCount) fail('the parameter names are not one per parameter');
+    const writer = new Writer(
+      schema, pql.subarray(8, unitsEnd), pql.subarray(heapAt), keys, options?.handlers, pql.subarray(unitsEnd, heapAt), names,
+    );
     writer.set(root, 0, unitCount, 0);
     if (writer.key !== keys.length) fail('more keys than fields');
-    return writer.out.join('');
+    const definitions = parameterCount === 0 ? '' : writer.definitions();
+    return prefix + definitions + writer.out.join('');
   } catch (e) {
     if (e instanceof PqlTextError) throw e;
     throw new PqlTextError(`${MALFORMED}: ${e instanceof Error ? e.message : String(e)}`, { cause: e });

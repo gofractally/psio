@@ -2055,6 +2055,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "psio-pql-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "psio",
+ "quote",
+ "serde_json",
+ "syn 1.0.109",
+]
+
+[[package]]
 name = "psio-serde-json-stock"
 version = "0.0.0"
 dependencies = [

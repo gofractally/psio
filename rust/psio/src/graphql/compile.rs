@@ -16,9 +16,13 @@
 //! Not here: interfaces, subscriptions, and introspection (`__schema`,
 //! `__type`; see `introspection.rs` for answering those from the schema).
 
-use super::exec::{fold, member_signature, FieldError, ARGS, INDEX, ON, SET, SIGNATURE_START, TYPENAME, TYPENAME_SIGNATURE};
-use super::parser::{self, Directive, Document, Field as AstField, Operation, OperationKind, Pos, Selection, Value};
-use super::schema::{FieldType, GqlSchema, ObjectType};
+use super::exec::{
+    fold, member_signature, FieldError, ARGS, INDEX, ON, PARAMETER, PARAM_DEFAULT, PARAM_REQUIRED, SET, SIGNATURE_START,
+    TYPENAME, TYPENAME_SIGNATURE,
+};
+use super::parser::{self, Directive, Document, Field as AstField, Operation, OperationKind, Pos, Selection, TypeExpr, Value};
+use super::prepared::Values;
+use super::schema::{Arg, FieldType, GqlSchema, ObjectType};
 use crate::pssz::dynamic::json::{json_to_pssz, json_to_pssz_with, CustomHandlers};
 use crate::pssz::dynamic::transcode::JsonTranscoder;
 use crate::pssz::{Pssz, PsszResult};
@@ -90,6 +94,92 @@ struct Compiler<'a> {
     /// Selections visited so far: fragments that spread fragments can make
     /// a short text expand without bound.
     visited: std::cell::Cell<u32>,
+    /// Preparing: a variable `variables` has no value for is a parameter,
+    /// and its value is each request's.
+    prepare: bool,
+    /// Preparing: per variable definition, what its uses as a parameter
+    /// have said of it so far.
+    uses: Vec<Option<Use<'a>>>,
+    /// Preparing: the argument units that name a parameter, and the
+    /// definition each names (numbered once it is known which are used).
+    parameter_units: Vec<(usize, usize)>,
+}
+
+/// A parameter, from its first use.
+struct Use<'a> {
+    arg: &'a Arg,
+    /// The heap offset of its default.
+    default: Option<u16>,
+    /// Every argument it is given to may be null.
+    optional: bool,
+}
+
+/// What an argument is given.
+enum Given<'a> {
+    Null,
+    Value(&'a Value),
+    /// The variable definition whose value each request gives.
+    Parameter(usize),
+}
+
+/// A variable's declared type as text: `[String!]!`.
+fn type_text(ty: &TypeExpr, out: &mut String) {
+    match ty {
+        TypeExpr::Named(name) => out.push_str(name),
+        TypeExpr::List(inner) => {
+            out.push('[');
+            type_text(inner, out);
+            out.push(']');
+        }
+        TypeExpr::NonNull(inner) => {
+            type_text(inner, out);
+            out.push('!');
+        }
+    }
+}
+
+/// A value as JSON text. A variable has no place in it.
+fn value_json(value: &Value, depth: usize, out: &mut String) -> Result<(), &'static str> {
+    if depth > MAX_DEPTH {
+        return Err("The value is nested too deeply.");
+    }
+    match value {
+        Value::Variable(_) => return Err("A variable's value cannot hold a variable."),
+        Value::Int(text) if wide_integer(text) => json_string(text, out),
+        Value::Int(text) | Value::Float(text) => out.push_str(text),
+        Value::String(text) | Value::Enum(text) => json_string(text, out),
+        Value::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Null => out.push_str("null"),
+        Value::List(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                value_json(item, depth + 1, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(members) => {
+            out.push('{');
+            for (i, (name, item)) in members.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_string(name, out);
+                out.push(':');
+                value_json(item, depth + 1, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+/// I-JSON writes an integer beyond 2^53 - 1 as a string; GraphQL has it as
+/// a plain integer literal.
+fn wide_integer(text: &str) -> bool {
+    text.trim_start_matches('-').len() > 15 && text.parse::<i128>().map_or(true, |v| v.unsigned_abs() > (1u128 << 53) - 1)
 }
 
 /// The most selections a query may have once its fragments are expanded.
@@ -136,24 +226,121 @@ impl<'a> Compiler<'a> {
         Ok(self.variables.get(name).or(definition.default.as_ref()))
     }
 
+    /// Preparing: the definition of the variable `name` when it is a
+    /// parameter (it is defined, and was given no value to compile in).
+    fn parameter(&self, name: &str) -> Option<usize> {
+        if !self.prepare || self.variables.contains_key(name) {
+            return None;
+        }
+        self.operation.variables.iter().position(|v| v.name == name)
+    }
+
+    /// The use of parameter `definition` as the argument `arg`: its unit
+    /// (the parameter is numbered when the query is whole). Its first use
+    /// says what type it has and puts its default in the heap; every other
+    /// use must be at that type.
+    fn parameter_unit(&mut self, definition: usize, arg: &'a Arg, field: &'a AstField) -> Result<(), CompileError> {
+        let operation: &'a Operation = self.operation;
+        let variable = &operation.variables[definition];
+        let (declared, required) = match &variable.ty {
+            TypeExpr::NonNull(inner) => (&**inner, true),
+            other => (other, false),
+        };
+        let mut text = String::new();
+        type_text(declared, &mut text);
+        if text != arg.type_name.replace(' ', "") {
+            return error(
+                field.pos,
+                format!(
+                    "Variable \"${}\" is declared \"{text}\" and argument \"{}\" of field \"{}\" takes \"{}\".",
+                    variable.name, arg.name, field.name, arg.type_name
+                ),
+            );
+        }
+        let default = variable.default.as_ref().filter(|value| **value != Value::Null);
+        if !arg.optional && !required && default.is_none() {
+            return error(
+                field.pos,
+                format!(
+                    "Variable \"${}\" may be null and argument \"{}\" of field \"{}\" is required: declare it \"{text}!\" or give it a default.",
+                    variable.name, arg.name, field.name
+                ),
+            );
+        }
+        match &mut self.uses[definition] {
+            Some(first) if first.arg.ty != arg.ty => {
+                return error(
+                    field.pos,
+                    format!(
+                        "Variable \"${}\" is given to arguments of different types (\"{}\" and \"{}\"): a parameter has one.",
+                        variable.name, first.arg.name, arg.name
+                    ),
+                )
+            }
+            Some(first) => first.optional &= arg.optional,
+            None => {
+                let default = match default {
+                    Some(value) => Some(self.heap_value(arg, value, field)?),
+                    None => None,
+                };
+                self.uses[definition] = Some(Use { arg, default, optional: arg.optional });
+            }
+        }
+        self.parameter_units.push((self.units.len(), definition));
+        Ok(())
+    }
+
+    /// Puts `value`, the PSSZ of the type of `arg`, in the heap: as it is
+    /// when the type has a fixed size, else after its byte count.
+    fn heap_value(&mut self, arg: &Arg, value: &'a Value, field: &AstField) -> Result<u16, CompileError> {
+        let schema = self.schema;
+        let mut text = String::new();
+        self.json(value, field.pos, 0, &mut text)?;
+        let encoded = match self.handlers {
+            Some(handlers) => json_to_pssz_with::<IJson>(&schema.ir, &arg.ty, text.as_bytes(), handlers),
+            None => json_to_pssz::<IJson>(&schema.ir, &arg.ty, text.as_bytes()),
+        };
+        let Ok(encoded) = encoded else {
+            return error(
+                field.pos,
+                format!("Argument \"{}\" of field \"{}\" has an invalid value: {text}", arg.name, field.name),
+            );
+        };
+        let layout = crate::pssz::dynamic::layout::<Pssz>(&schema.ir, &arg.ty)
+            .map_err(|e| CompileError { message: e.to_string(), pos: field.pos })?;
+        let at = self.heap.len();
+        if !layout.fixed {
+            let Ok(count) = u16::try_from(encoded.len()) else {
+                return error(field.pos, format!("Argument \"{}\" is too large.", arg.name));
+            };
+            self.heap.extend_from_slice(&count.to_le_bytes());
+        }
+        self.heap.extend_from_slice(&encoded);
+        let (Ok(at), true) = (u16::try_from(at), self.heap.len() <= usize::from(u16::MAX)) else {
+            return error(field.pos, "The query's arguments are too large.");
+        };
+        Ok(at)
+    }
+
     /// `value` as JSON text, variables substituted.
     fn json(&self, value: &'a Value, pos: Pos, depth: usize, out: &mut String) -> Result<(), CompileError> {
         if depth > MAX_DEPTH {
             return error(pos, "The value is nested too deeply.");
         }
         match value {
+            Value::Variable(name) if self.parameter(name).is_some() => {
+                return error(
+                    pos,
+                    format!(
+                        "Variable \"${name}\" is inside a list or an input object: a parameter is a whole argument value. Give it a value when the query is prepared, or pass the whole argument as one variable."
+                    ),
+                )
+            }
             Value::Variable(name) => match self.variable(name, pos)? {
                 Some(inner) => self.json(inner, pos, depth + 1, out)?,
                 None => out.push_str("null"),
             },
-            // I-JSON writes an integer beyond 2^53 - 1 as a string; GraphQL
-            // has it as a plain integer literal.
-            Value::Int(text)
-                if text.trim_start_matches('-').len() > 15
-                    && text.parse::<i128>().map_or(true, |v| v.unsigned_abs() > (1u128 << 53) - 1) =>
-            {
-                json_string(text, out)
-            }
+            Value::Int(text) if wide_integer(text) => json_string(text, out),
             Value::Int(text) | Value::Float(text) => out.push_str(text),
             Value::String(text) | Value::Enum(text) => json_string(text, out),
             Value::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -204,6 +391,14 @@ impl<'a> Compiler<'a> {
                 return error(directive.pos, format!("Directive \"@{}\" needs the argument \"if\".", directive.name));
             };
             let condition = match condition {
+                Value::Variable(name) if self.parameter(name).is_some() => {
+                    return error(
+                        directive.pos,
+                        format!(
+                            "Variable \"${name}\" decides what is selected, and so the type of the answer: it cannot be a parameter. Give it a value when the query is prepared."
+                        ),
+                    )
+                }
                 Value::Variable(name) => self.variable(name, directive.pos)?,
                 other => Some(other),
             };
@@ -449,7 +644,7 @@ impl<'a> Compiler<'a> {
             }
 
             // The arguments that are given, by parameter index.
-            let mut given: Vec<(usize, Option<&'a Value>)> = Vec::new();
+            let mut given: Vec<(usize, Given<'a>)> = Vec::new();
             for (name, value) in &field.arguments {
                 let Some(index) = described.args.iter().position(|a| a.name == *name) else {
                     return error(field.pos, format!("Unknown argument \"{name}\" on field \"{}\".", field.name));
@@ -458,19 +653,27 @@ impl<'a> Compiler<'a> {
                     return error(field.pos, format!("Argument \"{name}\" is given twice."));
                 }
                 let value = match value {
-                    Value::Variable(variable) => self.variable(variable, field.pos)?,
+                    Value::Variable(variable) => match self.parameter(variable) {
+                        Some(definition) => {
+                            given.push((index, Given::Parameter(definition)));
+                            continue;
+                        }
+                        None => self.variable(variable, field.pos)?,
+                    },
                     other => Some(other),
                 };
                 match value {
                     // A variable with no value: the argument is not given.
                     None => (),
-                    Some(Value::Null) => given.push((index, None)),
-                    Some(value) => given.push((index, Some(value))),
+                    Some(Value::Null) => given.push((index, Given::Null)),
+                    Some(value) => given.push((index, Given::Value(value))),
                 }
             }
             for (index, arg) in described.args.iter().enumerate() {
                 let value = given.iter().find(|(i, _)| *i == index);
-                if !arg.optional && !matches!(value, Some((_, Some(_)))) {
+                // (Whether a parameter may feed a required argument is
+                // asked where its unit is written.)
+                if !arg.optional && !matches!(value, Some((_, Given::Value(_) | Given::Parameter(_)))) {
                     return error(
                         field.pos,
                         format!("Argument \"{}\" of field \"{}\" is required.", arg.name, field.name),
@@ -491,9 +694,17 @@ impl<'a> Compiler<'a> {
             for (n, (index, value)) in given.iter().enumerate() {
                 let head = if n + 1 == given.len() { 0x8000 } else { 0 } | (*index as u16) << 10;
                 let arg = &described.args[*index];
-                let Some(value) = value else {
-                    self.units.push(head | 2 << 8);
-                    continue;
+                let value = match value {
+                    Given::Null => {
+                        self.units.push(head | 2 << 8);
+                        continue;
+                    }
+                    Given::Parameter(definition) => {
+                        self.parameter_unit(*definition, arg, field)?;
+                        self.units.push(head | PARAMETER << 8);
+                        continue;
+                    }
+                    Given::Value(value) => *value,
                 };
                 // A small non-negative integer for an integer type: in the unit.
                 let wire = schema.ir.wire(&arg.ty).map_err(|e| CompileError { message: e.to_string(), pos: field.pos })?;
@@ -507,31 +718,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
-                let mut text = String::new();
-                self.json(value, field.pos, 0, &mut text)?;
-                let encoded = match self.handlers {
-                    Some(handlers) => json_to_pssz_with::<IJson>(&schema.ir, &arg.ty, text.as_bytes(), handlers),
-                    None => json_to_pssz::<IJson>(&schema.ir, &arg.ty, text.as_bytes()),
-                };
-                let Ok(encoded) = encoded else {
-                    return error(
-                        field.pos,
-                        format!("Argument \"{}\" of field \"{}\" has an invalid value: {text}", arg.name, field.name),
-                    );
-                };
-                let layout = crate::pssz::dynamic::layout::<Pssz>(&schema.ir, &arg.ty)
-                    .map_err(|e| CompileError { message: e.to_string(), pos: field.pos })?;
-                let at = self.heap.len();
-                if !layout.fixed {
-                    let Ok(count) = u16::try_from(encoded.len()) else {
-                        return error(field.pos, format!("Argument \"{}\" is too large.", arg.name));
-                    };
-                    self.heap.extend_from_slice(&count.to_le_bytes());
-                }
-                self.heap.extend_from_slice(&encoded);
-                let (Ok(at), true) = (u16::try_from(at), self.heap.len() <= usize::from(u16::MAX)) else {
-                    return error(field.pos, "The query's arguments are too large.");
-                };
+                let at = self.heap_value(arg, value, field)?;
                 self.units.push(head | 1 << 8);
                 self.units.push(at);
             }
@@ -567,6 +754,31 @@ pub struct Query {
     /// What the query expects of the fields it uses (`exec::fold`): a
     /// service whose fields differ does not run it.
     pub signature: u64,
+    /// The parameters of a prepared query ([`Query::prepare`]), in the
+    /// order a request gives their values. Empty for a query whose
+    /// arguments are all in it.
+    pub parameters: Vec<Parameter>,
+}
+
+/// One parameter of a prepared query: a variable of its text whose value
+/// each request gives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parameter {
+    /// The variable's name, without the `$`.
+    pub name: String,
+    /// The GraphQL type of the arguments it is given to, without the outer
+    /// `!` (`Int`, `[String!]`).
+    pub type_name: String,
+    /// The wire type of its value.
+    pub ty: AnyType,
+    /// Declared non-null (`$id: Int!`): null is not a value of it, and a
+    /// request must give it one unless it has a default.
+    pub required: bool,
+    /// Null is a value a request may give it: it was not declared non-null,
+    /// and no argument it is given to is required.
+    pub nullable: bool,
+    /// The value used by a request that gives none. It is in the query.
+    pub default: Option<Value>,
 }
 
 impl Query {
@@ -583,6 +795,28 @@ impl Query {
         Self::from_document(schema, &doc, operation, variables, handlers)
     }
 
+    /// Compiles `text` once, for many requests: a variable that `bound` has
+    /// no value for becomes a *parameter* ([`Query::parameters`]), and each
+    /// request gives its value ([`Query::request`]) without compiling
+    /// anything. `bound` is for the variables that cannot be parameters
+    /// (those `@skip` / `@include` test, those inside a list or an input
+    /// object) and is usually empty.
+    ///
+    /// A parameter is a whole argument value. Its type is that of the
+    /// argument it is given to, which its declaration must name; given to
+    /// several, they must have one wire type. A default is compiled into
+    /// the query. A variable no argument uses is not a parameter.
+    pub fn prepare(
+        schema: &GqlSchema,
+        text: &str,
+        operation: Option<&str>,
+        bound: &Variables,
+        handlers: Option<&CustomHandlers>,
+    ) -> Result<Self, CompileError> {
+        let doc = parser::parse(text).map_err(|e| CompileError { message: e.message, pos: e.pos })?;
+        Self::compile(schema, &doc, operation, bound, handlers, true)
+    }
+
     /// [`Query::new`] for a document that is already parsed.
     pub fn from_document(
         schema: &GqlSchema,
@@ -590,6 +824,17 @@ impl Query {
         operation: Option<&str>,
         variables: &Variables,
         handlers: Option<&CustomHandlers>,
+    ) -> Result<Self, CompileError> {
+        Self::compile(schema, doc, operation, variables, handlers, false)
+    }
+
+    fn compile(
+        schema: &GqlSchema,
+        doc: &Document,
+        operation: Option<&str>,
+        variables: &Variables,
+        handlers: Option<&CustomHandlers>,
+        prepare: bool,
     ) -> Result<Self, CompileError> {
         let selected = match operation {
             Some(name) => doc.operations.iter().find(|o| o.name.as_deref() == Some(name)),
@@ -606,7 +851,8 @@ impl Query {
             (OperationKind::Subscription, _) => return error(selected.pos, "Subscriptions are not supported."),
         };
         for variable in &selected.variables {
-            if !variables.contains_key(&variable.name)
+            if !prepare
+                && !variables.contains_key(&variable.name)
                 && variable.default.is_none()
                 && matches!(variable.ty, parser::TypeExpr::NonNull(_))
             {
@@ -626,15 +872,44 @@ impl Query {
             positions: Vec::new(),
             signature: SIGNATURE_START,
             visited: std::cell::Cell::new(0),
+            prepare,
+            uses: selected.variables.iter().map(|_| None).collect(),
+            parameter_units: Vec::new(),
         };
         compiler.set(root, &[&selected.selection], selected.pos, 0)?;
         let Ok(unit_count) = u16::try_from(compiler.units.len()) else {
             return error(selected.pos, "The query is too large.");
         };
-        let mut pql = vec![b'p', 1, op, 0];
+        // The parameters: the variables an argument uses, in the order they
+        // are defined. Each use is numbered now that this is known.
+        let mut parameters = Vec::new();
+        let mut table: Vec<u16> = Vec::new();
+        let mut numbers: Vec<u16> = vec![0; selected.variables.len()];
+        for (definition, (variable, used)) in selected.variables.iter().zip(&compiler.uses).enumerate() {
+            let Some(used) = used else { continue };
+            numbers[definition] = parameters.len() as u16;
+            let required = matches!(variable.ty, TypeExpr::NonNull(_));
+            table.push(if required { PARAM_REQUIRED } else { 0 } | if used.default.is_some() { PARAM_DEFAULT } else { 0 });
+            table.push(used.default.unwrap_or(0));
+            parameters.push(Parameter {
+                name: variable.name.clone(),
+                type_name: used.arg.type_name.clone(),
+                ty: used.arg.ty.clone(),
+                required,
+                nullable: !required && used.optional,
+                default: variable.default.clone().filter(|value| *value != Value::Null),
+            });
+        }
+        let Ok(parameter_count) = u8::try_from(parameters.len()) else {
+            return error(selected.pos, "The query has more parameters than a query can have (255).");
+        };
+        for (unit, definition) in &compiler.parameter_units {
+            compiler.units[*unit] |= numbers[*definition];
+        }
+        let mut pql = vec![b'p', 1, op, parameter_count];
         pql.extend_from_slice(&unit_count.to_le_bytes());
         pql.extend_from_slice(&(compiler.heap.len() as u16).to_le_bytes());
-        for unit in &compiler.units {
+        for unit in compiler.units.iter().chain(&table) {
             pql.extend_from_slice(&unit.to_le_bytes());
         }
         pql.extend_from_slice(&compiler.heap);
@@ -648,7 +923,66 @@ impl Query {
             positions: compiler.positions,
             response,
             signature: compiler.signature,
+            parameters,
         })
+    }
+
+    /// The parameter values of one request, as the bytes that follow the
+    /// query in it: for each parameter of [`Query::parameters`] the value
+    /// `values` has for its name, encoded as the PSSZ of its type. A name
+    /// that is not there is a parameter not given (its default is used, or
+    /// the argument is left out); `null` is null. `values` may hold other
+    /// names: they are not sent.
+    pub fn values(
+        &self,
+        schema: &GqlSchema,
+        values: &Variables,
+        handlers: Option<&CustomHandlers>,
+    ) -> Result<Vec<u8>, String> {
+        let mut out = Values::new(self.parameters.len());
+        for parameter in &self.parameters {
+            match values.get(&parameter.name) {
+                None if parameter.required && parameter.default.is_none() => {
+                    return Err(format!("Variable \"${}\" is required.", parameter.name))
+                }
+                None => out.nothing(),
+                Some(Value::Null) if !parameter.nullable => {
+                    return Err(format!("Variable \"${}\" cannot be null.", parameter.name))
+                }
+                Some(Value::Null) => out.null(),
+                Some(value) => {
+                    let mut text = String::new();
+                    value_json(value, 0, &mut text).map_err(String::from)?;
+                    let encoded = match handlers {
+                        Some(handlers) => json_to_pssz_with::<IJson>(&schema.ir, &parameter.ty, text.as_bytes(), handlers),
+                        None => json_to_pssz::<IJson>(&schema.ir, &parameter.ty, text.as_bytes()),
+                    };
+                    let Ok(encoded) = encoded else {
+                        return Err(format!("Variable \"${}\" has an invalid value: {text}", parameter.name));
+                    };
+                    let layout = crate::pssz::dynamic::layout::<Pssz>(&schema.ir, &parameter.ty).map_err(|e| e.to_string())?;
+                    if layout.fixed {
+                        out.fixed(&encoded);
+                    } else {
+                        out.variable(&encoded);
+                    }
+                }
+            }
+        }
+        out.finish().map_err(String::from)
+    }
+
+    /// The request body for one call of a prepared query: its signature,
+    /// the query, and the parameter values ([`Query::values`]). Nothing is
+    /// parsed or compiled.
+    pub fn request(
+        &self,
+        schema: &GqlSchema,
+        values: &Variables,
+        handlers: Option<&CustomHandlers>,
+    ) -> Result<Vec<u8>, String> {
+        let values = if self.parameters.is_empty() { Vec::new() } else { self.values(schema, values, handlers)? };
+        Ok(super::prepared::request(self.signature, &self.pql, &values))
     }
 
     /// A reader of this query's response data: PSSZ to I-JSON text (a

@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
-members = ["psio", "psio-macros", "psio-serde-json-stock"]
+members = ["psio", "psio-macros", "psio-pql-macros", "psio-serde-json-stock"]
 

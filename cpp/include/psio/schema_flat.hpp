@@ -603,8 +603,8 @@ namespace psio::schema_flat
             bool                        direct = false;  // `a` is the operand; otherwise `ax` goes to aux
             bool                        unique = false;  // never shared with an equal node
             std::uint16_t               a      = 0;
-            std::vector<std::uint16_t>  ax;
-            std::vector<pending_member> members;
+            std::vector<std::uint16_t>  ax{};
+            std::vector<pending_member> members{};
             int                         member_slot = -1;  // the word of `ax` that takes first_member
          };
 

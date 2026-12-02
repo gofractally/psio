@@ -11,6 +11,12 @@
 //
 // or, over a transport that carries bytes, `pql::client`.
 //
+// A query compiled once and used for many requests (docs/pql.md, 3 and 4):
+//
+//    auto query = pql::prepare(*schema, "query($id: Int!) { item(id: $id) { name } }");
+//    auto body  = pql::request(*schema, *query, R"({"id":5})");    // per request: no parsing
+//    auto json  = pql::read_answer(*schema, *query, send(*body));
+//
 // This is a port of the Rust client (rust/psio/src/graphql/compile.rs and
 // the `Client` of service.rs) and writes the same bytes: the request for a
 // text is the request the Rust client sends, and the response read from an
@@ -165,6 +171,24 @@ namespace psio::graphql::pql
       };
    }  // namespace client_detail
 
+   // One parameter of a prepared query (prepare()): a variable of its text
+   // whose value each request gives.
+   struct parameter
+   {
+      std::string     name;       // the variable's name, without the `$`
+      std::string     type_name;  // the GraphQL type of the arguments it is given to, without the outer `!`
+      ::psio::AnyType type;       // the wire type of its value
+      // Declared non-null (`$id: Int!`): null is not a value of it, and a
+      // request must give it one unless it has a default.
+      bool required = false;
+      // Null is a value a request may give it: it was not declared
+      // non-null, and no argument it is given to is required.
+      bool nullable = false;
+      // A request that gives no value gets the default, which is in the query.
+      bool has_default = false;
+      friend bool operator==(const parameter&, const parameter&) = default;
+   };
+
    // A query ready to send, and what is needed to read its answer.
    struct compiled_query
    {
@@ -174,6 +198,10 @@ namespace psio::graphql::pql
       std::vector<position>      positions;  // where each field is in the query text
       ::psio::AnyType            response;   // the type of the response data
       std::uint64_t              signature = signature_start;
+      // The parameters of a prepared query (prepare()), in the order a
+      // request gives their values (request()). Empty for a query whose
+      // arguments are all in it.
+      std::vector<parameter>     parameters{};
       // read_answer's reader of `response`, prepared with the first answer
       // and kept for the next ones. It is for the schema the query was
       // compiled against and for `response` as it was then: a caller that
@@ -181,7 +209,8 @@ namespace psio::graphql::pql
       // `reader = {}`).
       client_detail::reader_slot reader{};
 
-      // The request body: the signature, little-endian, then the pql.
+      // The request body: the signature, little-endian, then the pql. (Of a
+      // query without parameters; pql::request() makes one with their values.)
       std::vector<char> request() const
       {
          std::vector<char> out;
@@ -583,6 +612,80 @@ namespace psio::graphql::pql
          return true;
       }
 
+      // A variable's declared type as text: `[String!]!`. (`nonnull`: bit i
+      // says level i is non-null, level 0 the outermost.)
+      inline std::string type_text(std::string_view name, unsigned depth, unsigned nonnull)
+      {
+         std::string out(depth, '[');
+         out += name;
+         for (unsigned level = depth;; --level)
+         {
+            if ((nonnull >> level) & 1)
+               out.push_back('!');
+            if (level == 0)
+               break;
+            out.push_back(']');
+         }
+         return out;
+      }
+
+      // I-JSON writes an integer beyond 2^53 - 1 as a string; GraphQL has
+      // it as a plain integer literal.
+      inline bool wide_integer(std::string_view digits) noexcept
+      {
+         while (!digits.empty() && digits[0] == '-')
+            digits.remove_prefix(1);
+         if (digits.size() <= 15)
+            return false;
+         std::uint64_t magnitude = 0;
+         const auto    res       = std::from_chars(digits.data(), digits.data() + digits.size(), magnitude);
+         return res.ec != std::errc{} || res.ptr != digits.data() + digits.size() ||
+                magnitude > (std::uint64_t{1} << 53) - 1;
+      }
+
+      // A value as JSON text. A variable has no place in it. nullptr: done.
+      inline const char* value_json(const value& v, std::size_t depth, std::string& out)
+      {
+         if (depth > max_depth_c)
+            return "The value is nested too deeply.";
+         switch (v.k)
+         {
+            case value::kind::variable: return "A variable's value cannot hold a variable.";
+            case value::kind::integer:
+               if (wide_integer(v.text))
+                  json_string(v.text, out);
+               else
+                  out += v.text;
+               break;
+            case value::kind::floating: out += v.text; break;
+            case value::kind::string:
+            case value::kind::enumeration: json_string(v.text, out); break;
+            case value::kind::boolean: out += v.flag ? "true" : "false"; break;
+            case value::kind::null: out += "null"; break;
+            case value::kind::list:
+            case value::kind::object:
+            {
+               const bool object = v.k == value::kind::object;
+               out.push_back(object ? '{' : '[');
+               for (std::size_t i = 0; i < v.items.size(); ++i)
+               {
+                  if (i)
+                     out.push_back(',');
+                  if (object)
+                  {
+                     json_string(v.items[i].first, out);
+                     out.push_back(':');
+                  }
+                  if (const char* why = value_json(v.items[i].second, depth + 1, out))
+                     return why;
+               }
+               out.push_back(object ? '}' : ']');
+               break;
+            }
+         }
+         return nullptr;
+      }
+
       // ── The compiler ───────────────────────────────────────────────────
       //
       // A selection set of the document: the selections chained from
@@ -658,6 +761,23 @@ namespace psio::graphql::pql
          std::uint64_t              signature = signature_start;
          compile_error              error{};
          std::size_t                work = 0;
+
+         // A parameter, from its first use.
+         struct parameter_use
+         {
+            const argument*              arg = nullptr;
+            std::optional<std::uint16_t> fallback;         // the heap offset of its default
+            bool                         optional = false;  // every argument it is given to may be null
+         };
+         // Preparing: a variable `variables` has no value for is a
+         // parameter, and its value is each request's.
+         bool prepare = false;
+         // Preparing: per variable definition, what its uses as a parameter
+         // have said of it so far.
+         std::vector<std::optional<parameter_use>> uses{};
+         // Preparing: the argument units that name a parameter, and the
+         // definition each names (numbered once it is known which are used).
+         std::vector<std::pair<std::size_t, std::size_t>> parameter_units{};
 
          bool fail(std::uint32_t pos, std::string message)
          {
@@ -787,6 +907,94 @@ namespace psio::graphql::pql
             return fail(pos, "Variable \"$" + std::string{name} + "\" is not defined.");
          }
 
+         // Preparing: the definition of the variable `name` when it is a
+         // parameter (it is defined, and was given no value to compile in).
+         std::optional<std::size_t> parameter_of(std::string_view name) const
+         {
+            if (!prepare || variables.find(name) != variables.end())
+               return std::nullopt;
+            for (std::uint32_t i = 0; i < operation.vars_count; ++i)
+               if (doc.variables[operation.vars_first + i].name == name)
+                  return std::size_t{i};
+            return std::nullopt;
+         }
+
+         // Puts `v`, as the PSSZ of the type of `arg`, in the heap: as it is
+         // when the type has a fixed size, else after its byte count.
+         bool heap_value(const argument& arg, const value& v, const ast::selection& f, std::size_t& at)
+         {
+            std::string text;
+            if (!json(v, f.pos, 0, text))
+               return false;
+            std::vector<char> encoded;
+            const auto        status = ::psio::pssz_ir::json_to_pssz(
+               schema.ir, arg.type, ::psio::ijson{}, std::span<const char>{text.data(), text.size()},
+               encoded, nullptr, ::psio::json_parser::automatic, handlers);
+            if (!status.ok())
+               return fail(f.pos, "Argument " + quote(arg.name) + " of field " + quote(f.name) +
+                                     " has an invalid value: " + text);
+            bool fixed = false;
+            if (!fixed_layout(schema.ir, arg.type, fixed))
+               return fail(f.pos, "pssz schema: the argument type has no layout");
+            at = heap.size();
+            if (!fixed)
+            {
+               if (encoded.size() > 0xFFFF)
+                  return fail(f.pos, "Argument " + quote(arg.name) + " is too large.");
+               heap.push_back(static_cast<char>(encoded.size() & 0xFF));
+               heap.push_back(static_cast<char>(encoded.size() >> 8));
+            }
+            if (at > 0xFFFF || encoded.size() > 0xFFFF || heap.size() + encoded.size() > 0xFFFF)
+               return fail(f.pos, "The query's arguments are too large.");
+            heap.insert(heap.end(), encoded.begin(), encoded.end());
+            return true;
+         }
+
+         // The use of parameter `definition` as the argument `arg` (the
+         // parameter is numbered when the query is whole). Its first use
+         // says what type it has and puts its default in the heap; every
+         // other use must be at that type.
+         bool parameter_unit(std::size_t definition, const argument& arg, const ast::selection& f)
+         {
+            const ast::variable& variable = doc.variables[operation.vars_first + definition];
+            const bool           required = (variable.type.nonnull & 1) != 0;
+            const std::string    declared = type_text(variable.type.name, variable.type.depth,
+                                                      static_cast<std::uint8_t>(variable.type.nonnull & ~1u));
+            std::string takes = arg.type_name;
+            std::erase(takes, ' ');
+            const std::string name = "Variable \"$" + std::string{variable.name} + "\"";
+            if (declared != takes)
+               return fail(f.pos, name + " is declared " + quote(declared) + " and argument " + quote(arg.name) +
+                                     " of field " + quote(f.name) + " takes " + quote(arg.type_name) + ".");
+            const std::optional<value>& fallback = defaults[definition];
+            const bool has_default = fallback && fallback->k != value::kind::null;
+            if (!arg.optional && !required && !has_default)
+               return fail(f.pos, name + " may be null and argument " + quote(arg.name) + " of field " +
+                                     quote(f.name) + " is required: declare it \"" + declared +
+                                     "!\" or give it a default.");
+            if (std::optional<parameter_use>& first = uses[definition]; first)
+            {
+               if (!(first->arg->type == arg.type))
+                  return fail(f.pos, name + " is given to arguments of different types (" + quote(first->arg->name) +
+                                        " and " + quote(arg.name) + "): a parameter has one.");
+               first->optional = first->optional && arg.optional;
+            }
+            else
+            {
+               parameter_use use{&arg, std::nullopt, arg.optional};
+               if (has_default)
+               {
+                  std::size_t at = 0;
+                  if (!heap_value(arg, *fallback, f, at))
+                     return false;
+                  use.fallback = static_cast<std::uint16_t>(at);
+               }
+               uses[definition] = use;
+            }
+            parameter_units.emplace_back(units.size(), definition);
+            return true;
+         }
+
          // `v` as JSON text, variables substituted.
          bool json(const value& v, std::uint32_t pos, std::size_t depth, std::string& out)
          {
@@ -796,6 +1004,11 @@ namespace psio::graphql::pql
             {
                case value::kind::variable:
                {
+                  if (parameter_of(v.text))
+                     return fail(pos, "Variable \"$" + v.text +
+                                         "\" is inside a list or an input object: a parameter is a whole argument "
+                                         "value. Give it a value when the query is prepared, or pass the whole "
+                                         "argument as one variable.");
                   const value* inner = nullptr;
                   if (!variable(v.text, pos, inner))
                      return false;
@@ -885,6 +1098,11 @@ namespace psio::graphql::pql
                bool           boolean = false, flag = false;
                if (node.kind == value_kind::variable)
                {
+                  if (parameter_of(doc.values.text_of(node)))
+                     return fail(directive.pos,
+                                 "Variable \"$" + std::string{doc.values.text_of(node)} +
+                                    "\" decides what is selected, and so the type of the answer: it cannot be a "
+                                    "parameter. Give it a value when the query is prepared.");
                   const value* given = nullptr;
                   if (!variable(doc.values.text_of(node), directive.pos, given))
                      return false;
@@ -1121,6 +1339,8 @@ namespace psio::graphql::pql
          {
             std::size_t  index;
             const value* v;  // null: the argument is null
+            // The variable definition whose value each request gives.
+            std::optional<std::size_t> parameter{};
          };
 
          bool set(std::uint32_t object_index, const std::vector<sel_list>& sets, std::uint32_t pos,
@@ -1203,6 +1423,12 @@ namespace psio::graphql::pql
                      return fail(f.pos, "Argument " + quote(argument.name) + " is given twice.");
                   to_value(argument.value, owned[n]);
                   const value* v = &owned[n];
+                  if (v->k == value::kind::variable)
+                     if (const auto definition = parameter_of(v->text))
+                     {
+                        given.push_back(given_arg{index, nullptr, definition});
+                        continue;
+                     }
                   if (v->k == value::kind::variable && !variable(v->text, f.pos, v))
                      return false;
                   if (!v)
@@ -1216,7 +1442,9 @@ namespace psio::graphql::pql
                      continue;
                   const auto at = std::find_if(given.begin(), given.end(),
                                                [&](const given_arg& g) { return g.index == index; });
-                  if (at == given.end() || !at->v)
+                  // (Whether a parameter may feed a required argument is
+                  // asked where its unit is written.)
+                  if (at == given.end() || (!at->v && !at->parameter))
                      return fail(f.pos, "Argument " + quote(arg.name) + " of field " + quote(f.name) +
                                            " is required.");
                }
@@ -1238,6 +1466,13 @@ namespace psio::graphql::pql
                      static_cast<std::uint16_t>((g + 1 == given.size() ? 0x8000 : 0) | (given[g].index << 10));
                   const argument& arg = described->args[given[g].index];
                   const value*    v   = given[g].v;
+                  if (given[g].parameter)
+                  {
+                     if (!parameter_unit(*given[g].parameter, arg, f))
+                        return false;
+                     units.push_back(static_cast<std::uint16_t>(head | (PARAMETER << 8)));
+                     continue;
+                  }
                   if (!v)
                   {
                      units.push_back(static_cast<std::uint16_t>(head | (2 << 8)));
@@ -1261,30 +1496,9 @@ namespace psio::graphql::pql
                         continue;
                      }
                   }
-                  std::string text;
-                  if (!json(*v, f.pos, 0, text))
+                  std::size_t at = 0;
+                  if (!heap_value(arg, *v, f, at))
                      return false;
-                  std::vector<char> encoded;
-                  const auto        status = ::psio::pssz_ir::json_to_pssz(
-                     schema.ir, arg.type, ::psio::ijson{}, std::span<const char>{text.data(), text.size()},
-                     encoded, nullptr, ::psio::json_parser::automatic, handlers);
-                  if (!status.ok())
-                     return fail(f.pos, "Argument " + quote(arg.name) + " of field " + quote(f.name) +
-                                           " has an invalid value: " + text);
-                  bool fixed = false;
-                  if (!fixed_layout(schema.ir, arg.type, fixed))
-                     return fail(f.pos, "pssz schema: the argument type has no layout");
-                  const std::size_t at = heap.size();
-                  if (!fixed)
-                  {
-                     if (encoded.size() > 0xFFFF)
-                        return fail(f.pos, "Argument " + quote(arg.name) + " is too large.");
-                     heap.push_back(static_cast<char>(encoded.size() & 0xFF));
-                     heap.push_back(static_cast<char>(encoded.size() >> 8));
-                  }
-                  if (at > 0xFFFF || encoded.size() > 0xFFFF || heap.size() + encoded.size() > 0xFFFF)
-                     return fail(f.pos, "The query's arguments are too large.");
-                  heap.insert(heap.end(), encoded.begin(), encoded.end());
                   units.push_back(static_cast<std::uint16_t>(head | (1 << 8)));
                   units.push_back(static_cast<std::uint16_t>(at));
                }
@@ -1577,7 +1791,8 @@ namespace psio::graphql::pql
          std::string_view                       text,
          const std::optional<std::string>&      operation_name,
          const variables_map&                   variables,
-         const ::psio::pssz_ir::CustomHandlers* handlers)
+         const ::psio::pssz_ir::CustomHandlers* handlers,
+         bool                                   prepare = false)
       {
          namespace cd = client_detail;
          const ast::operation* selected = nullptr;
@@ -1619,6 +1834,8 @@ namespace psio::graphql::pql
 
          std::vector<std::optional<cd::value>> defaults(selected->vars_count);
          cd::compiler compiler{schema, doc, *selected, variables, defaults, handlers, where};
+         compiler.prepare = prepare;
+         compiler.uses.resize(selected->vars_count);
          for (std::uint32_t i = 0; i < selected->vars_count; ++i)
          {
             const ast::variable& variable = doc.variables[selected->vars_first + i];
@@ -1627,7 +1844,7 @@ namespace psio::graphql::pql
                defaults[i].emplace();
                compiler.to_value(variable.default_value, *defaults[i]);
             }
-            else if (!variables.contains(variable.name) && (variable.type.nonnull & 1))
+            else if (!prepare && !variables.contains(variable.name) && (variable.type.nonnull & 1))
                return fail(variable.pos, "Variable \"$" + std::string{variable.name} + "\" is required.");
          }
 
@@ -1637,7 +1854,29 @@ namespace psio::graphql::pql
             return fail(selected->pos, "The query is too large.");
 
          compiled_query out;
-         out.pql = {'p', 1, op, 0};
+         // The parameters: the variables an argument uses, in the order they
+         // are defined. Each use is numbered now that this is known.
+         std::vector<std::uint16_t> table;
+         std::vector<std::uint16_t> numbers(selected->vars_count, 0);
+         for (std::uint32_t i = 0; i < selected->vars_count; ++i)
+         {
+            const auto& used = compiler.uses[i];
+            if (!used)
+               continue;
+            const ast::variable& variable = doc.variables[selected->vars_first + i];
+            const bool           required = (variable.type.nonnull & 1) != 0;
+            numbers[i]                    = static_cast<std::uint16_t>(out.parameters.size());
+            table.push_back(static_cast<std::uint16_t>((required ? PARAM_REQUIRED : 0) |
+                                                       (used->fallback ? PARAM_DEFAULT : 0)));
+            table.push_back(used->fallback.value_or(0));
+            out.parameters.push_back(parameter{std::string{variable.name}, used->arg->type_name, used->arg->type,
+                                               required, !required && used->optional, used->fallback.has_value()});
+         }
+         if (out.parameters.size() > 255)
+            return fail(selected->pos, "The query has more parameters than a query can have (255).");
+         for (const auto& [unit, definition] : compiler.parameter_units)
+            compiler.units[unit] |= numbers[definition];
+         out.pql = {'p', 1, op, static_cast<char>(out.parameters.size())};
          const auto u16 = [&](std::size_t v)
          {
             out.pql.push_back(static_cast<char>(v & 0xFF));
@@ -1646,6 +1885,8 @@ namespace psio::graphql::pql
          u16(compiler.units.size());
          u16(compiler.heap.size());
          for (const std::uint16_t unit : compiler.units)
+            u16(unit);
+         for (const std::uint16_t unit : table)
             u16(unit);
          out.pql.insert(out.pql.end(), compiler.heap.begin(), compiler.heap.end());
          out.keys = std::move(compiler.keys);
@@ -1678,6 +1919,129 @@ namespace psio::graphql::pql
          return cd::compile_parsed(schema, doc, text, options.operation_name, *variables, options.handlers);
       }
       PSIO_PQL_CLIENT_CATCH(return std::unexpected(compile_error{caught_.what(), 1, 1});)
+   }
+
+   // Compiles `text` once, for many requests: a variable that
+   // `options.variables` (the *bound* variables, usually none) has no value
+   // for becomes a parameter (`compiled_query::parameters`), and each
+   // request gives its value (request()) without compiling anything. The
+   // bound variables are for those that cannot be parameters: those `@skip`
+   // / `@include` test, those inside a list or an input object.
+   //
+   // A parameter is a whole argument value. Its type is that of the
+   // argument it is given to, which its declaration must name; given to
+   // several, they must have one wire type. A default is compiled into the
+   // query. A variable no argument uses is not a parameter. A text without
+   // variables prepares to the query compile() makes of it.
+   inline std::expected<compiled_query, compile_error> prepare(const published_schema& schema,
+                                                               std::string_view        text,
+                                                               const compile_options&  options = {})
+   {
+      namespace cd = client_detail;
+      PSIO_PQL_CLIENT_TRY
+      {
+         auto bound = cd::variables_from_json(options.variables);
+         if (!bound)
+            return std::unexpected(compile_error{"The variables cannot be read: " + bound.error(), 1, 1});
+         ast::document doc;
+         compile_error parse_error;
+         if (!cd::parse_document(text, doc, parse_error))
+            return std::unexpected(std::move(parse_error));
+         return cd::compile_parsed(schema, doc, text, options.operation_name, *bound, options.handlers, true);
+      }
+      PSIO_PQL_CLIENT_CATCH(return std::unexpected(compile_error{caught_.what(), 1, 1});)
+   }
+
+   // The parameter values of one request of a prepared query, as the bytes
+   // that follow the query in it (docs/pql.md 3.2): for each parameter the
+   // value the JSON object `values` has for its name, encoded as the PSSZ
+   // of its type. A name that is not there is a parameter not given (its
+   // default is used, or the argument is left out); `null` is null. Names
+   // the query does not have are ignored.
+   inline std::expected<std::vector<char>, std::string> parameter_values(
+      const published_schema& schema, const compiled_query& query, std::string_view values,
+      const ::psio::pssz_ir::CustomHandlers* handlers = nullptr)
+   {
+      namespace cd = client_detail;
+      PSIO_PQL_CLIENT_TRY
+      {
+         const auto given = cd::variables_from_json(values);
+         if (!given)
+            return std::unexpected("The variables cannot be read: " + given.error());
+         const char* const too_large = "the parameter values are larger than a request can carry";
+         const std::size_t count     = query.parameters.size();
+         if (count > 255)
+            return std::unexpected(std::string{too_large});
+         std::vector<char> out(2 + 2 * count, 0);
+         const auto        put = [&](std::size_t at, std::size_t v)
+         {
+            out[at]     = static_cast<char>(v & 0xFF);
+            out[at + 1] = static_cast<char>((v >> 8) & 0xFF);
+         };
+         put(0, count);
+         for (std::size_t i = 0; i < count; ++i)
+         {
+            const parameter&  p    = query.parameters[i];
+            const std::string name = "Variable \"$" + p.name + "\"";
+            const auto        at   = given->find(p.name);
+            if (at == given->end())
+            {
+               if (p.required && !p.has_default)
+                  return std::unexpected(name + " is required.");
+               continue;  // 0: not given
+            }
+            if (at->second.k == cd::value::kind::null)
+            {
+               if (!p.nullable)
+                  return std::unexpected(name + " cannot be null.");
+               put(2 + 2 * i, 1);
+               continue;
+            }
+            std::string text;
+            if (const char* why = cd::value_json(at->second, 0, text))
+               return std::unexpected(std::string{why});
+            std::vector<char> encoded;
+            const auto        status = ::psio::pssz_ir::json_to_pssz(
+               schema.ir, p.type, ::psio::ijson{}, std::span<const char>{text.data(), text.size()}, encoded,
+               nullptr, ::psio::json_parser::automatic, handlers);
+            if (!status.ok())
+               return std::unexpected(name + " has an invalid value: " + text);
+            bool fixed = false;
+            if (!cd::fixed_layout(schema.ir, p.type, fixed))
+               return std::unexpected(std::string{"pssz schema: the argument type has no layout"});
+            if (out.size() > max_value_bytes || encoded.size() > max_value_bytes)
+               return std::unexpected(std::string{too_large});
+            put(2 + 2 * i, out.size());
+            if (!fixed)
+            {
+               out.push_back(static_cast<char>(encoded.size() & 0xFF));
+               out.push_back(static_cast<char>(encoded.size() >> 8));
+            }
+            out.insert(out.end(), encoded.begin(), encoded.end());
+         }
+         if (out.size() > max_value_bytes)
+            return std::unexpected(std::string{too_large});
+         return out;
+      }
+      PSIO_PQL_CLIENT_CATCH(return std::unexpected(std::string{caught_.what()});)
+   }
+
+   // The request body for one call of a prepared query: its signature, the
+   // query, and the parameter values (parameter_values()). Nothing is
+   // parsed or compiled but the JSON of the values. For a query without
+   // parameters this is `query.request()`.
+   inline std::expected<std::vector<char>, std::string> request(
+      const published_schema& schema, const compiled_query& query, std::string_view values,
+      const ::psio::pssz_ir::CustomHandlers* handlers = nullptr)
+   {
+      std::vector<char> out = query.request();
+      if (query.parameters.empty())
+         return out;
+      auto block = parameter_values(schema, query, values, handlers);
+      if (!block)
+         return std::unexpected(std::move(block.error()));
+      out.insert(out.end(), block->begin(), block->end());
+      return out;
    }
 
    // The GraphQL response for what a service answered: `{"data":...}`, with
@@ -2809,11 +3173,32 @@ namespace psio::graphql::pql
          std::span<const char>                  heap_;
          const std::vector<std::string>&        keys_;
          const ::psio::pssz_ir::CustomHandlers* handlers_;
+         // The parameter table, and per parameter the argument that first
+         // uses it: its type is the parameter's.
+         std::span<const char>                  parameters_{};
+         std::vector<const argument*>           used_{};
+         const std::vector<parameter>*          names_ = nullptr;
 
          bool fail(std::string why)
          {
             error = std::move(why);
             return false;
+         }
+         // The name of parameter `number`: the one the query was prepared
+         // with, or `p<number>` when the names are not known.
+         bool parameter_name(std::size_t number)
+         {
+            if (!names_ || number >= names_->size())
+               out += "p" + std::to_string(number);
+            else if (!is_name((*names_)[number].name))
+            {
+               std::string quoted;
+               json_string((*names_)[number].name, quoted);
+               return fail("the parameter name " + quoted + " is not a GraphQL name");
+            }
+            else
+               out += (*names_)[number].name;
+            return true;
          }
          // The unit at `at`, which must be inside the set that ends at `end`.
          bool next(std::size_t& at, std::size_t end, std::uint16_t& unit)
@@ -2942,7 +3327,19 @@ namespace psio::graphql::pql
                         return fail("null for an argument that is not optional");
                      out += "null";
                      break;
-                  default: return fail("malformed pql");
+                  default:
+                  {
+                     const std::size_t number = unit & 0xFF;
+                     if (number >= used_.size())
+                        return fail("no such parameter");
+                     if (const argument* first = used_[number]; !first)
+                        used_[number] = &arg;
+                     else if (!(first->type == arg.type) || first->type_name != arg.type_name)
+                        return fail("a parameter given to arguments of different types");
+                     out.push_back('$');
+                     if (!parameter_name(number))
+                        return false;
+                  }
                }
                if (unit & 0x8000)
                   break;
@@ -3005,9 +3402,63 @@ namespace psio::graphql::pql
          std::size_t key = 0;
 
          text_writer(const published_schema& schema, std::span<const char> units, std::span<const char> heap,
-                     const std::vector<std::string>& keys, const ::psio::pssz_ir::CustomHandlers* handlers)
-             : schema_(schema), units_(units), heap_(heap), keys_(keys), handlers_(handlers)
+                     const std::vector<std::string>& keys, const ::psio::pssz_ir::CustomHandlers* handlers,
+                     std::span<const char> parameters = {}, const std::vector<parameter>* names = nullptr)
+             : schema_(schema),
+               units_(units),
+               heap_(heap),
+               keys_(keys),
+               handlers_(handlers),
+               parameters_(parameters),
+               used_(parameters.size() / 4, nullptr),
+               names_(names)
          {
+         }
+
+         // The definitions of the parameters, as
+         // `($a: Int!, $b: String = "x") `. The body is written already:
+         // what uses a parameter says its type.
+         bool definitions(std::string& text)
+         {
+            std::string body = std::move(out);
+            out              = "(";
+            for (std::size_t number = 0; number < used_.size(); ++number)
+            {
+               const argument* arg = used_[number];
+               if (!arg)
+                  return fail("a parameter that no argument uses");
+               const auto u16 = [&](std::size_t at)
+               {
+                  return static_cast<std::size_t>(static_cast<unsigned char>(parameters_[at]) |
+                                                  (static_cast<unsigned char>(parameters_[at + 1]) << 8));
+               };
+               const std::size_t flags = u16(4 * number), fallback = u16(4 * number + 2);
+               if (flags & ~std::size_t{PARAM_REQUIRED | PARAM_DEFAULT})
+                  return fail("malformed pql");
+               if (number)
+                  out += ", ";
+               out.push_back('$');
+               if (!parameter_name(number))
+                  return false;
+               out += ": ";
+               out += arg->type_name;
+               if (flags & PARAM_REQUIRED)
+                  out.push_back('!');
+               else if (!arg->optional && !(flags & PARAM_DEFAULT))
+                  return fail("a parameter that may be null for an argument that is required");
+               if (flags & PARAM_DEFAULT)
+               {
+                  out += " = ";
+                  if (!heap_value(arg->type, fallback))
+                     return false;
+               }
+               else if (fallback != 0)
+                  return fail("malformed pql");
+            }
+            out += ") ";
+            text = std::move(out);
+            out  = std::move(body);
+            return true;
          }
 
          // The selection set `[begin, end)` on an object type, as `{ ... }`.
@@ -3184,7 +3635,13 @@ namespace psio::graphql::pql
    // with `mutation`; what is selected on a union is written as
    // `... on Member { ... }` for each member; an argument value in the heap
    // is decoded with the schema and written as a literal. Fragments,
-   // variables and directives are not recovered: pql does not hold them.
+   // directives and the variables that were given a value when the query
+   // was compiled are not recovered: pql does not hold them. The parameters
+   // of a prepared query are written as its variables again —
+   // `query($id: Int!, $first: Int = 25) {` — each with the type of the
+   // argument it is given to and its default, and preparing that text
+   // (prepare()) gives the same pql. Their names are `query.parameters`';
+   // `$p0`, `$p1`, … when that is empty.
    //
    // `query.pql` and `query.keys` need not come from the compiler: anything
    // that is not a well-formed query against `schema` is an error.
@@ -3195,16 +3652,18 @@ namespace psio::graphql::pql
       PSIO_PQL_CLIENT_TRY
       {
          const std::span<const char> pql{query.pql};
-         if (pql.size() < 8 || pql[0] != 'p' || pql[1] != 1 || pql[3] != 0)
+         if (pql.size() < 8 || pql[0] != 'p' || pql[1] != 1)
             return std::unexpected(std::string{"not a pql query"});
          const auto u16 = [&](std::size_t at)
          {
             return static_cast<std::size_t>(static_cast<unsigned char>(pql[at]) |
                                             (static_cast<unsigned char>(pql[at + 1]) << 8));
          };
-         const std::size_t unit_count = u16(4);
-         const std::size_t units_end  = 8 + 2 * unit_count;
-         if (pql.size() != units_end + u16(6))
+         const std::size_t parameter_count = static_cast<unsigned char>(pql[3]);
+         const std::size_t unit_count      = u16(4);
+         const std::size_t units_end       = 8 + 2 * unit_count;
+         const std::size_t heap_at         = units_end + 4 * parameter_count;
+         if (pql.size() != heap_at + u16(6))
             return std::unexpected(std::string{"the size does not match the header"});
          std::uint32_t    root = schema.query;
          std::string_view prefix;
@@ -3213,18 +3672,32 @@ namespace psio::graphql::pql
             if (!schema.mutation)
                return std::unexpected(std::string{"a mutation for a schema that has none"});
             root   = *schema.mutation;
-            prefix = "mutation ";
+            prefix = parameter_count ? "mutation" : "mutation ";
          }
          else if (pql[2] != 0)
             return std::unexpected(std::string{"not a pql query"});
-         client_detail::text_writer writer{schema, pql.subspan(8, 2 * unit_count), pql.subspan(units_end),
-                                           query.keys, handlers};
-         writer.out = prefix;
+         else if (parameter_count)
+            prefix = "query";
+         if (!query.parameters.empty() && query.parameters.size() != parameter_count)
+            return std::unexpected(std::string{"the parameter names are not one per parameter"});
+         client_detail::text_writer writer{schema,     pql.subspan(8, 2 * unit_count),
+                                           pql.subspan(heap_at), query.keys,
+                                           handlers,   pql.subspan(units_end, 4 * parameter_count),
+                                           &query.parameters};
          if (!writer.set(root, 0, unit_count, 0))
             return std::unexpected(std::move(writer.error));
          if (writer.key != query.keys.size())
             return std::unexpected(std::string{"more keys than fields"});
-         return std::move(writer.out);
+         std::string text{prefix};
+         if (parameter_count)
+         {
+            std::string definitions;
+            if (!writer.definitions(definitions))
+               return std::unexpected(std::move(writer.error));
+            text += definitions;
+         }
+         text += writer.out;
+         return text;
       }
       PSIO_PQL_CLIENT_CATCH(return std::unexpected(std::string{caught_.what()});)
    }

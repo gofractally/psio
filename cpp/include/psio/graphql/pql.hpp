@@ -35,18 +35,30 @@
 //
 // ## Units (little-endian, 16 bits)
 //
-//   header 8 bytes: 'p' 1 op 0, unit count: u16, heap bytes: u16   (op 0: query, 1: mutation)
+//   header 8 bytes: 'p' 1 op P, unit count: u16, heap bytes: u16
+//                   (op 0: query, 1: mutation; P: how many parameters)
 //   field unit      slot: 12 bits | SET 0x1000 | ARGS 0x2000; slot 0xFFF: __typename
 //     if SET        + 1 unit: the units of the selection below
 //     if ARGS       + 1 unit per argument: last:1 param:5 src:2 small:8
 //                     src 0: the value is `small`   src 1: + 1 unit, a heap offset   src 2: null
+//                     src 3: the value of parameter `small`
 //   under a union   per member selected, ascending: ON 0x4000 | member index, 1 unit (length), the set
+//   parameters      after the units, when P > 0: 2 units per parameter, flags
+//                   (1: declared non-null, 2: has a default) and the heap
+//                   offset of the default (0 without one)
 //   heap            an argument value is the PSSZ of its type: as is when the
 //                   type has a fixed size, else after a u16 byte count
+//   values          after the heap, in a request for a query with parameters:
+//                   count: u16 (= P), one u16 per parameter, the values.
+//                   0: no value is given, 1: null, else the offset from the
+//                   start of `values` of the value, written as in the heap
+//
+// A query without parameters (P = 0) is what it was before there were any:
+// docs/pql.md has the whole of it.
 //
 // ## Request and answer
 //
-//   request   signature: u64, then the query
+//   request   signature: u64, then the query, then the values of its parameters
 //   answer    0, data length: u32, data (PSSZ), the PSSZ of the field errors
 //             (no data bytes: `data` is null — a field that cannot be null failed
 //             with nothing nullable above it)
@@ -149,6 +161,14 @@ namespace psio::graphql::pql
    inline constexpr std::uint16_t SET = 0x1000, ARGS = 0x2000, ON = 0x4000, TYPENAME = 0x0FFF;
    inline constexpr std::uint32_t INDEX     = 0x8000'0000;  // a list index in an error path
    inline constexpr int           max_depth = 32;
+   // The source of an argument whose value is a parameter's.
+   inline constexpr unsigned      PARAMETER = 3;
+   // In a parameter's flags: it was declared non-null (`$id: Int!`); it has
+   // a default, in the heap.
+   inline constexpr std::uint16_t PARAM_REQUIRED = 1, PARAM_DEFAULT = 2;
+   // The most bytes the parameter values of a request may take: they are
+   // addressed by 16-bit offsets, as the heap is.
+   inline constexpr std::size_t   max_value_bytes = 0xFFFF;
 
    inline constexpr std::uint64_t signature_start    = 0xcbf2'9ce4'8422'2325ull;
    inline constexpr std::uint64_t typename_signature = 0x5f5f'7479'7065'6e61ull;
@@ -201,8 +221,13 @@ namespace psio::graphql::pql
       {
          const std::uint8_t*        units   = nullptr;
          std::uint32_t              n_units = 0;
+         // The heap, then (for a query with parameters) the request's values.
          const std::uint8_t*        heap    = nullptr;
          std::uint32_t              n_heap  = 0;
+         std::uint32_t              n_values = 0;  // the bytes of the values
+         // The parameter table: 4 bytes per parameter.
+         const std::uint8_t*        params   = nullptr;
+         std::uint32_t              n_params = 0;
          std::uint8_t               operation = 0;
          limits                     lim;
          std::vector<set_info>      info;       // by the unit index of a set's first unit
@@ -245,6 +270,15 @@ namespace psio::graphql::pql
          {
             invalid = why;
             return false;
+         }
+         // `len` bytes of an argument value at `at`: inside the heap, or
+         // inside the request's parameter values, and never across the two.
+         const std::uint8_t* value_bytes(std::size_t at, std::size_t len) const noexcept
+         {
+            const std::size_t end = at + len;  // both are below 2^32
+            if (end <= n_heap || (at >= std::size_t{n_heap} + 2 && end <= std::size_t{n_heap} + n_values))
+               return heap + at;
+            return nullptr;
          }
          void field_failed(std::string_view message) { errors.push_back({std::string{message}, path}); }
          bool rise(std::string_view message)
@@ -633,6 +667,42 @@ namespace psio::graphql::pql
          }
       }
 
+      // What a request gives a parameter.
+      struct given_value
+      {
+         enum kind_t : std::uint8_t { at, null, nothing, bad } kind = nothing;
+         std::uint32_t from = 0;       // at: the offset, of the heap and the values after it
+         const char*   why  = nullptr; // bad
+      };
+
+      // What the request gives parameter `index` (which the scan found to be
+      // one of the query's): where its value is, null, or nothing.
+      inline given_value parameter(const context& c, std::uint8_t index) noexcept
+      {
+         const auto u16 = [](const std::uint8_t* p) { return static_cast<std::uint16_t>(p[0] | (p[1] << 8)); };
+         const std::uint8_t* entry  = c.params + 4 * std::size_t{index};
+         const std::uint16_t flags  = u16(entry);
+         const std::uint8_t* values = c.heap + c.n_heap;
+         const std::uint32_t o      = u16(values + 2 + 2 * std::size_t{index});
+         if (o == 0)
+         {
+            if (flags & PARAM_DEFAULT)
+               return {given_value::at, u16(entry + 2), nullptr};
+            if (flags & PARAM_REQUIRED)
+               return {given_value::bad, 0, "a required parameter has no value"};
+            return {given_value::nothing, 0, nullptr};
+         }
+         if (o == 1)
+         {
+            if (flags & PARAM_REQUIRED)
+               return {given_value::bad, 0, "null for a parameter that is not nullable"};
+            return {given_value::null, 0, nullptr};
+         }
+         if (o < 2 + 2 * c.n_params || o > c.n_values)
+            return {given_value::bad, 0, "a parameter value outside the request's values"};
+         return {given_value::at, c.n_heap + o, nullptr};
+      }
+
       inline bool skip_args(context& c, std::uint32_t& at, std::uint32_t e, std::size_t params)
       {
          for (;;)
@@ -641,8 +711,11 @@ namespace psio::graphql::pql
                return c.fail("arguments run past the selection set");
             const std::uint16_t a   = c.unit(at++);
             const unsigned      src = (a >> 8) & 3;
-            if (((a >> 10) & 31u) >= params || src == 3)
+            if (((a >> 10) & 31u) >= params)
                return c.fail("no such argument");
+            // Also what a query without parameters gets for this source.
+            if (src == PARAMETER && (a & 0xFFu) >= c.n_params)
+               return c.fail(c.n_params == 0 ? "no such argument" : "no such parameter");
             if (src == 1 && (at >= e || c.unit(at++) > c.n_heap))
                return c.fail("an argument value outside the heap");
             if (a & 0x8000)
@@ -651,10 +724,20 @@ namespace psio::graphql::pql
       }
 
       // The page size a field's arguments give: the value of `first`, else
-      // of `last` (the units at `at` were checked by skip_args).
+      // of `last` (the units at `at` were checked by skip_args). A page size
+      // that is a parameter is the one this request gives.
       inline std::optional<std::uint32_t> page_size(const context& c, std::uint32_t at, field_cost cost)
       {
          std::optional<std::uint32_t> first, last;
+         // A 32-bit integer; a negative one is no page.
+         const auto page = [&](std::size_t from) -> std::optional<std::uint32_t> {
+            const std::uint8_t* bytes = c.value_bytes(from, 4);
+            if (!bytes)
+               return std::nullopt;
+            std::int32_t n = 0;
+            std::memcpy(&n, bytes, 4);
+            return static_cast<std::uint32_t>(n < 0 ? 0 : n);
+         };
          for (;;)
          {
             const std::uint16_t          a     = c.unit(at++);
@@ -664,14 +747,12 @@ namespace psio::graphql::pql
             if (src == 0)
                value = a & 0xFFu;
             else if (src == 1)
+               value = page(c.unit(at++));
+            else if (src == PARAMETER)
             {
-               const std::size_t from = c.unit(at++);
-               if (from + 4 <= c.n_heap)
-               {
-                  std::int32_t n = 0;  // a 32-bit integer; a negative one is no page
-                  std::memcpy(&n, c.heap + from, 4);
-                  value = static_cast<std::uint32_t>(n < 0 ? 0 : n);
-               }
+               const given_value given = parameter(c, static_cast<std::uint8_t>(a));
+               if (given.kind == given_value::at)
+                  value = page(given.from);
             }
             if (param == cost.first)
                first = value;
@@ -1735,7 +1816,10 @@ namespace psio::graphql::pql
       {
          std::uint32_t given = 0;
          std::uint8_t  src[32]{}, small[32]{};
-         std::uint16_t heap[32]{};
+         // Where a value is: in the heap, or past it in the request's values.
+         std::uint32_t heap[32]{};
+         // Why a parameter of this call has no usable value.
+         const char*   bad = nullptr;
       };
 
       inline std::uint32_t begin_call(const context& c, std::uint16_t u, std::uint32_t& at, arguments& args)
@@ -1746,11 +1830,30 @@ namespace psio::graphql::pql
             {
                const std::uint16_t a     = c.unit(at++);
                const unsigned      param = (a >> 10) & 31;
-               args.given |= 1u << param;
-               args.src[param]   = static_cast<std::uint8_t>((a >> 8) & 3);
-               args.small[param] = static_cast<std::uint8_t>(a);
-               if (args.src[param] == 1)
+               unsigned            src   = (a >> 8) & 3;
+               if (src == PARAMETER)
+               {
+                  // The argument is what the request gives the parameter: a
+                  // value read as one in the heap is, null, or not given.
+                  const given_value given = parameter(c, static_cast<std::uint8_t>(a));
+                  if (given.kind == given_value::at)
+                  {
+                     src              = 1;
+                     args.heap[param] = given.from;
+                  }
+                  else if (given.kind == given_value::null)
+                     src = 2;
+                  else if (given.kind == given_value::bad && !args.bad)
+                     args.bad = given.why;
+               }
+               else if (src == 1)
                   args.heap[param] = c.unit(at++);
+               if (src != PARAMETER)
+               {
+                  args.given |= 1u << param;
+                  args.src[param]   = static_cast<std::uint8_t>(src);
+                  args.small[param] = static_cast<std::uint8_t>(a);
+               }
                if (a & 0x8000)
                   break;
             }
@@ -1821,6 +1924,8 @@ namespace psio::graphql::pql
       bool decode_arg(context& c, const arguments& args, std::size_t index, P& out)
       {
          // Bit 8 of `index`: the argument is known to be given (the inner value of an optional).
+         if (args.bad)
+            return c.fail(args.bad);
          const bool given = (index & 0x100) || ((args.given >> (index & 0xFF)) & 1);
          if constexpr (gd::ji::is_std_optional<P>::value)
          {
@@ -1867,14 +1972,16 @@ namespace psio::graphql::pql
                   size = pz::fixed_size_of<P>();
                else
                {
-                  if (from + 2 > c.n_heap)
+                  const std::uint8_t* count = c.value_bytes(from, 2);
+                  if (!count)
                      return c.fail("an argument value outside the heap");
-                  size = c.heap[from] | (c.heap[from + 1] << 8);
+                  size = count[0] | (count[1] << 8);
                   from += 2;
                }
-               if (from + size > c.n_heap)
+               const std::uint8_t* value = c.value_bytes(from, size);
+               if (!value)
                   return c.fail("an argument value outside the heap");
-               bytes = {reinterpret_cast<const char*>(c.heap) + from, size};
+               bytes = {reinterpret_cast<const char*>(value), size};
             }
             if (!::psio::validate_pssz<P>(bytes).ok())
                return c.fail("an argument value that is not valid");
@@ -2388,18 +2495,47 @@ namespace psio::graphql::pql
       inline bool open(context& c, std::span<const char> query, const limits& lim)
       {
          const auto* d = reinterpret_cast<const std::uint8_t*>(query.data());
-         if (query.size() < 8 || d[0] != 'p' || d[1] != 1 || d[2] > 1 || d[3] != 0)
+         if (query.size() < 8 || d[0] != 'p' || d[1] != 1 || d[2] > 1)
             return c.fail("not a pql query");
          c.operation = d[2];
+         c.n_params  = d[3];
          c.n_units   = static_cast<std::uint32_t>(d[4] | (d[5] << 8));
          c.n_heap    = static_cast<std::uint32_t>(d[6] | (d[7] << 8));
-         if (query.size() != 8 + 2 * std::size_t{c.n_units} + c.n_heap)
+         const std::size_t units_end = 8 + 2 * std::size_t{c.n_units};
+         const std::size_t heap_at   = units_end + 4 * std::size_t{c.n_params};
+         const std::size_t query_end = heap_at + c.n_heap;
+         // Without parameters nothing follows the heap; with them, the
+         // request's values do.
+         if (c.n_params == 0 ? query.size() != query_end : query.size() < query_end)
             return c.fail("the size does not match the header");
          if (c.n_units > lim.max_units)
             return c.fail("the query is larger than this service allows");
+         c.params = d + units_end;
+         if (c.n_params != 0)
+         {
+            const std::size_t   n_values = query.size() - query_end;
+            const std::uint8_t* values   = d + query_end;
+            if (n_values < 2 + 2 * std::size_t{c.n_params})
+               return c.fail("the parameter values are cut short");
+            if (n_values > max_value_bytes)
+               return c.fail("the parameter values are larger than a request can carry");
+            if (static_cast<std::uint32_t>(values[0] | (values[1] << 8)) != c.n_params)
+               return c.fail("the request does not give one value per parameter");
+            for (std::uint32_t i = 0; i < c.n_params; ++i)
+            {
+               const std::uint8_t* entry       = c.params + 4 * std::size_t{i};
+               const std::uint32_t flags       = static_cast<std::uint32_t>(entry[0] | (entry[1] << 8));
+               const std::uint32_t fallback    = static_cast<std::uint32_t>(entry[2] | (entry[3] << 8));
+               const bool          has_default = (flags & PARAM_DEFAULT) != 0;
+               if ((flags & ~std::uint32_t{PARAM_REQUIRED | PARAM_DEFAULT}) != 0 || (!has_default && fallback != 0) ||
+                   fallback > c.n_heap)
+                  return c.fail("a parameter the service cannot read");
+            }
+            c.n_values = static_cast<std::uint32_t>(n_values);
+         }
          c.lim   = lim;
          c.units = d + 8;
-         c.heap  = c.units + 2 * std::size_t{c.n_units};
+         c.heap  = d + heap_at;
          c.info.assign(c.n_units, {});
          return true;
       }

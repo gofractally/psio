@@ -17,20 +17,25 @@
 //
 // pql (little-endian 16-bit units):
 //
-//   header 8 bytes: 'p' 1 op 0, unit count: u16, heap bytes: u16   (op 0: query, 1: mutation)
+//   header 8 bytes: 'p' 1 op P, unit count: u16, heap bytes: u16   (op 0: query, 1: mutation;
+//                   P: the number of parameters, 0 unless the query was prepared)
 //   field unit      slot: 12 bits | SET 0x1000 | ARGS 0x2000; slot 0xFFF: `__typename`
 //     if SET        + 1 unit: the units of the selection set below
 //     if ARGS       + 1 unit per argument: last:1 param:5 src:2 small:8
 //                     src 0: the value is `small` (an integer 0..=255)
 //                     src 1: + 1 unit, the heap offset of the value
 //                     src 2: null
+//                     src 3: the value of parameter `small` (a prepared query)
 //   under a union   per member type selected: ON 0x4000 | member index, then
 //                   1 unit (the units of that member's selection set), then
 //                   the set; ascending member index
+//   parameter table after the units, 2 units per parameter: flags (1 REQUIRED,
+//                   2 DEFAULT), the heap offset of the default
 //   heap            an argument value is the PSSZ of its type: as is when the
 //                   type has a fixed size, else after a u16 byte count
 //
-//   request   signature: u64, then the pql query
+//   request   signature: u64, then the pql query, then the values of its
+//             parameters (`preparedRequest`; nothing when it has none)
 //   answer    0, data length: u32, data (PSSZ), the PSSZ of the field errors
 //             1, the reason the query was refused (UTF-8)
 //             2  the query was compiled for other field definitions
@@ -41,14 +46,19 @@
 // `PqlClient` does so itself.
 
 import {
-  PsszError, PsszSchema, type IrAnyType, type IrMember, type IrSchema, type PsszCustomHandlers, type PsszSchemaInput,
+  PsszSchema, type IrAnyType, type IrMember, type IrSchema, type PsszCustomHandlers, type PsszSchemaInput,
   type PsszType, type PsszTypeInput,
 } from './pssz.js';
 import { PsszJsonTranscoder } from './pssz-transcode.js';
 import {
   GraphqlParseError, parseGraphql, type GraphqlArgument, type GraphqlDirective, type GraphqlDocument,
-  type GraphqlField, type GraphqlOperation, type GraphqlPos, type GraphqlSelection, type GraphqlValue,
+  type GraphqlField, type GraphqlOperation, type GraphqlPos, type GraphqlSelection, type GraphqlTypeExpr,
+  type GraphqlValue,
 } from './graphql-parser.js';
+import {
+  PQL_PARAM_DEFAULT, PQL_PARAM_REQUIRED, PqlAnswerError, PqlError, PqlRequestError, describeError, heapCodec, packValues,
+  readAnswerFrame, readVariables, requestBytes, requestError, sameWire, writeValueJson, type PqlArgCodec, type PqlVariables,
+} from './pql-wire.js';
 // (A cycle: pql-introspection.ts compiles with this module. Neither uses the other while loading.)
 import { introspect, isIntrospection } from './pql-introspection.js';
 
@@ -60,14 +70,11 @@ const ARGS = 0x2000;
 const ON = 0x4000;
 /** The slot of `__typename`. */
 const TYPENAME = 0x0fff;
-/** A list index in an error path (`INDEX | i`); otherwise the unit index of a field. */
-const INDEX = 0x8000_0000;
 const MAX_DEPTH = 32;
 /** The most selections one compilation visits while expanding fragments. */
 const MAX_VISITS = 1_000_000;
 
 const U64_MASK = (1n << 64n) - 1n;
-const SAFE_INTEGER = (1n << 53n) - 1n;
 
 /** Where a query's signature starts. */
 export const PQL_SIGNATURE_START = 0xcbf2_9ce4_8422_2325n;
@@ -87,18 +94,10 @@ export function pqlFold(state: bigint, signature: bigint): bigint {
   return ((x << 23n) | (x >> 41n)) & U64_MASK;
 }
 
-const OTHER_DEFINITIONS = 'the query was compiled for other definitions of the fields it uses';
-const NOT_AN_ANSWER = 'the answer is not a pql response';
+// What pql-wire.ts holds (it needs no parser: see pql-prepared.ts) is part of this module too.
+export { PqlError, PqlAnswerError, PqlRequestError, requestError, type PqlArgCodec, type PqlVariables } from './pql-wire.js';
 
 // ── Errors ──────────────────────────────────────────────────────────────────
-
-/** The base of every error this module throws (besides `GraphqlParseError` from `parseGraphql`). */
-export class PqlError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.name = 'PqlError';
-  }
-}
 
 /** Bytes that are not a published schema. */
 export class PqlSchemaError extends PqlError {
@@ -125,16 +124,6 @@ export class PqlCompileError extends PqlError {
     return `${this.message} (line ${this.line}, column ${this.column})`;
   }
 }
-
-/** An answer that cannot be read. */
-export class PqlAnswerError extends PqlError {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.name = 'PqlAnswerError';
-  }
-}
-
-const describeError = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 // ── The published schema (schema.rs) ────────────────────────────────────────
 
@@ -193,27 +182,16 @@ export interface PqlSchemaValue {
   string: IrAnyType;
 }
 
-/** @internal How an argument's value is carried: the codec of its type under some handlers. */
-export interface PqlArgCodec {
-  type: PsszType;
-  /** The type has a fixed size: its value is in the heap as is. */
-  fixed: boolean;
-  /** The size of a fixed-size type. */
-  size: number;
-  /** An integer of 8 to 64 bits: a literal 0..=255 is carried in the unit. */
-  smallInt: boolean;
-  /** The largest integer written in the unit: 127 for a signed 8-bit type. */
-  smallMax: number;
-}
 type ArgCodec = PqlArgCodec;
 
 interface HandlerState {
   pssz: PsszSchema;
   args: WeakMap<PqlArg, ArgCodec>;
+  /** By parameter (of a prepared query). */
+  parameters: WeakMap<object, ArgCodec>;
 }
 
 let gqlMeta: PsszType<PqlSchemaValue> | undefined;
-let fieldErrors: PsszType<{ message: string; path: number[] }[]> | undefined;
 
 const U8: PsszTypeInput = { Int: { bits: 8, isSigned: false } };
 const U32: PsszTypeInput = { Int: { bits: 32, isSigned: false } };
@@ -252,11 +230,6 @@ function gqlSchemaType(): PsszType<PqlSchemaValue> {
   const meta = PsszSchema.meta().ir;
   const mine = new PsszSchema(records).ir;
   return (gqlMeta = new PsszSchema({ ...meta, types: [...meta.types, ...mine.types] }).type<PqlSchemaValue>('GqlSchema'));
-}
-
-function fieldErrorsType(): PsszType<{ message: string; path: number[] }[]> {
-  return (fieldErrors ??= new PsszSchema({ FieldError: { Object: { message: STRING, path: { List: U32 } } } })
-    .type<{ message: string; path: number[] }[]>({ List: 'FieldError' }));
 }
 
 /** The hash of a schema's bytes: how a client tells whether the schema a service publishes is the one it has. */
@@ -330,26 +303,13 @@ function stateOf(schema: PqlSchema, handlers: PsszCustomHandlers | undefined): H
   const key = handlers ?? NO_HANDLERS;
   let state = byHandlers.get(key);
   if (!state)
-    byHandlers.set(key, (state = { pssz: handlers ? schema.pssz.withHandlers(handlers) : schema.pssz, args: new WeakMap() }));
+    byHandlers.set(key, (state = { pssz: handlers ? schema.pssz.withHandlers(handlers) : schema.pssz, args: new WeakMap(), parameters: new WeakMap() }));
   return state;
 }
 
 function argCodecIn(state: HandlerState, arg: PqlArg): ArgCodec {
   let found = state.args.get(arg);
-  if (!found) {
-    const type = state.pssz.type(arg.ty);
-    const { codec, ref } = type.internals;
-    const node = codec.wireOf(ref).node;
-    const layout = codec.layout(node);
-    found = {
-      type,
-      fixed: layout.fixed,
-      size: layout.size,
-      smallInt: node.kind === 'int' && node.bits >= 8 && node.bits <= 64,
-      smallMax: node.kind === 'int' && node.bits === 8 && node.signed ? 127 : 255,
-    };
-    state.args.set(arg, found);
-  }
+  if (!found) state.args.set(arg, (found = heapCodec(state.pssz.type(arg.ty))));
   return found;
 }
 
@@ -370,189 +330,12 @@ export function loadSchema(bytes: Uint8Array): PqlSchema {
 
 // ── Variables ───────────────────────────────────────────────────────────────
 
-/**
- * The `variables` of a GraphQL request: its JSON text (every number exactly
- * as written), or the parsed object (a `bigint` is an integer).
- */
-export type PqlVariables = string | { readonly [name: string]: unknown } | null | undefined;
-
-const compareCodePoints = (a: string, b: string): number => {
-  const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; ) {
-    const x = a.codePointAt(i)!;
-    const y = b.codePointAt(i)!;
-    if (x !== y) return x - y;
-    i += x > 0xffff ? 2 : 1;
-  }
-  return a.length - b.length;
-};
-
-// An object's members in ascending name order, as the Rust client has them
-// (serde_json's map).
-function sortedFields(fields: Map<string, GraphqlValue>): GraphqlArgument[] {
-  return [...fields.keys()].sort(compareCodePoints).map((name) => ({ name, value: fields.get(name)! }));
-}
-
-// A float as serde_json writes one (the shortest text that reads back).
-function floatText(n: number): string {
-  const text = String(n).replace('e+', 'e');
-  return /[.e]/.test(text) ? text : `${text}.0`;
-}
-
-function numberValue(token: string): GraphqlValue {
-  if (/^-?[0-9]+$/.test(token) && token !== '-0') {
-    const v = BigInt(token);
-    if (v >= -(1n << 63n) && v <= U64_MASK) return { kind: 'Int', text: v.toString() };
-  }
-  const n = Number(token);
-  if (!Number.isFinite(n)) throw new Error('number out of range');
-  return { kind: 'Float', text: floatText(n) };
-}
-
-class VariablesReader {
-  private i = 0;
-  constructor(private readonly s: string) {}
-
-  private fail(what: string): never {
-    throw new Error(`${what} at offset ${this.i}`);
-  }
-  private space(): void {
-    for (;;) {
-      const c = this.s.charCodeAt(this.i);
-      if (c === 32 || c === 9 || c === 10 || c === 13) ++this.i;
-      else return;
-    }
-  }
-  top(): GraphqlValue {
-    const value = this.value(0);
-    this.space();
-    if (this.i !== this.s.length) this.fail('trailing characters');
-    return value;
-  }
-  private literal(word: string, value: GraphqlValue): GraphqlValue {
-    if (!this.s.startsWith(word, this.i)) this.fail('expected a value');
-    this.i += word.length;
-    return value;
-  }
-  private string(): string {
-    const start = ++this.i;
-    for (;;) {
-      if (this.i >= this.s.length) this.fail('unterminated string');
-      const c = this.s.charCodeAt(this.i);
-      if (c === 34) break;
-      if (c < 0x20) this.fail('control character in a string');
-      this.i += c === 92 ? 2 : 1;
-    }
-    if (this.i > this.s.length) this.fail('unterminated string');
-    const raw = this.s.slice(start - 1, ++this.i);
-    let out: unknown;
-    try {
-      out = JSON.parse(raw);
-    } catch {
-      this.i = start;
-      this.fail('invalid string');
-    }
-    return out as string;
-  }
-  private value(depth: number): GraphqlValue {
-    if (depth > 127) this.fail('recursion limit exceeded');
-    this.space();
-    const c = this.s.charCodeAt(this.i);
-    switch (c) {
-      case 110:
-        return this.literal('null', { kind: 'Null' });
-      case 116:
-        return this.literal('true', { kind: 'Boolean', value: true });
-      case 102:
-        return this.literal('false', { kind: 'Boolean', value: false });
-      case 34:
-        return { kind: 'String', value: this.string() };
-      case 91: {
-        ++this.i;
-        const items: GraphqlValue[] = [];
-        this.space();
-        if (this.s.charCodeAt(this.i) === 93) ++this.i;
-        else
-          for (;;) {
-            items.push(this.value(depth + 1));
-            this.space();
-            const d = this.s.charCodeAt(this.i++);
-            if (d === 93) break;
-            if (d !== 44) this.fail('expected , or ]');
-          }
-        return { kind: 'List', items };
-      }
-      case 123: {
-        ++this.i;
-        const fields = new Map<string, GraphqlValue>();
-        this.space();
-        if (this.s.charCodeAt(this.i) === 125) ++this.i;
-        else
-          for (;;) {
-            this.space();
-            if (this.s.charCodeAt(this.i) !== 34) this.fail('expected a member name');
-            const name = this.string();
-            this.space();
-            if (this.s.charCodeAt(this.i++) !== 58) this.fail('expected :');
-            fields.set(name, this.value(depth + 1));
-            this.space();
-            const d = this.s.charCodeAt(this.i++);
-            if (d === 125) break;
-            if (d !== 44) this.fail('expected , or }');
-          }
-        return { kind: 'Object', fields: sortedFields(fields) };
-      }
-      default: {
-        const m = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(this.s.slice(this.i, this.i + 400));
-        if (!m) this.fail('expected a value');
-        if (m[0].length === 400) this.fail('number too long');
-        this.i += m[0].length;
-        return numberValue(m[0]);
-      }
-    }
-  }
-}
-
-function fromJsValue(x: unknown, depth: number): GraphqlValue {
-  if (depth > 127) throw new Error('the value is nested too deeply');
-  if (x === null) return { kind: 'Null' };
-  switch (typeof x) {
-    case 'boolean':
-      return { kind: 'Boolean', value: x };
-    case 'string':
-      return { kind: 'String', value: x };
-    case 'bigint':
-      return { kind: 'Int', text: x.toString() };
-    case 'number':
-      if (!Number.isFinite(x)) throw new Error('a number that is not finite');
-      if (Number.isInteger(x) && Math.abs(x) < 2 ** 63 && !Object.is(x, -0)) return { kind: 'Int', text: BigInt(x).toString() };
-      return { kind: 'Float', text: floatText(x) };
-    case 'object': {
-      if (Array.isArray(x)) return { kind: 'List', items: x.map((item) => fromJsValue(item, depth + 1)) };
-      const fields = new Map<string, GraphqlValue>();
-      for (const [name, value] of Object.entries(x as object))
-        if (value !== undefined) fields.set(name, fromJsValue(value, depth + 1));
-      return { kind: 'Object', fields: sortedFields(fields) };
-    }
-    default:
-      throw new Error(`a ${typeof x} is not a JSON value`);
-  }
-}
-
-function readVariables(input: PqlVariables): Map<string, GraphqlValue> {
-  const out = new Map<string, GraphqlValue>();
-  if (input === undefined || input === null) return out;
-  let value: GraphqlValue;
+function variablesOf(input: PqlVariables): Map<string, GraphqlValue> {
   try {
-    value = typeof input === 'string' ? new VariablesReader(input).top() : fromJsValue(input, 0);
+    return readVariables(input);
   } catch (e) {
-    if (e instanceof RangeError) throw new PqlCompileError('variables: nested too deeply', { line: 1, column: 1 });
-    throw new PqlCompileError(`variables: ${describeError(e)}`, { line: 1, column: 1 });
+    throw new PqlCompileError(describeError(e), { line: 1, column: 1 });
   }
-  if (value.kind === 'Null') return out;
-  if (value.kind !== 'Object') throw new PqlCompileError('variables must be a JSON object', { line: 1, column: 1 });
-  for (const field of value.fields) out.set(field.name, field.value);
-  return out;
 }
 
 // ── Compile (compile.rs) ────────────────────────────────────────────────────
@@ -565,11 +348,49 @@ export interface PqlCompileOptions {
   handlers?: PsszCustomHandlers;
 }
 
+export interface PqlPrepareOptions {
+  /** Names the operation when the document has several. */
+  operationName?: string | null;
+  /**
+   * The variables given their value now, which are compiled into the query
+   * (those `@skip` / `@include` test, those inside a list or an input
+   * object). Every other variable an argument uses is a parameter.
+   */
+  bound?: PqlVariables;
+  /** Handlers of the custom scalars: their text form (`PsszCustomHandler`). */
+  handlers?: PsszCustomHandlers;
+}
+
+/** One parameter of a prepared query: a variable of its text whose value each request gives. */
+export interface PqlParameter {
+  /** The variable's name, without the `$`. */
+  name: string;
+  /** The GraphQL type of the arguments it is given to, without the outer `!` (`Int`, `[String!]`). */
+  type: string;
+  /** The wire type of its value, over the schema's `ir`. */
+  wire: IrAnyType;
+  /**
+   * Declared non-null (`$id: Int!`): null is not a value of it, and a
+   * request must give it one unless it has a default.
+   */
+  required: boolean;
+  /** Null is a value a request may give it: it was not declared non-null, and no argument it is given to is required. */
+  nullable: boolean;
+  /** A request that gives no value uses `default`, which is in the query. */
+  hasDefault: boolean;
+  /** The default as the text has it; `null` without one (`= null` is none). */
+  default: GraphqlValue | null;
+}
+
 /** A query ready to send, and what is needed to read its answer. */
 export interface PqlQuery {
   /** The bytes a service executes. */
   pql: Uint8Array;
-  /** The request body: the signature (u64, little-endian), then `pql`. */
+  /**
+   * The request body: the signature (u64, little-endian), then `pql`. For a
+   * query with `parameters` this is not a whole request: `preparedRequest`
+   * adds the values.
+   */
   request: Uint8Array;
   /** The response key of each field unit, in order. */
   keys: string[];
@@ -581,31 +402,41 @@ export interface PqlQuery {
   signature: bigint;
   /** The type of the response data, as a Schema IR type over the schema's `ir`. */
   responseType: IrAnyType;
+  /**
+   * The parameters of a prepared query (`prepareQuery`), in the order a
+   * request gives their values. Empty for a query whose arguments are all
+   * in it.
+   */
+  parameters: PqlParameter[];
 }
 
 function fail(pos: GraphqlPos, message: string): never {
   throw new PqlCompileError(message, pos);
 }
 
-/** A string as the reference writes it into JSON text. */
-function jsonString(text: string, out: string[]): void {
-  let run = 0;
-  out.push('"');
-  for (let i = 0; i < text.length; ++i) {
-    const c = text.charCodeAt(i);
-    let escape: string;
-    if (c === 34) escape = '\\"';
-    else if (c === 92) escape = '\\\\';
-    else if (c === 10) escape = '\\n';
-    else if (c === 13) escape = '\\r';
-    else if (c === 9) escape = '\\t';
-    else if (c < 0x20) escape = `\\u${c.toString(16).padStart(4, '0')}`;
-    else continue;
-    out.push(text.slice(run, i), escape);
-    run = i + 1;
+/** A variable's declared type as text: `[String!]!`. */
+function typeText(type: GraphqlTypeExpr): string {
+  switch (type.kind) {
+    case 'Named':
+      return type.name;
+    case 'List':
+      return `[${typeText(type.type)}]`;
+    case 'NonNull':
+      return `${typeText(type.type)}!`;
   }
-  out.push(text.slice(run), '"');
 }
+
+/** A parameter, from its first use. */
+interface ParameterUse {
+  arg: PqlArg;
+  /** The heap offset of its default. */
+  default: number | null;
+  /** Every argument it is given to may be null. */
+  optional: boolean;
+}
+
+/** What an argument is given: null, a value, or (a number) the variable definition whose value each request gives. */
+type Given = { index: number; value: GraphqlValue | null | number };
 
 function valueEquals(a: GraphqlValue, b: GraphqlValue): boolean {
   if (a.kind !== b.kind) return false;
@@ -663,6 +494,10 @@ class Compiler {
   readonly positions: GraphqlPos[] = [];
   signature = PQL_SIGNATURE_START;
   private visits = 0;
+  /** Preparing: per variable definition, what its uses as a parameter have said of it so far. */
+  readonly uses: (ParameterUse | null)[];
+  /** Preparing: the argument units that name a parameter, and the definition each names (numbered once it is known which are used). */
+  readonly parameterUnits: { unit: number; definition: number }[] = [];
 
   constructor(
     private readonly schema: PqlSchema,
@@ -670,7 +505,11 @@ class Compiler {
     private readonly operation: GraphqlOperation,
     private readonly variables: Map<string, GraphqlValue>,
     private readonly state: HandlerState,
-  ) {}
+    /** Preparing: a variable `variables` has no value for is a parameter, and its value is each request's. */
+    private readonly prepare: boolean,
+  ) {
+    this.uses = operation.variables.map(() => null);
+  }
 
   // Fragments that spread one another twice at every level expand without
   // bound: such a query is refused instead of being expanded.
@@ -685,66 +524,90 @@ class Compiler {
     return this.variables.get(name) ?? definition.default;
   }
 
+  /**
+   * Preparing: the definition of the variable `name` when it is a parameter
+   * (it is defined, and was given no value to compile in); else -1.
+   */
+  private parameter(name: string): number {
+    if (!this.prepare || this.variables.has(name)) return -1;
+    return this.operation.variables.findIndex((v) => v.name === name);
+  }
+
+  /**
+   * The use of parameter `definition` as the argument `arg`: its unit is
+   * about to be written (the parameter is numbered when the query is
+   * whole). Its first use says what type it has and puts its default in the
+   * heap; every other use must be at that type.
+   */
+  private parameterUnit(definition: number, arg: PqlArg, field: GraphqlField): void {
+    const variable = this.operation.variables[definition];
+    const required = variable.type.kind === 'NonNull';
+    const text = typeText(variable.type.kind === 'NonNull' ? variable.type.type : variable.type);
+    if (text !== arg.type_name.replaceAll(' ', ''))
+      fail(
+        field.pos,
+        `Variable "$${variable.name}" is declared "${text}" and argument "${arg.name}" of field "${field.name}" takes "${arg.type_name}".`,
+      );
+    const fallback = variable.default !== null && variable.default.kind !== 'Null' ? variable.default : null;
+    if (!arg.optional && !required && fallback === null)
+      fail(
+        field.pos,
+        `Variable "$${variable.name}" may be null and argument "${arg.name}" of field "${field.name}" is required: declare it "${text}!" or give it a default.`,
+      );
+    const first = this.uses[definition];
+    if (first) {
+      if (!sameWire(first.arg.ty, arg.ty))
+        fail(
+          field.pos,
+          `Variable "$${variable.name}" is given to arguments of different types ("${first.arg.name}" and "${arg.name}"): a parameter has one.`,
+        );
+      first.optional &&= arg.optional;
+    } else
+      this.uses[definition] = {
+        arg,
+        default: fallback === null ? null : this.heapValue(arg, fallback, field),
+        optional: arg.optional,
+      };
+    this.parameterUnits.push({ unit: this.units.length, definition });
+  }
+
+  /**
+   * Puts `value`, the PSSZ of the type of `arg`, in the heap: as it is when
+   * the type has a fixed size, else after its byte count. Returns its offset.
+   */
+  private heapValue(arg: PqlArg, value: GraphqlValue, field: GraphqlField): number {
+    const codec = this.argCodec(arg, field.pos);
+    const parts: string[] = [];
+    this.json(value, field.pos, 0, parts);
+    const text = parts.join('');
+    let encoded: Uint8Array;
+    try {
+      encoded = codec.type.jsonToPssz(text, 'ijson');
+    } catch {
+      fail(field.pos, `Argument "${arg.name}" of field "${field.name}" has an invalid value: ${text}`);
+    }
+    const at = this.heap.length;
+    if (!codec.fixed) {
+      if (encoded.length > 0xffff) fail(field.pos, `Argument "${arg.name}" is too large.`);
+      this.heap.push(encoded.length & 0xff, encoded.length >> 8);
+    }
+    if (at > 0xffff || this.heap.length + encoded.length > 0xffff) fail(field.pos, "The query's arguments are too large.");
+    for (let i = 0; i < encoded.length; ++i) this.heap.push(encoded[i]);
+    return at;
+  }
+
   /** `value` as JSON text, variables substituted. */
   private json(value: GraphqlValue, pos: GraphqlPos, depth: number, out: string[]): void {
-    if (depth > MAX_DEPTH) fail(pos, 'The value is nested too deeply.');
-    switch (value.kind) {
-      case 'Variable': {
-        const inner = this.variable(value.name, pos);
-        if (inner) this.json(inner, pos, depth + 1, out);
-        else out.push('null');
-        break;
-      }
-      case 'Int': {
-        // I-JSON writes an integer beyond 2^53 - 1 as a string; GraphQL has
-        // it as a plain integer literal.
-        const digits = value.text.replace(/^-+/, '');
-        let big = false;
-        if (digits.length > 15) {
-          big = true;
-          if (/^-?[0-9]+$/.test(value.text)) {
-            const v = BigInt(value.text);
-            big = (v < 0n ? -v : v) > SAFE_INTEGER;
-          }
-        }
-        if (big) jsonString(value.text, out);
-        else out.push(value.text);
-        break;
-      }
-      case 'Float':
-        out.push(value.text);
-        break;
-      case 'String':
-        jsonString(value.value, out);
-        break;
-      case 'Enum':
-        jsonString(value.name, out);
-        break;
-      case 'Boolean':
-        out.push(value.value ? 'true' : 'false');
-        break;
-      case 'Null':
-        out.push('null');
-        break;
-      case 'List':
-        out.push('[');
-        value.items.forEach((item, i) => {
-          if (i > 0) out.push(',');
-          this.json(item, pos, depth + 1, out);
-        });
-        out.push(']');
-        break;
-      case 'Object':
-        out.push('{');
-        value.fields.forEach((member, i) => {
-          if (i > 0) out.push(',');
-          jsonString(member.name, out);
-          out.push(':');
-          this.json(member.value, pos, depth + 1, out);
-        });
-        out.push('}');
-        break;
-    }
+    writeValueJson(value, depth, out, (message) => fail(pos, message), (name, at, to) => {
+      if (this.parameter(name) >= 0)
+        fail(
+          pos,
+          `Variable "$${name}" is inside a list or an input object: a parameter is a whole argument value. Give it a value when the query is prepared, or pass the whole argument as one variable.`,
+        );
+      const inner = this.variable(name, pos);
+      if (inner) this.json(inner, pos, at + 1, to);
+      else to.push('null');
+    });
   }
 
   /** Whether `@skip` / `@include` keep a selection. */
@@ -756,6 +619,11 @@ class Compiler {
       else fail(directive.pos, `Unknown directive "@${directive.name}".`);
       const given = directive.arguments.find((a) => a.name === 'if');
       if (!given) fail(directive.pos, `Directive "@${directive.name}" needs the argument "if".`);
+      if (given.value.kind === 'Variable' && this.parameter(given.value.name) >= 0)
+        fail(
+          directive.pos,
+          `Variable "$${given.value.name}" decides what is selected, and so the type of the answer: it cannot be a parameter. Give it a value when the query is prepared.`,
+        );
       const condition = given.value.kind === 'Variable' ? this.variable(given.value.name, directive.pos) : given.value;
       if (!condition || condition.kind !== 'Boolean')
         fail(directive.pos, `Directive "@${directive.name}" needs a Boolean "if".`);
@@ -917,17 +785,23 @@ class Compiler {
       if (!child && selects) fail(field.pos, `Field "${field.name}" has no subfields to select.`);
 
       // The arguments that are given, by parameter index.
-      const given: { index: number; value: GraphqlValue | null }[] = [];
+      const given: Given[] = [];
       for (const { name, value: written } of field.arguments) {
         const index = described.args.findIndex((a) => a.name === name);
         if (index < 0) fail(field.pos, `Unknown argument "${name}" on field "${field.name}".`);
         if (given.some((g) => g.index === index)) fail(field.pos, `Argument "${name}" is given twice.`);
+        const definition = written.kind === 'Variable' ? this.parameter(written.name) : -1;
+        if (definition >= 0) {
+          given.push({ index, value: definition });
+          continue;
+        }
         const value = written.kind === 'Variable' ? this.variable(written.name, field.pos) : written;
         // A variable with no value: the argument is not given.
         if (value === null) continue;
         given.push({ index, value: value.kind === 'Null' ? null : value });
       }
       described.args.forEach((arg, index) => {
+        // (Whether a parameter may feed a required argument is asked where its unit is written.)
         const value = given.find((g) => g.index === index);
         if (!arg.optional && !(value && value.value !== null))
           fail(field.pos, `Argument "${arg.name}" of field "${field.name}" is required.`);
@@ -948,29 +822,18 @@ class Compiler {
           this.units.push(head | (2 << 8));
           return;
         }
+        if (typeof value === 'number') {
+          this.parameterUnit(value, arg, field);
+          this.units.push(head | (3 << 8));
+          return;
+        }
         // A small non-negative integer for an integer type: in the unit.
         const codec = this.argCodec(arg, field.pos);
         if (codec.smallInt && value.kind === 'Int' && /^[0-9]{1,3}$/.test(value.text) && Number(value.text) <= codec.smallMax) {
           this.units.push(head | Number(value.text));
           return;
         }
-        const parts: string[] = [];
-        this.json(value, field.pos, 0, parts);
-        const text = parts.join('');
-        let encoded: Uint8Array;
-        try {
-          encoded = codec.type.jsonToPssz(text, 'ijson');
-        } catch {
-          fail(field.pos, `Argument "${arg.name}" of field "${field.name}" has an invalid value: ${text}`);
-        }
-        const at = this.heap.length;
-        if (!codec.fixed) {
-          if (encoded.length > 0xffff) fail(field.pos, `Argument "${arg.name}" is too large.`);
-          this.heap.push(encoded.length & 0xff, encoded.length >> 8);
-        }
-        if (at > 0xffff || this.heap.length + encoded.length > 0xffff)
-          fail(field.pos, "The query's arguments are too large.");
-        for (let i = 0; i < encoded.length; ++i) this.heap.push(encoded[i]);
+        const at = this.heapValue(arg, value, field);
         this.units.push(head | (1 << 8));
         this.units.push(at);
       });
@@ -986,26 +849,21 @@ class Compiler {
   }
 }
 
-/**
- * Compiles `text` against `schema`. Throws a `PqlCompileError` when the query
- * does not compile; text that does not parse is one too, with the
- * `GraphqlParseError` as its `cause`.
- */
-export function compileQuery(schema: PqlSchema, text: string, options?: PqlCompileOptions): PqlQuery {
-  let doc: GraphqlDocument;
+function parse(text: string): GraphqlDocument {
   try {
-    doc = parseGraphql(text);
+    return parseGraphql(text);
   } catch (e) {
     if (e instanceof GraphqlParseError) throw new PqlCompileError(e.message, e.pos, { cause: e });
     throw e;
   }
-  return compileDocument(schema, doc, options);
 }
 
-/** `compileQuery` for a document that is already parsed. */
-export function compileDocument(schema: PqlSchema, doc: GraphqlDocument, options?: PqlCompileOptions): PqlQuery {
+function compileChecked(
+  schema: PqlSchema, doc: GraphqlDocument, operationName: string | null | undefined, variables: PqlVariables,
+  handlers: PsszCustomHandlers | undefined, prepare: boolean,
+): PqlQuery {
   try {
-    return compile(schema, doc, options ?? {});
+    return compile(schema, doc, operationName, variables, handlers, prepare);
   } catch (e) {
     if (e instanceof PqlCompileError) throw e;
     // Nothing else is expected; whatever it is, it is this query's failure.
@@ -1013,9 +871,48 @@ export function compileDocument(schema: PqlSchema, doc: GraphqlDocument, options
   }
 }
 
-function compile(schema: PqlSchema, doc: GraphqlDocument, options: PqlCompileOptions): PqlQuery {
+/**
+ * Compiles `text` against `schema`. Throws a `PqlCompileError` when the query
+ * does not compile; text that does not parse is one too, with the
+ * `GraphqlParseError` as its `cause`.
+ */
+export function compileQuery(schema: PqlSchema, text: string, options?: PqlCompileOptions): PqlQuery {
+  return compileDocument(schema, parse(text), options);
+}
+
+/** `compileQuery` for a document that is already parsed. */
+export function compileDocument(schema: PqlSchema, doc: GraphqlDocument, options?: PqlCompileOptions): PqlQuery {
+  return compileChecked(schema, doc, options?.operationName, options?.variables, options?.handlers, false);
+}
+
+/**
+ * Compiles `text` once, for many requests: a variable that `options.bound`
+ * has no value for becomes a *parameter* (`PqlQuery.parameters`), and each
+ * request gives its value (`preparedRequest`) without compiling anything.
+ *
+ * A parameter is a whole argument value. Its type is that of the argument it
+ * is given to, which its declaration must name; given to several, they must
+ * have one wire type. A default is compiled into the query. A variable no
+ * argument uses is not a parameter. A variable inside a list or an input
+ * object, or one `@skip` / `@include` test, cannot be one: bind it.
+ * (docs/pql.md, section 4.) A text without variables prepares to the bytes
+ * it compiles to. Throws a `PqlCompileError`.
+ */
+export function prepareQuery(schema: PqlSchema, text: string, options?: PqlPrepareOptions): PqlQuery {
+  return prepareDocument(schema, parse(text), options);
+}
+
+/** `prepareQuery` for a document that is already parsed. */
+export function prepareDocument(schema: PqlSchema, doc: GraphqlDocument, options?: PqlPrepareOptions): PqlQuery {
+  return compileChecked(schema, doc, options?.operationName, options?.bound, options?.handlers, true);
+}
+
+function compile(
+  schema: PqlSchema, doc: GraphqlDocument, operationName: string | null | undefined, given: PqlVariables,
+  handlers: PsszCustomHandlers | undefined, prepare: boolean,
+): PqlQuery {
   if (!(schema instanceof PqlSchema)) fail({ line: 1, column: 1 }, 'The schema is not a PqlSchema (see loadSchema).');
-  const name = options.operationName ?? null;
+  const name = operationName ?? null;
   const selected =
     name !== null ? doc.operations.find((o) => o.name === name) : doc.operations.length === 1 ? doc.operations[0] : undefined;
   if (!selected) fail({ line: 1, column: 1 }, 'The document has no operation to run, or several and no name.');
@@ -1026,40 +923,104 @@ function compile(schema: PqlSchema, doc: GraphqlDocument, options: PqlCompileOpt
     if (schema.mutation === null) fail(selected.pos, 'This service has no mutations.');
     [root, op] = [schema.mutation, 1];
   } else fail(selected.pos, 'Subscriptions are not supported.');
-  const variables = readVariables(options.variables);
-  for (const variable of selected.variables)
-    if (!variables.has(variable.name) && variable.default === null && variable.type.kind === 'NonNull')
-      fail(variable.pos, `Variable "$${variable.name}" is required.`);
+  const variables = variablesOf(given);
+  if (!prepare)
+    for (const variable of selected.variables)
+      if (!variables.has(variable.name) && variable.default === null && variable.type.kind === 'NonNull')
+        fail(variable.pos, `Variable "$${variable.name}" is required.`);
 
-  const compiler = new Compiler(schema, doc, selected, variables, stateOf(schema, options.handlers));
+  const compiler = new Compiler(schema, doc, selected, variables, stateOf(schema, handlers), prepare);
   compiler.set(root, [selected.selection], selected.pos, 0);
   const { units, heap } = compiler;
   if (units.length > 0xffff) fail(selected.pos, 'The query is too large.');
-  const pql = new Uint8Array(8 + 2 * units.length + heap.length);
-  pql.set([0x70, 1, op, 0, units.length & 0xff, units.length >> 8, heap.length & 0xff, (heap.length >> 8) & 0xff]);
-  units.forEach((unit, i) => {
+  // The parameters: the variables an argument uses, in the order they are
+  // defined. Each use is numbered now that this is known.
+  const parameters: PqlParameter[] = [];
+  const table: number[] = [];
+  const numbers: number[] = [];
+  selected.variables.forEach((variable, definition) => {
+    const used = compiler.uses[definition];
+    if (!used) return;
+    numbers[definition] = parameters.length;
+    const required = variable.type.kind === 'NonNull';
+    table.push((required ? PQL_PARAM_REQUIRED : 0) | (used.default !== null ? PQL_PARAM_DEFAULT : 0), used.default ?? 0);
+    const fallback = variable.default !== null && variable.default.kind !== 'Null' ? variable.default : null;
+    parameters.push({
+      name: variable.name,
+      type: used.arg.type_name,
+      wire: used.arg.ty,
+      required,
+      nullable: !required && used.optional,
+      hasDefault: fallback !== null,
+      default: fallback,
+    });
+  });
+  if (parameters.length > 255) fail(selected.pos, 'The query has more parameters than a query can have (255).');
+  for (const { unit, definition } of compiler.parameterUnits) units[unit] |= numbers[definition];
+  const all = units.concat(table);
+  const heapAt = 8 + 2 * all.length;
+  const pql = new Uint8Array(heapAt + heap.length);
+  pql.set([0x70, 1, op, parameters.length, units.length & 0xff, units.length >> 8, heap.length & 0xff, (heap.length >> 8) & 0xff]);
+  all.forEach((unit, i) => {
     pql[8 + 2 * i] = unit & 0xff;
     pql[9 + 2 * i] = unit >> 8;
   });
-  pql.set(heap, 8 + 2 * units.length);
+  pql.set(heap, heapAt);
   let responseType: IrAnyType;
   try {
     responseType = deriveResponseType(schema, pql, compiler.keys);
   } catch (e) {
     fail(selected.pos, describeError(e));
   }
-  const request = new Uint8Array(8 + pql.length);
-  new DataView(request.buffer).setBigUint64(0, compiler.signature, true);
-  request.set(pql, 8);
   return {
     pql,
-    request,
+    request: requestBytes(compiler.signature, pql),
     keys: compiler.keys,
     units: compiler.fieldUnits,
     positions: compiler.positions,
     signature: compiler.signature,
     responseType,
+    parameters,
   };
+}
+
+/**
+ * The parameter values of one request of a prepared query, as the bytes that
+ * follow the query in it (docs/pql.md 3.2): for each of `query.parameters`
+ * the value `values` has for its name, encoded as the PSSZ of its wire type.
+ * A name that is not there is a parameter not given (its default is used,
+ * or the argument is left out); `null` is null. `values` may hold other
+ * names: they are not sent. Throws a `PqlRequestError` for a required
+ * parameter with no value, null for one that is not nullable, a value that
+ * is not of the parameter's type, or values past 65535 bytes.
+ */
+export function preparedValues(
+  schema: PqlSchema, query: Pick<PqlQuery, 'parameters'>, values?: PqlVariables, options?: { handlers?: PsszCustomHandlers },
+): Uint8Array {
+  if (!(schema instanceof PqlSchema)) throw new PqlRequestError('The schema is not a PqlSchema (see loadSchema).');
+  const state = stateOf(schema, options?.handlers);
+  const parameters = query?.parameters;
+  if (!Array.isArray(parameters)) throw new PqlRequestError('not a prepared query');
+  return packValues(parameters, (index) => {
+    const parameter = parameters[index];
+    let found = state.parameters.get(parameter);
+    if (!found) state.parameters.set(parameter, (found = heapCodec(state.pssz.type(parameter.wire))));
+    return found;
+  }, values);
+}
+
+/**
+ * The request body for one call of a prepared query: its signature, the
+ * query, and the parameter values (`preparedValues`). Nothing is parsed or
+ * compiled. For a query without parameters it is `query.request`.
+ */
+export function preparedRequest(
+  schema: PqlSchema, query: Pick<PqlQuery, 'pql' | 'signature' | 'parameters'>, values?: PqlVariables,
+  options?: { handlers?: PsszCustomHandlers },
+): Uint8Array {
+  return requestBytes(
+    query.signature, query.pql, query.parameters.length === 0 ? undefined : preparedValues(schema, query, values, options),
+  );
 }
 
 // ── The response type ───────────────────────────────────────────────────────
@@ -1181,14 +1142,6 @@ export interface PqlReadOptions {
   plain?: boolean;
 }
 
-/** `{"errors":[{"message":...}]}`: a request that was not run. */
-export function requestError(message: string): string {
-  const out = ['{"errors":[{"message":'];
-  jsonString(message, out);
-  out.push('}]}');
-  return out.join('');
-}
-
 // The reader of a query's response data, per query, handlers and text
 // format: a transcoder prepared once (the codec it builds lives as long as
 // the query does), so that repeated answers to one query only walk bytes.
@@ -1213,33 +1166,6 @@ function readerOf(
   ));
 }
 
-// One field error as GraphQL writes it: the path in response keys, and where
-// the failed field is in the query text.
-function fieldError(query: PqlQuery, error: { message: string; path: number[] }, out: string[]): void {
-  out.push('{"message":');
-  jsonString(error.message, out);
-  const field = (unit: number) => query.units.indexOf(unit);
-  for (let i = error.path.length - 1; i >= 0; --i) {
-    if (error.path[i] >= INDEX) continue;
-    const at = field(error.path[i]);
-    if (at >= 0 && at < query.positions.length) {
-      const pos = query.positions[at];
-      out.push(`,"locations":[{"line":${pos.line},"column":${pos.column}}]`);
-    }
-    break;
-  }
-  out.push(',"path":[');
-  error.path.forEach((seg, i) => {
-    if (i > 0) out.push(',');
-    if (seg >= INDEX) out.push(String(seg - INDEX));
-    else {
-      const at = field(seg);
-      jsonString(at >= 0 && at < query.keys.length ? query.keys[at] : '?', out);
-    }
-  });
-  out.push(']}');
-}
-
 /**
  * The GraphQL response for what a service answered, as JSON text:
  * `{"data":...}`, with `"errors":[{"message","locations","path"}]` when
@@ -1248,60 +1174,8 @@ function fieldError(query: PqlQuery, error: { message: string; path: number[] },
  * cannot be read.
  */
 export function readAnswer(schema: PqlSchema, query: PqlQuery, answer: Uint8Array, options?: PqlReadOptions): string {
-  try {
-    if (!(answer instanceof Uint8Array) || answer.length === 0) throw new PqlAnswerError(NOT_AN_ANSWER);
-    switch (answer[0]) {
-      case 1: {
-        let why: string;
-        try {
-          why = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(answer.subarray(1));
-        } catch (e) {
-          throw new PqlAnswerError(NOT_AN_ANSWER, { cause: e });
-        }
-        return requestError(why);
-      }
-      case 0: {
-        if (answer.length < 5) throw new PqlAnswerError(NOT_AN_ANSWER);
-        const length = new DataView(answer.buffer, answer.byteOffset, answer.length).getUint32(1, true);
-        if (length > answer.length - 5) throw new PqlAnswerError(NOT_AN_ANSWER);
-        const data = answer.slice(5, 5 + length);
-        let errors: { message: string; path: number[] }[];
-        try {
-          errors = fieldErrorsType().decode(answer.slice(5 + length));
-        } catch (e) {
-          throw new PqlAnswerError(NOT_AN_ANSWER, { cause: e });
-        }
-        const out = ['{"data":'];
-        try {
-          // No data bytes: a field that cannot be null failed with nothing
-          // nullable above it, and `data` is null. (A record is never
-          // empty: it has its header.)
-          if (data.length === 0) out.push('null');
-          else
-            out.push(readerOf(schema, query, options?.handlers, options?.plain ? 'json' : 'ijson').toJson(data));
-        } catch (e) {
-          throw new PqlAnswerError(describeError(e), { cause: e });
-        }
-        if (errors.length > 0) {
-          out.push(',"errors":[');
-          errors.forEach((error, i) => {
-            if (i > 0) out.push(',');
-            fieldError(query, error, out);
-          });
-          out.push(']');
-        }
-        out.push('}');
-        return out.join('');
-      }
-      case 2:
-        return requestError(OTHER_DEFINITIONS);
-      default:
-        throw new PqlAnswerError(NOT_AN_ANSWER);
-    }
-  } catch (e) {
-    if (e instanceof PqlAnswerError) throw e;
-    throw new PqlAnswerError(`${NOT_AN_ANSWER}: ${describeError(e)}`, { cause: e });
-  }
+  return readAnswerFrame(query, answer, (data) =>
+    readerOf(schema, query, options?.handlers, options?.plain ? 'json' : 'ijson').toJson(data));
 }
 
 // ── The client (service.rs) ─────────────────────────────────────────────────

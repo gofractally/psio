@@ -14,7 +14,7 @@
 //! bounded.
 
 use super::compile::Query;
-use super::exec::{ARGS, ON, SET, TYPENAME};
+use super::exec::{ARGS, ON, PARAM_DEFAULT, PARAM_REQUIRED, SET, TYPENAME};
 use super::schema::{Field, FieldType, GqlSchema};
 use crate::pssz::dynamic::json::{pssz_to_json, pssz_to_json_with, CustomHandlers};
 use crate::pssz::Pssz;
@@ -308,6 +308,11 @@ struct Writer<'a> {
     key: usize,
     handlers: Option<&'a CustomHandlers>,
     out: String,
+    /// The parameter table, and per parameter the argument that first uses
+    /// it: its type is the parameter's.
+    parameters: &'a [u8],
+    used: Vec<Option<&'a super::schema::Arg>>,
+    names: &'a [super::compile::Parameter],
 }
 
 impl<'a> Writer<'a> {
@@ -477,7 +482,19 @@ impl<'a> Writer<'a> {
                 }
                 2 if arg.optional => self.out.push_str("null"),
                 2 => return Err("null for an argument that is not optional".into()),
-                _ => return Err(MALFORMED.into()),
+                _ => {
+                    let number = usize::from(unit & 0xFF);
+                    let first = self.used.get_mut(number).ok_or("no such parameter")?;
+                    match first {
+                        Some(first) if first.ty != arg.ty || first.type_name != arg.type_name => {
+                            return Err("a parameter given to arguments of different types".into())
+                        }
+                        Some(_) => (),
+                        None => *first = Some(arg),
+                    }
+                    self.out.push('$');
+                    self.parameter_name(number)?;
+                }
             }
             if unit & 0x8000 != 0 {
                 break;
@@ -488,6 +505,54 @@ impl<'a> Writer<'a> {
         }
         self.out.push(')');
         Ok(())
+    }
+
+    /// The name of parameter `number`: the one the query was prepared
+    /// with, or `p<number>` when the names are not known.
+    fn parameter_name(&mut self, number: usize) -> Result<(), String> {
+        match self.names.get(number) {
+            Some(parameter) if !is_name(&parameter.name) => {
+                return Err(format!("the parameter name {:?} is not a GraphQL name", parameter.name))
+            }
+            Some(parameter) => self.out.push_str(&parameter.name),
+            None => self.out.push_str(&format!("p{number}")),
+        }
+        Ok(())
+    }
+
+    /// The definitions of the parameters, as `($a: Int!, $b: String = "x") `.
+    /// The body is written already: what uses a parameter says its type.
+    fn definitions(&mut self) -> Result<String, String> {
+        let body = std::mem::take(&mut self.out);
+        self.out.push('(');
+        for number in 0..self.used.len() {
+            let arg = self.used[number].ok_or("a parameter that no argument uses")?;
+            let entry = &self.parameters[4 * number..4 * number + 4];
+            let flags = u16::from_le_bytes([entry[0], entry[1]]);
+            if flags & !(PARAM_REQUIRED | PARAM_DEFAULT) != 0 {
+                return Err(MALFORMED.into());
+            }
+            if number > 0 {
+                self.out.push_str(", ");
+            }
+            self.out.push('$');
+            self.parameter_name(number)?;
+            self.out.push_str(": ");
+            self.out.push_str(&arg.type_name);
+            if flags & PARAM_REQUIRED != 0 {
+                self.out.push('!');
+            } else if !arg.optional && flags & PARAM_DEFAULT == 0 {
+                return Err("a parameter that may be null for an argument that is required".into());
+            }
+            if flags & PARAM_DEFAULT != 0 {
+                self.out.push_str(" = ");
+                self.heap_value(&arg.ty, usize::from(u16::from_le_bytes([entry[2], entry[3]])))?;
+            } else if entry[2..] != [0, 0] {
+                return Err(MALFORMED.into());
+            }
+        }
+        self.out.push_str(") ");
+        Ok(std::mem::replace(&mut self.out, body))
     }
 
     /// The value at `offset` in the heap — the PSSZ of `ty`, after a u16
@@ -527,40 +592,56 @@ impl<'a> Writer<'a> {
 /// as `... on Member { ... }` for each member; an argument value in the heap
 /// is decoded with the schema and written as a literal.
 ///
-/// Fragments, variables and directives are not recovered: the compiler
-/// resolved them, and pql does not hold them.
+/// Fragments, directives and the variables that were given a value when
+/// the query was compiled are not recovered: the compiler resolved them,
+/// and pql does not hold them. The parameters of a prepared query are
+/// written as its variables again — `query($id: Int!, $first: Int = 25)`,
+/// each with the type of the argument it is given to and its default —
+/// and preparing that text ([`Query::prepare`]) gives the same pql. Their
+/// names are `query.parameters`'; `$p0`, `$p1`, … when that is empty.
 ///
 /// `query.pql` and `query.keys` need not come from the compiler: anything
 /// that is not a well-formed query against `schema` is an `Err`.
 pub fn to_graphql(schema: &GqlSchema, query: &Query, handlers: Option<&CustomHandlers>) -> Result<String, String> {
     let pql = query.pql.as_slice();
-    if pql.len() < 8 || pql[0] != b'p' || pql[1] != 1 || pql[3] != 0 {
+    if pql.len() < 8 || pql[0] != b'p' || pql[1] != 1 {
         return Err("not a pql query".into());
     }
+    let parameter_count = usize::from(pql[3]);
     let unit_count = usize::from(u16::from_le_bytes([pql[4], pql[5]]));
     let heap_bytes = usize::from(u16::from_le_bytes([pql[6], pql[7]]));
     let units_end = 8 + 2 * unit_count;
-    if pql.len() != units_end + heap_bytes {
+    let heap_at = units_end + 4 * parameter_count;
+    if pql.len() != heap_at + heap_bytes {
         return Err("the size does not match the header".into());
     }
-    let (root, prefix) = match (pql[2], schema.mutation) {
-        (0, _) => (schema.query, ""),
-        (1, Some(mutation)) => (mutation, "mutation "),
-        (1, None) => return Err("a mutation for a schema that has none".into()),
+    let (root, prefix) = match (pql[2], schema.mutation, parameter_count) {
+        (0, _, 0) => (schema.query, ""),
+        (0, _, _) => (schema.query, "query"),
+        (1, Some(mutation), 0) => (mutation, "mutation "),
+        (1, Some(mutation), _) => (mutation, "mutation"),
+        (1, None, _) => return Err("a mutation for a schema that has none".into()),
         _ => return Err("not a pql query".into()),
     };
+    if !query.parameters.is_empty() && query.parameters.len() != parameter_count {
+        return Err("the parameter names are not one per parameter".into());
+    }
     let mut writer = Writer {
         schema,
         units: &pql[8..units_end],
-        heap: &pql[units_end..],
+        heap: &pql[heap_at..],
         keys: &query.keys,
         key: 0,
         handlers,
-        out: String::from(prefix),
+        out: String::new(),
+        parameters: &pql[units_end..heap_at],
+        used: vec![None; parameter_count],
+        names: &query.parameters,
     };
     writer.set(root, 0, unit_count, 0)?;
     if writer.key != query.keys.len() {
         return Err("more keys than fields".into());
     }
-    Ok(writer.out)
+    let definitions = if parameter_count == 0 { String::new() } else { writer.definitions()? };
+    Ok(format!("{prefix}{definitions}{}", writer.out))
 }
