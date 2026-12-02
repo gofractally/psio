@@ -294,11 +294,10 @@ bytes are at hand.
 |---|---|---|---|
 | Rust | `Query::prepare(&schema, text, op, &bound, handlers)` → `Query` with `.parameters` | `query.request(&schema, &values, handlers)`; typed: `prepared::Values` + `prepared::request(signature, pql, &values)` | `query.response_json(..)`; typed: `prepared::read::<T>(answer)` |
 | C++ | `pql::prepare(schema, text, bound)` → `compiled` with `.parameters` | `pql::request(schema, compiled, values_json)` | `pql::response_json(..)` |
-| TypeScript | `prepare(schema, text, bound)` → `Query` with `.parameters` | `preparedRequest(schema, query, values)` | `responseJson(..)` / `readAnswer(..)` |
-| Python | `pql.prepare(schema, text, bound)` | `pql.prepared_request(schema, query, values)` | `pql.response_json(..)` |
+| TypeScript | `prepareQuery(schema, text, { bound })` → `PqlQuery` with `.parameters` | `preparedRequest(schema, query, values)`; ahead of time: `loadPrepared(artifact).request(values)` | `readAnswer(schema, query, answer)`; ahead of time: `.readAnswer(answer)` / `.read(answer)` |
+| Python | `pql.prepare(schema, text, bound)` → `PqlQuery` with `.parameters` | `pql.prepared_request(schema, query, values)` | `pql.read_answer(schema, query, answer)` |
 
-(The exact names are in each language's source and tests; the table is the
-shape.)
+
 
 ## 6. Preparing ahead of time
 
@@ -382,10 +381,39 @@ parameters. `Variables` cannot say an explicit null (only *not given*);
 `prepared::Values` can.
 
 **TypeScript.** `js/tools/pql-prepare.mjs` (and `prepareArtifact()`) turns
-a schema and a text into a JSON artifact: the query, its signature, its
-parameters with their wire types, and the answer's type. `pql-prepared.ts`
-makes requests from and reads answers with an artifact, and imports neither
-the GraphQL parser nor the compiler.
+a schema and a text into a JSON artifact:
+
+```sh
+node js/tools/pql-prepare.mjs schema.bin holdings.graphql --name Holdings \
+     -o holdings.pql.json --types holdings.pql.d.ts
+```
+
+```text
+{ format: "pql-prepared", version: 1,
+  query (hex), signature (hex, as sent), keys, units, positions,
+  parameters: [{ name, type, required, nullable, hasDefault, wire }],
+  responseType,                  // the type of the answer's data (Schema IR, as I-JSON)
+  schema,                        // the named wire types the above refer to, and no others
+  schemaHash }
+```
+
+and `--types` writes `HoldingsVariables` and `HoldingsData` interfaces
+(a nullable position `| null`, a list an array, an enum the union of its
+names, a 64-bit integer `number | string`). At run time,
+
+```ts
+import { loadPrepared } from 'psio/pql-prepared';
+const holdings = loadPrepared<HoldingsVariables, HoldingsData>(artifact);
+const body = holdings.request({ user: 'alice', first: 10 });
+const { data, errors } = holdings.read(await post(body));
+```
+
+`pql-prepared.ts` makes requests from and reads answers with an artifact
+using the PSSZ codec only: it imports neither the GraphQL parser nor the
+compiler, nor the introspection or text modules (a test walks the import
+graph of the built module). Summed over the modules each needs, unminified,
+a client with one prepared query is 362 KB (83 KB gzipped) against 453 KB
+(104 KB) for one that compiles at run time; the PSSZ codec is most of both.
 
 When the service's schema changes: the build fails if the text no longer
 compiles against the new schema file; a client built against the old file

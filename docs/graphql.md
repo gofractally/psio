@@ -11,6 +11,12 @@ JSON and in GraphQL.
 Conformance target: the GraphQL October 2021 specification. What is not
 implemented is listed under [Not supported](#not-supported).
 
+A service can also answer *pql*, a query compiled by the client against the
+schema the service publishes, with the PSSZ of what the query selects and no
+text parsed in the service; a client can prepare such a query once and send
+only its parameters' values after that. That protocol, in C++, Rust,
+TypeScript and Python, is [`docs/pql.md`](pql.md).
+
 ```cpp
 struct Account { std::uint64_t id; std::string name; std::optional<std::string> memo; };
 PSIO_REFLECT(Account, id, name, memo)
