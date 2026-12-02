@@ -29,8 +29,8 @@
 //! ## pql (little-endian 16-bit units)
 //!
 //! ```text
-//! header 8 bytes: 'p' 1 0 0, unit count: u16, heap bytes: u16
-//! header 8 bytes: 'p' 1 op 0 ...  (op 0: query, 1: mutation)
+//! header 8 bytes: 'p' 1 op P, unit count: u16, heap bytes: u16
+//!                 (op 0: query, 1: mutation; P: how many parameters)
 //! field unit      slot: 12 bits | SET 0x1000 | ARGS 0x2000
 //!                 slot 0xFFF: `__typename`
 //!   if SET        + 1 unit: the units of the selection set below
@@ -38,12 +38,23 @@
 //!                   src 0: the value is `small` (an integer 0..=255)
 //!                   src 1: + 1 unit, the heap offset of the value
 //!                   src 2: null
+//!                   src 3: the value of parameter `small`
 //! under a union  per member type selected: ON 0x4000 | member index, then
 //!                 1 unit (the units of that member's selection set), then
 //!                 the set; ascending member index
+//! parameters      after the units, when P > 0: 2 units per parameter,
+//!                 flags (1: declared non-null, 2: has a default) and the
+//!                 heap offset of the default (0 without one)
 //! heap            an argument value is the PSSZ of its type: as is when the
 //!                 type has a fixed size, else after a u16 byte count
+//! values          after the heap, in a request for a query with parameters:
+//!                 count: u16 (= P), one u16 per parameter, the values.
+//!                 0: no value is given, 1: null, else the offset from the
+//!                 start of `values` of the value, written as in the heap
 //! ```
+//!
+//! A query without parameters (P = 0) is what it was before there were any:
+//! docs/pql.md has the whole of it.
 
 use super::schema::{Arg, Field, FieldType, Registry};
 pub use crate::pssz::PsszError;
@@ -61,6 +72,15 @@ pub const TYPENAME: u16 = 0x0FFF;
 /// A list index in an error path (`INDEX | i`); otherwise the unit index of a field.
 pub const INDEX: u32 = 0x8000_0000;
 pub const MAX_DEPTH: u32 = 32;
+/// The source of an argument whose value is a parameter's.
+pub const PARAMETER: u16 = 3;
+/// In a parameter's flags: it was declared non-null (`$id: Int!`).
+pub const PARAM_REQUIRED: u16 = 1;
+/// In a parameter's flags: it has a default, in the heap.
+pub const PARAM_DEFAULT: u16 = 2;
+/// The most bytes the parameter values of a request may take: they are
+/// addressed by 16-bit offsets, as the heap is.
+pub const MAX_VALUE_BYTES: usize = 0xFFFF;
 
 /// Where a query's signature starts.
 pub const SIGNATURE_START: u64 = 0xcbf2_9ce4_8422_2325;
@@ -197,7 +217,11 @@ struct SetInfo {
 pub struct Context<'q> {
     units: &'q [u8],
     n_units: u32,
+    /// The heap, then (for a query with parameters) the request's values.
     heap: &'q [u8],
+    n_heap: usize,
+    /// The parameter table: 4 bytes per parameter.
+    params: &'q [u8],
     /// 0: query, 1: mutation.
     pub operation: u8,
     limits: Limits,
@@ -223,22 +247,50 @@ pub struct Context<'q> {
 
 impl<'q> Context<'q> {
     pub fn open(pql: &'q [u8], limits: &Limits) -> Res<Self> {
-        if pql.len() < 8 || pql[0] != b'p' || pql[1] != 1 || pql[2] > 1 || pql[3] != 0 {
+        if pql.len() < 8 || pql[0] != b'p' || pql[1] != 1 || pql[2] > 1 {
             return Err(Invalid("not a pql query"));
         }
+        let n_params = usize::from(pql[3]);
         let n_units = u32::from(u16::from_le_bytes([pql[4], pql[5]]));
         let n_heap = usize::from(u16::from_le_bytes([pql[6], pql[7]]));
         let units_end = 8 + 2 * n_units as usize;
-        if pql.len() != units_end + n_heap {
+        let heap_at = units_end + 4 * n_params;
+        let query_end = heap_at + n_heap;
+        // Without parameters nothing follows the heap; with them, the
+        // request's values do.
+        if if n_params == 0 { pql.len() != query_end } else { pql.len() < query_end } {
             return Err(Invalid("the size does not match the header"));
         }
         if n_units as usize > limits.max_units {
             return Err(Invalid("the query is larger than this service allows"));
         }
+        let params = &pql[units_end..heap_at];
+        if n_params != 0 {
+            let values = &pql[query_end..];
+            if values.len() < 2 + 2 * n_params {
+                return Err(Invalid("the parameter values are cut short"));
+            }
+            if values.len() > MAX_VALUE_BYTES {
+                return Err(Invalid("the parameter values are larger than a request can carry"));
+            }
+            if usize::from(u16::from_le_bytes([values[0], values[1]])) != n_params {
+                return Err(Invalid("the request does not give one value per parameter"));
+            }
+            for entry in params.chunks_exact(4) {
+                let flags = u16::from_le_bytes([entry[0], entry[1]]);
+                let default = usize::from(u16::from_le_bytes([entry[2], entry[3]]));
+                let has_default = flags & PARAM_DEFAULT != 0;
+                if flags & !(PARAM_REQUIRED | PARAM_DEFAULT) != 0 || (!has_default && default != 0) || default > n_heap {
+                    return Err(Invalid("a parameter the service cannot read"));
+                }
+            }
+        }
         Ok(Self {
             units: &pql[8..units_end],
             n_units,
-            heap: &pql[units_end..],
+            heap: &pql[heap_at..],
+            n_heap,
+            params,
             operation: pql[2],
             limits: *limits,
             info: vec![SetInfo::default(); n_units as usize],
@@ -282,10 +334,48 @@ impl<'q> Context<'q> {
         self.errors.push(FieldError { message, path: self.path.clone() });
     }
 
+    /// `len` bytes of an argument value at `at`: inside the heap, or inside
+    /// the request's parameter values, and never across the two.
+    #[inline]
+    pub fn value_bytes(&self, at: usize, len: usize) -> Option<&'q [u8]> {
+        let end = at.checked_add(len)?;
+        if end <= self.n_heap || at >= self.n_heap + 2 {
+            self.heap.get(at..end)
+        } else {
+            None
+        }
+    }
+
+    /// What the request gives parameter `index` (which the scan found to be
+    /// one of the query's): where its value is, null, or nothing.
+    #[inline]
+    fn parameter(&self, index: u8) -> Res<Given> {
+        let entry = 4 * usize::from(index);
+        let unit = |bytes: &[u8], at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        let flags = unit(self.params, entry);
+        let values = &self.heap[self.n_heap..];
+        match usize::from(unit(values, 2 + 2 * usize::from(index))) {
+            0 if flags & PARAM_DEFAULT != 0 => Ok(Given::At(u32::from(unit(self.params, entry + 2)))),
+            0 if flags & PARAM_REQUIRED != 0 => Err(Invalid("a required parameter has no value")),
+            0 => Ok(Given::Nothing),
+            1 if flags & PARAM_REQUIRED != 0 => Err(Invalid("null for a parameter that is not nullable")),
+            1 => Ok(Given::Null),
+            at if at < 2 + self.params.len() / 2 || at > values.len() => {
+                Err(Invalid("a parameter value outside the request's values"))
+            }
+            at => Ok(Given::At((self.n_heap + at) as u32)),
+        }
+    }
+
     /// The page size a field's arguments give: the value of `first`, else
-    /// of `last` (the units at `at` were checked by `skip_args`).
+    /// of `last` (the units at `at` were checked by `skip_args`). A page
+    /// size that is a parameter is the one this request gives.
     fn page_size(&self, mut at: u32, cost: FieldCost) -> Option<u32> {
         let (mut first, mut last) = (None, None);
+        // A 32-bit integer; a negative one is no page.
+        let page = |from: usize| {
+            self.value_bytes(from, 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]).max(0) as u32)
+        };
         loop {
             let a = self.unit(at);
             at += 1;
@@ -295,9 +385,12 @@ impl<'q> Context<'q> {
                 1 => {
                     let from = usize::from(self.unit(at));
                     at += 1;
-                    // A 32-bit integer; a negative one is no page.
-                    self.heap.get(from..from + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]).max(0) as u32)
+                    page(from)
                 }
+                PARAMETER => match self.parameter(a as u8) {
+                    Ok(Given::At(from)) => page(from as usize),
+                    _ => None,
+                },
                 _ => None,
             };
             if param == cost.first {
@@ -319,11 +412,15 @@ impl<'q> Context<'q> {
             let a = self.unit(*at);
             *at += 1;
             let src = (a >> 8) & 3;
-            if usize::from((a >> 10) & 31) >= params || src == 3 {
+            if usize::from((a >> 10) & 31) >= params {
                 return Err(Invalid("no such argument"));
             }
+            if src == PARAMETER && 4 * usize::from(a as u8) >= self.params.len() {
+                // Also what a query without parameters gets for this source.
+                return Err(Invalid(if self.params.is_empty() { "no such argument" } else { "no such parameter" }));
+            }
             if src == 1 {
-                if *at >= end || usize::from(self.unit(*at)) > self.heap.len() {
+                if *at >= end || usize::from(self.unit(*at)) > self.n_heap {
                     return Err(Invalid("an argument value outside the heap"));
                 }
                 *at += 1;
@@ -333,6 +430,14 @@ impl<'q> Context<'q> {
             }
         }
     }
+}
+
+/// What a request gives a parameter.
+enum Given {
+    /// A value, at this offset of the heap and the values after it.
+    At(u32),
+    Null,
+    Nothing,
 }
 
 // ── Output ──────────────────────────────────────────────────────────────────
@@ -1803,11 +1908,10 @@ pub fn read_pssz<T: PsszPack<Pssz> + PsszUnpack<Pssz>>(cx: &Context<'_>, src: u8
     }
     let outside = Invalid("an argument value outside the heap");
     let bytes = if T::IS_FIXED_SIZE {
-        heap.checked_add(T::FIXED_SIZE).and_then(|end| cx.heap.get(heap..end)).ok_or(outside)?
+        cx.value_bytes(heap, T::FIXED_SIZE).ok_or(outside)?
     } else {
-        let count = cx.heap.get(heap..heap + 2).ok_or(outside)?;
-        let start = heap + 2;
-        cx.heap.get(start..start + usize::from(u16::from_le_bytes([count[0], count[1]]))).ok_or(outside)?
+        let count = cx.value_bytes(heap, 2).ok_or(outside)?;
+        cx.value_bytes(heap + 2, usize::from(u16::from_le_bytes([count[0], count[1]]))).ok_or(outside)?
     };
     crate::pssz::decode_strict::<Pssz, T>(bytes).map_err(|_| Invalid("an argument value that is not valid"))
 }
@@ -1855,16 +1959,22 @@ pub struct Args {
     given: u32,
     src: [u8; 32],
     small: [u8; 32],
-    heap: [u16; 32],
+    /// Where a value is: in the heap, or past it in the request's values.
+    heap: [u32; 32],
+    /// Why a parameter of this call has no usable value.
+    bad: Option<Invalid>,
 }
 
 impl Args {
     /// Argument `index`, or its default when it was not given.
     pub fn get<P: Input>(&self, cx: &Context<'_>, index: usize) -> Res<P> {
+        if let Some(bad) = self.bad {
+            return Err(bad);
+        }
         if (self.given >> index) & 1 == 0 {
             return P::absent().ok_or(Invalid("a required argument is missing"));
         }
-        P::read(cx, self.src[index], self.small[index], usize::from(self.heap[index]))
+        P::read(cx, self.src[index], self.small[index], self.heap[index] as usize)
     }
 }
 
@@ -1877,18 +1987,35 @@ pub fn begin_call(cx: &Context<'_>, unit: u16, at: &mut u32) -> (u32, Args) {
     } else {
         0
     };
-    let mut args = Args { given: 0, src: [0; 32], small: [0; 32], heap: [0; 32] };
+    let mut args = Args { given: 0, src: [0; 32], small: [0; 32], heap: [0; 32], bad: None };
     if unit & ARGS != 0 {
         loop {
             let a = cx.unit(*at);
             *at += 1;
             let param = usize::from((a >> 10) & 31);
-            args.given |= 1 << param;
-            args.src[param] = ((a >> 8) & 3) as u8;
-            args.small[param] = a as u8;
-            if args.src[param] == 1 {
-                args.heap[param] = cx.unit(*at);
+            let mut src = (a >> 8) & 3;
+            if src == PARAMETER {
+                // The argument is what the request gives the parameter: a
+                // value read as one in the heap is, null, or not given.
+                match cx.parameter(a as u8) {
+                    Ok(Given::At(from)) => {
+                        src = 1;
+                        args.heap[param] = from;
+                    }
+                    Ok(Given::Null) => src = 2,
+                    Ok(Given::Nothing) => src = PARAMETER,
+                    Err(bad) => {
+                        args.bad.get_or_insert(bad);
+                    }
+                }
+            } else if src == 1 {
+                args.heap[param] = u32::from(cx.unit(*at));
                 *at += 1;
+            }
+            if src != PARAMETER {
+                args.given |= 1 << param;
+                args.src[param] = src as u8;
+                args.small[param] = a as u8;
             }
             if a & 0x8000 != 0 {
                 break;

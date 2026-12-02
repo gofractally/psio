@@ -11,7 +11,8 @@
 //! client uses disturbs nothing.
 //!
 //! ```text
-//! request   signature: u64, then the pql query
+//! request   signature: u64, then the pql query, then (for a prepared query)
+//!           the values of its parameters
 //! answer    0, data length: u32, data (PSSZ), the PSSZ of the field errors
 //!           1, the reason the query was refused (UTF-8)
 //!           2  the query was compiled for other field definitions
@@ -45,7 +46,8 @@ pub fn published_schema<Q: Object>() -> PsszResult<(Vec<u8>, u32)> {
     Ok((bytes, hash))
 }
 
-/// The request body for a compiled query.
+/// The request body for a compiled query. (For one with parameters,
+/// [`Query::request`] adds their values.)
 pub fn request(query: &Query) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + query.pql.len());
     out.extend_from_slice(&query.signature.to_le_bytes());

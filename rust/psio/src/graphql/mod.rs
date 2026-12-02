@@ -30,6 +30,7 @@ pub mod exec;
 pub mod interop;
 pub mod introspection;
 pub mod parser;
+pub mod prepared;
 pub mod schema;
 pub mod service;
 pub mod text;
@@ -41,7 +42,7 @@ pub use exec::{
 pub use schema::{
     schema_of, schema_with_mutation, Arg, Field, FieldType, GqlSchema, ObjectType, Registry, UnionType,
 };
-pub use compile::{derive_response, request_error, run, variables_from_json, CompileError, Query, Variables};
+pub use compile::{derive_response, request_error, run, variables_from_json, CompileError, Parameter, Query, Variables};
 pub use connection::{Connection, Edge, PageInfo};
 pub use introspection::{introspect, is_introspection};
 pub use text::{to_graphql, to_sdl};
