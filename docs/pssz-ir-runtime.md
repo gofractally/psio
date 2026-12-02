@@ -253,5 +253,39 @@ through the recorded IR alone and again through typed definitions of every
 fixture type, whose generated IR must equal the fixture's byte for byte. Differences from
 the C++ value model: 64/128/256-bit integers are `bigint`, a NaN with a payload
 is a `PsszNaN` (bit-exact re-encode), `Some` of a nested optional is
-`{ some }`, and a fixed-count array of zero-size elements is limited to 2^20
-elements.
+`{ some }`.
+
+## Read limits
+
+A reader may refuse a value for the work it would take to read. That is a
+limit of the reader, not a rule of PSSZ: the bytes remain that value, a
+reader given other limits reads them, and the refusal is reported apart from
+"malformed" so a caller can tell the two.
+
+There is one such limit today. A fixed-count array of elements that take no
+bytes (an empty record, an array of none) has nothing in the input behind its
+count: the schema says how many there are, and a schema that comes from
+elsewhere can say 2^60. Such arrays nest and sit beside each other, so the
+limit is not on one array. It is the number of zero-size elements a whole
+read may produce, counted down as they are produced; the same limits object
+given to several calls (a value read in parts: the nodes a transcoder gives
+to the codec, the argument values of one pql query) is one budget for all of
+them.
+
+| | the option | no limit | refused as |
+|---|---|---|---|
+| C++ | `pssz_ir::read_limits{zero_size_elements}`, a pointer parameter of `decode_compatible`, `decode_auto`, `pssz_to_json`, `JsonTranscoder::transcode`; `pql::read_options::limits` | `read_limits::none()` | `read_limit_message`, `refused_by_read_limits(status)` |
+| Rust | `ReadLimits`, in `Options::limits`; `JsonTranscoder::transcode_within`, `json::pssz_to_json_within`, `Query::response_json_within` | `ReadLimits::none()` | `READ_LIMIT`, `refused_by_read_limits(&error)` |
+| JS | `PsszReadLimits { zeroSizeElements }`, in `PsszDecodeOptions.limits`; `PsszJsonTranscoder.toJson(bytes, limits)`; `PqlReadOptions.limits` | `Infinity` | `PsszError` of kind `limit`, `READ_LIMIT_MESSAGE` |
+| Python | `ReadLimits(zero_size_elements)`, the `limits=` keyword of `from_pssz`, `pssz_to_json`, `PsszJsonTranscoder.to_json`, `pql.read_answer` | `ReadLimits.none()` | `ReadLimitError` |
+
+A call given no limits reads under the default, 2^20 zero-size elements, for
+that call alone. A reader whose schemas are its own, or one that runs under a
+time limit of its host (a wasm service), can turn the limit off; one that
+reads a schema and values it does not control (a pql client, a gateway)
+should leave it on. Encoding is not limited: the elements of a value being
+written exist in the caller's memory already.
+
+(Before this the JS and Python codecs refused one array of more than 2^20
+zero-size elements and C++ and Rust refused none; two nested arrays within
+that limit took every one of them past any bound, gofractally/psio#24.)

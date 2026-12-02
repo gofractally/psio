@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
 from . import ir as _ir
-from ._core import WIRE_CUSTOM_IDS
+from ._core import WIRE_CUSTOM_IDS, ReadLimits
 from .errors import PsioError
 from .graphql_parser import (
     Directive, Document, Field as AstField, FragmentSpread, GraphqlParseError, InlineFragment, Operation, Pos,
@@ -1097,7 +1097,7 @@ def _reader_of(schema: PqlSchema, query: PqlQuery, handlers: Optional[Mapping[st
 
 
 def read_answer(schema: PqlSchema, query: PqlQuery, answer: Any, *, handlers: Optional[Mapping[str, Any]] = None,
-                plain: bool = False) -> str:
+                plain: bool = False, limits: Optional[ReadLimits] = None) -> str:
     """The GraphQL response, as JSON text, for what a service answered (Rust ``Query::response_json_as``).
 
     ``{"data":...}``, with ``"errors":[{"message","locations","path"}]`` when
@@ -1106,7 +1106,12 @@ def read_answer(schema: PqlSchema, query: PqlQuery, answer: Any, *, handlers: Op
     Members are in query order.  A 64-bit integer beyond 2^53 - 1 is a string
     (I-JSON), unless ``plain``: then every integer is a number.
 
-    Raises :class:`PqlAnswerError` for an answer that cannot be read.
+    ``limits``: what reading the answer may do (``psio.ReadLimits``, counted down in the object given).
+    An answer and the schema it is read with come from a service the caller does not control, so the
+    default limits are on; ``ReadLimits.none()`` for a service that is the caller's own.
+
+    Raises :class:`PqlAnswerError` for an answer that cannot be read; its ``__cause__`` is a
+    ``psio.ReadLimitError`` when the answer was refused under the limits.
     """
     if not isinstance(answer, (bytes, bytearray, memoryview)):
         raise PqlAnswerError(_MALFORMED_ANSWER)
@@ -1136,7 +1141,7 @@ def read_answer(schema: PqlSchema, query: PqlQuery, answer: Any, *, handlers: Op
             # null.  (A record is never empty: it has its header.)
             out = ['{"data":', "null"]
         else:
-            out = ['{"data":', _reader_of(schema, query, handlers, bool(plain)).to_json(data)]
+            out = ['{"data":', _reader_of(schema, query, handlers, bool(plain)).to_json(data, limits=limits)]
     except PqlError:
         raise
     except PsioError as e:
@@ -1845,6 +1850,7 @@ class _TextWriter:
         self.types = _schema_types(schema)
         self.units = units
         self.count = len(units) // 2
+        self.limits = ReadLimits()
         self.heap = heap
         self.keys = keys
         self.key = 0
@@ -2018,7 +2024,8 @@ class _TextWriter:
             raise PqlError(outside)
         try:
             # Fields the schema does not know cannot be written as text: they are refused.
-            json = codec.pssz_to_json(heap[offset:offset + size], "ijson", reject_unknown=True)
+            # (One budget for the argument values of the query.)
+            json = codec.pssz_to_json(heap[offset:offset + size], "ijson", reject_unknown=True, limits=self.limits)
         except PsioError as e:
             raise PqlError(f"an argument value that is not valid: {e}") from e
         _graphql_value(json, self.out)

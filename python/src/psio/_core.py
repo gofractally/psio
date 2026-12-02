@@ -17,20 +17,43 @@ replace the callables of the node kinds it implements and leave the rest.
 
 from __future__ import annotations
 
+import math
 import struct
 from typing import NoReturn, Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from ._time import TimeKind, fraction_digits, parse_schema_id, reserved_time_id
-from .errors import DecodeError, EncodeError, PsioError, SchemaError, error_of
+from .errors import DecodeError, EncodeError, PsioError, ReadLimitError, SchemaError, error_of
 from .values import Bits, NaN, Some, Variant
 
 #: ``kMaxValidationDepth``: value nodes below the root, and JSON nesting.
 MAX_DEPTH = 64
 
-# A fixed-count array of zero-size elements carries no bytes, so its count is
-# not bounded by the input.  Refuse more than this many rather than loop on a
-# schema-supplied number.
-ZERO_SIZE_ARRAY_LIMIT = 1 << 20
+#: What a read is given when it is given no limits.
+DEFAULT_ZERO_SIZE_ELEMENTS = 1 << 20
+#: The message of a value refused under ``ReadLimits`` (a ``ReadLimitError``).
+READ_LIMIT = "pssz: the value has more zero-size elements than the reader's limit"
+
+
+class ReadLimits:
+    """What a reader will do for a value.  These are limits of the reader, not rules of PSSZ: the bytes of
+    a value refused under them are still that value, and a reader given other limits reads them (C++
+    ``pssz_ir::read_limits``, Rust ``ReadLimits``, JS ``PsszReadLimits``).
+
+    ``zero_size_elements``: a fixed-count array of elements that take no bytes (an empty record, an array
+    of none) has nothing in the input behind its count; the schema says how many there are, and a schema
+    from elsewhere can say 2^60.  Such arrays nest and sit beside each other, so the limit is on how many
+    zero-size elements the whole read may produce.  It is counted down in this object: one object given
+    to several calls is one budget for all of them.  ``None`` turns it off."""
+
+    __slots__ = ("zero_size_elements",)
+
+    def __init__(self, zero_size_elements: Optional[int] = DEFAULT_ZERO_SIZE_ELEMENTS) -> None:
+        self.zero_size_elements: float = math.inf if zero_size_elements is None else zero_size_elements
+
+    @classmethod
+    def none(cls) -> "ReadLimits":
+        """No limit."""
+        return cls(None)
 
 U64_MAX = (1 << 64) - 1
 
@@ -499,11 +522,13 @@ def utf8_reason(b: bytes) -> str:
 class Ctx:
     """Per-call decode state."""
 
-    __slots__ = ("allow_unknown", "has_unknown")
+    __slots__ = ("allow_unknown", "has_unknown", "limits")
 
-    def __init__(self, allow_unknown: bool = True) -> None:
+    def __init__(self, allow_unknown: bool = True, limits: Optional["ReadLimits"] = None) -> None:
         self.allow_unknown = allow_unknown
         self.has_unknown = False
+        #: What the read may still do; the defaults, for this read alone, when none are given.
+        self.limits = limits if limits is not None else ReadLimits()
 
 
 def unwrap_option(node: Node, value: Any, fail: Callable[[str], Any]) -> Tuple[bool, Any]:
@@ -2510,8 +2535,12 @@ class Codec:
                     if count * esize != size:
                         _bytes("pssz: zero-size fixed payload must be empty" if not count * esize
                                else "pssz: fixed primitive span mismatch")
-                    if not esize and count > ZERO_SIZE_ARRAY_LIMIT:
-                        _bytes("pssz: zero-size array count exceeds the implementation limit")
+                    if not esize and count:
+                        # Nothing in the input stands behind the count.
+                        limits = ctx.limits
+                        if count > limits.zero_size_elements:
+                            raise ReadLimitError(READ_LIMIT)
+                        limits.zero_size_elements -= count
                 elif size == 0:
                     return []
                 else:
@@ -2586,7 +2615,7 @@ class Codec:
             # compatible read saw when the inner bytes carry unknown fields:
             # keys holding a Nested node are taken from the bytes as they are.
             if self.key_has_nested(node) and not self.opaque_nested and self.state.opaque == 0:
-                raw = Ctx(ctx.allow_unknown)
+                raw = Ctx(ctx.allow_unknown, ctx.limits)
                 keys = self.rawly(lambda: self._assoc_keys(node, read(data, start, end, n, raw)))
             else:
                 keys = self._assoc_keys(node, items)

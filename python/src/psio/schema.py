@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Union
 from . import ir as _ir
 from ._core import (
     FUNC_FIELDS, FUNC_SIZE, MAX_TUPLE_ELEMENTS, MEMBER_BOUND, ROOT, Binding, Codec, Ctx, Handler, LengthBound, Node,
-    Order, Pos, _check_attributes, _parse_cap, _parse_length_bound, fast_write, member_bound_admits, validating, nested_member,
+    Order, Pos, ReadLimits, _check_attributes, _parse_cap, _parse_length_bound, fast_write, member_bound_admits, validating, nested_member,
     parse_max_fields, reserved_custom_id, strip,
 )
 from ._key import decode_key, encode_key, encode_key_prefix
@@ -225,14 +225,17 @@ class SchemaType:
         """The size of the encoding of ``value``."""
         return len(self.to_pssz(value))
 
-    def from_pssz(self, data: Any, *, reject_unknown: bool = False) -> Any:
-        """Validates, then decodes.  ``trusted(data)`` skips what trust makes unnecessary (``Codec.decode_trusted``)."""
+    def from_pssz(self, data: Any, *, reject_unknown: bool = False, limits: Optional[ReadLimits] = None) -> Any:
+        """Validates, then decodes.  ``trusted(data)`` skips what trust makes unnecessary (``Codec.decode_trusted``).
+
+        ``limits``: what the read may do (``ReadLimits``, counted down in the object given); the defaults,
+        for this read alone, when none are given.  A value refused under them raises ``ReadLimitError``."""
         codec = self._codec
         if type(data) is trusted:
             raw = _as_bytes(data.data)
             return codec.quietly(lambda: _reading(lambda: codec.decode_trusted(self._ref, raw, self._pos)))
         raw = _as_bytes(data)
-        ctx = Ctx(not reject_unknown)
+        ctx = Ctx(not reject_unknown, limits)
         return _reading(lambda: self._decode_checked(raw, ctx))
 
     def from_pssz_trusted(self, data: Any) -> Any:
@@ -336,10 +339,11 @@ class SchemaType:
         value = _reading(lambda: json_to_value(self._codec, self._ref, format, text), JsonError)
         return _writing(lambda: self._codec.encode_top(self._ref, value, self._pos))
 
-    def pssz_to_json(self, data: Any, format: str = "ijson", *, reject_unknown: bool = False) -> str:
-        """PSSZ bytes (fully validated) -> JSON / I-JSON text."""
+    def pssz_to_json(self, data: Any, format: str = "ijson", *, reject_unknown: bool = False,
+                     limits: Optional[ReadLimits] = None) -> str:
+        """PSSZ bytes (fully validated) -> JSON / I-JSON text.  ``limits``: as for ``from_pssz``."""
         from ._json import value_to_json
-        value = self.from_pssz(data, reject_unknown=reject_unknown)
+        value = self.from_pssz(data, reject_unknown=reject_unknown, limits=limits)
         # The decode ran the handlers' checks; the writer need not repeat them.
         return _writing(lambda: value_to_json(self._codec, self._ref, format, value, False))
 

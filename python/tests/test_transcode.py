@@ -386,6 +386,34 @@ class Shapes(Differential):
         self.assertEqual(reader.nodes, (0, 1))
         with self.assertRaises(PsioError):
             reader.to_json(b"\x00" * 16)
+        # The limit on zero-size elements is the reader's (gofractally/psio#24): the defaults refuse
+        # 3,003,000 of them, a reader that says so reads them, one object is one budget across calls,
+        # and bytes that are wrong are not a refusal under the limits.
+        empties = psio.Schema({
+            "Empty": {"Struct": {}},
+            "Small": {"Array": {"type": {"Array": {"type": "Empty", "len": 100}}, "len": 30}},   # 3,030
+            "Outer": {"Array": {"type": {"Array": {"type": "Empty", "len": 1000}}, "len": 3000}},
+            "Deep": {"Array": {"type": {"Array": {"type": "Empty", "len": 1 << 20}}, "len": 1 << 20}},
+        })
+        for name in ("Outer", "Deep"):
+            with self.assertRaises(psio.ReadLimitError) as refused:
+                empties.type(name).from_pssz(b"")
+            self.assertEqual(str(refused.exception), psio.READ_LIMIT)
+            self.assertNotIsInstance(refused.exception, psio.DecodeError)
+            with self.assertRaises(psio.ReadLimitError):
+                PsszJsonTranscoder(empties.type(name)).to_json(b"")
+        small = empties.type("Small")
+        self.assertEqual(len(small.from_pssz(b"")), 30)                      # within the defaults
+        with self.assertRaises(psio.ReadLimitError):
+            small.from_pssz(b"", limits=psio.ReadLimits(3_000))
+        self.assertEqual(len(small.from_pssz(b"", limits=psio.ReadLimits.none())), 30)
+        budget = psio.ReadLimits(5_000)
+        small.pssz_to_json(b"", "json", limits=budget)
+        self.assertEqual(budget.zero_size_elements, 5_000 - 3_030)
+        with self.assertRaises(psio.ReadLimitError):
+            PsszJsonTranscoder(small).to_json(b"", limits=budget)
+        with self.assertRaises(psio.DecodeError):
+            small.from_pssz(b"\x00")
         # So is a type bound to Python classes.
         typed = psio.codec(Account)
         reader = PsszJsonTranscoder(typed)
@@ -520,7 +548,7 @@ class _Decoded:
         self.t = t
         self.format = format
 
-    def to_json(self, data: bytes) -> str:
+    def to_json(self, data: bytes, *, limits: Any = None) -> str:
         return self.t.pssz_to_json(data, self.format)
 
 
