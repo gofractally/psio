@@ -176,9 +176,12 @@ namespace
       add("V", st::Variant{{st::Member{"a", AnyType{st::Type{"V"}}, {}}, st::Member{"b", AnyType{st::Type{"V"}}, {}}}, {}});
       add("N", st::Nested{AnyType{st::Type{"N"}}});
       add("E", st::Enum{AnyType{st::Type{"E"}}, {}});
-      // A type that is small to write and large to expand.
+      // A type that is small to write and large to expand (the second test
+      // case is that alone; PSIO_PQL_HOSTILE_NO_EXPAND leaves it out here).
+      static const bool expand = std::getenv("PSIO_PQL_HOSTILE_NO_EXPAND") == nullptr;
+      if (expand)
       add("W", st::Tuple{{AnyType{st::Type{"W1"}}, AnyType{st::Type{"W1"}}, AnyType{st::Type{"W1"}}, AnyType{st::Type{"W1"}}}});
-      for (int i = 1; i < 12; ++i)
+      for (int i = 1; expand && i < 12; ++i)
       {
          const std::string next = "W" + std::to_string(i + 1);
          ir.types.push_back(st::Member{
@@ -459,9 +462,106 @@ namespace
       "fragment TypeRef on __Type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { "
       "kind name ofType { kind name ofType { kind name ofType { kind name } } } } } } } }";
 
+   // A value that may be one of `type`: the codec decides. What it encodes
+   // is an answer the hostile response type accepts, which is what gets a
+   // reader past its first check.
+   namespace ir = psio::pssz_ir;
+   ir::Value guess(const psio::Schema& schema, const AnyType& type, rng_t& rng, int depth)
+   {
+      if (depth > 12)
+         return ir::Value::none();
+      const auto child = [&](const st::Box<AnyType>& box) -> ir::Value
+      {
+         return box.get() ? guess(schema, *box, rng, depth + 1) : ir::Value::none();
+      };
+      const auto record = [&](const std::vector<st::Member>& members) -> ir::Value
+      {
+         ir::Record out;
+         for (std::size_t i = 0; i < members.size() && i < 400; ++i)
+            out.emplace_back(members[i].name, child(members[i].type));
+         return out;
+      };
+      const auto sequence = [&](const st::Box<AnyType>& of, std::size_t count) -> ir::Value
+      {
+         ir::Sequence out;
+         for (std::size_t i = 0; i < count; ++i)
+            out.push_back(child(of));
+         return out;
+      };
+      return std::visit(
+         [&](const auto& t) -> ir::Value
+         {
+            using T = std::decay_t<decltype(t)>;
+            if constexpr (std::is_same_v<T, st::Struct> || std::is_same_v<T, st::Object>)
+               return record(t.members);
+            else if constexpr (std::is_same_v<T, st::Array>)
+               return t.len <= 64 ? sequence(t.type, static_cast<std::size_t>(t.len)) : ir::Value::none();
+            else if constexpr (std::is_same_v<T, st::List>)
+               return sequence(t.type, rng() % 4);
+            else if constexpr (std::is_same_v<T, st::BoundedList>)
+               return sequence(t.type, static_cast<std::size_t>(std::min<std::uint64_t>(t.maxCount, rng() % 4)));
+            else if constexpr (std::is_same_v<T, st::Option>)
+               return rng() % 3 ? ir::Value::some(child(t.type)) : ir::Value::none();
+            else if constexpr (std::is_same_v<T, st::Variant>)
+            {
+               if (t.members.empty())
+                  return ir::Value::none();
+               const std::size_t at = rng() % t.members.size();
+               return ir::Value::variant(at, child(t.members[at].type));
+            }
+            else if constexpr (std::is_same_v<T, st::Tuple>)
+            {
+               ir::Sequence out;
+               for (std::size_t i = 0; i < t.members.size() && i < 400; ++i)
+                  out.push_back(child(t.members[i]));
+               return out;
+            }
+            else if constexpr (std::is_same_v<T, st::Int>)
+            {
+               const unsigned bits  = t.bits ? std::min<unsigned>(t.bits, 64) : 1;
+               const auto     small = static_cast<std::uint64_t>(rng()) >> (bits >= 32 ? 0 : 33 - bits);
+               if (t.isSigned)
+                  return ir::Signed{static_cast<__int128>(small) * (rng() % 2 && bits > 1 ? -1 : 1) / 2};
+               return ir::Unsigned{small};
+            }
+            else if constexpr (std::is_same_v<T, st::Float>)
+               return t.exp == 8 ? ir::Value{static_cast<float>(rng()) / 7.0f} : ir::Value{static_cast<double>(rng()) / 7.0};
+            else if constexpr (std::is_same_v<T, st::Nested>)
+               return child(t.type);
+            else if constexpr (std::is_same_v<T, st::Custom>)
+            {
+               if (t.id == "bool")
+                  return rng() % 2 == 0;
+               if (t.id == "utf8" || t.id == "char")
+                  return std::string(rng() % 6, 'k');
+               if (t.id == "hex")
+                  return ir::Bytes(rng() % 6, static_cast<unsigned char>(rng()));
+               if (t.id == "bitvector" || t.id == "bitlist")
+                  return ir::Bits{ir::Bytes(2, 0x55), 9};
+               switch (rng() % 3)
+               {
+                  case 0: return std::string(rng() % 6, 'k');
+                  case 1: return ir::Unsigned{rng() % 1000};
+                  default: return child(t.type);
+               }
+            }
+            else if constexpr (std::is_same_v<T, st::Type>)
+            {
+               const AnyType* named = schema.get(t.type);
+               return named ? guess(schema, *named, rng, depth + 1) : ir::Value::none();
+            }
+            else if constexpr (std::is_same_v<T, st::Enum>)
+               return t.members.empty() ? ir::Value{ir::Unsigned{0}}
+                                        : ir::Value{ir::Unsigned{t.members[rng() % t.members.size()].value}};
+            else
+               return ir::Value::none();
+         },
+         type.value);
+   }
+
    struct tally
    {
-      std::size_t schemas = 0, unencodable = 0, refused = 0, mutants = 0, mutants_read = 0, compiled = 0, read = 0, read_ok = 0, sdl = 0;
+      std::size_t schemas = 0, unencodable = 0, refused = 0, mutants = 0, mutants_read = 0, made = 0, made_read = 0, compiled = 0, read = 0, read_ok = 0, sdl = 0;
    };
 
    void exercise(const pql::published_schema& schema,
@@ -576,6 +676,53 @@ namespace
             }
          }
          attempt(unhex(cases[rng() % cases.size()].answer));
+
+         // Answers the response type accepts, and those with a few bytes
+         // changed: the readers go as deep as the type does.
+         for (int i = 0; i < 4; ++i)
+         {
+            std::vector<char> data;
+            {
+               clock_guard g{"encoding a value of the response type", how};
+               const ir::Value value = guess(schema.ir, query->response, rng, 0);
+               if (!ir::encode<0>(schema.ir, query->response, value, data).ok() || data.empty() ||
+                   data.size() > 0xFFFFFF)
+                  continue;
+            }
+            ++t.made;
+            const auto wrapped = [&](const std::vector<char>& d)
+            {
+               std::vector<char> out{0};
+               for (int b = 0; b < 4; ++b)
+                  out.push_back(static_cast<char>((d.size() >> (8 * b)) & 0xFF));
+               out.insert(out.end(), d.begin(), d.end());
+               const std::vector<char> tail = psio::to_pssz(std::vector<pql::field_error>{});
+               out.insert(out.end(), tail.begin(), tail.end());
+               return out;
+            };
+            const std::size_t before = t.read_ok;
+            attempt(wrapped(data));
+            t.made_read += t.read_ok - before;
+            for (int m = 0; m < 8; ++m)
+            {
+               std::vector<char> damaged = data;
+               for (int e = static_cast<int>(1 + rng() % 3); e > 0; --e)
+               {
+                  const std::size_t at = rng() % damaged.size();
+                  switch (rng() % 5)
+                  {
+                     case 0: damaged[at] = static_cast<char>(rng()); break;
+                     case 1: damaged[at] = static_cast<char>(damaged[at] ^ (1 << (rng() % 8))); break;
+                     case 2: damaged[at] = static_cast<char>(0xFF); break;
+                     case 3: damaged[at] = static_cast<char>(damaged[at] + (rng() % 2 ? 1 : -1)); break;
+                     default: damaged[at] = 0; break;
+                  }
+               }
+               if (rng() % 6 == 0)
+                  damaged.resize(rng() % (damaged.size() + 1));
+               attempt(wrapped(damaged));
+            }
+         }
 
          // The compiled query's own bytes changed: what a caller holding a
          // query from elsewhere would hand in.
@@ -756,6 +903,7 @@ TEST_CASE("pql client: a well-formed hostile schema with hostile answers is an a
    std::cerr << "hostile schemas: " << t.schemas << " (" << t.unencodable << " more not encodable), refused by read_schema: " << t.refused
              << ", byte mutants: " << t.mutants << " (" << t.mutants_read
              << " read as schemas), queries compiled: " << t.compiled << ", answers offered: " << t.read << ", read: " << t.read_ok
+             << ", answers made for the response type: " << t.made << " (" << t.made_read << " read)"
              << ", slowest call: " << clock_guard::worst << " s (" << clock_guard::worst_what
              << "; " << clock_guard::worst_how << ")\n";
    CHECK(t.schemas + t.unencodable == n);
