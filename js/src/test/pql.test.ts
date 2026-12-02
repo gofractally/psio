@@ -15,6 +15,7 @@ import {
   GraphqlParseError, PqlAnswerError, PqlClient, PqlCompileError, PqlError, PqlSchemaError, compileQuery,
   deriveResponseType, fromHex, loadSchema, nameToNumber, numberToName, parseGraphql, pqlFold, pqlSchemaHash,
   introspect, isIntrospection, readAnswer, toGraphql, toSdl, PqlTextError, requestError, toHex, PQL_SIGNATURE_START,
+  DEFAULT_ZERO_SIZE_ELEMENTS, PsszError, PsszJsonTranscoder, PsszSchema, READ_LIMIT_MESSAGE, defaultReadLimits,
   type GraphqlField, type GraphqlValue, type PqlPost, type PsszCustomHandlers,
 } from '../index.js';
 
@@ -925,4 +926,37 @@ test('pql introspection: a leading U+FEFF in a type name is not dropped', () => 
     introspect(schema, 'query($n: String!) { __type(name: $n) { name } }', { variables: { n: `﻿${name}` } }),
     '{"data":{"__type":null}}',
   );
+});
+
+test('pssz read limits: the zero-size element limit is the reader\'s to set', () => {
+  // 3,000 arrays of 1,000 empty records: 3,003,000 elements with no bytes behind them.
+  const schema = new PsszSchema({
+    Empty: { Struct: {} },
+    Inner: { Array: { type: 'Empty', len: 1000 } },
+    Outer: { Array: { type: 'Inner', len: 3000 } },
+    // Each array within 2^20; the product is not.
+    Deep: { Array: { type: { Array: { type: 'Empty', len: 1 << 20 } }, len: 1 << 20 } },
+  });
+  const outer = schema.type('Outer');
+  const nothing = new Uint8Array(0);
+
+  // The defaults refuse it, as a refusal and not as malformed bytes.
+  assert.throws(() => outer.decode(nothing), (e: unknown) => e instanceof PsszError && e.kind === 'limit' && e.message === READ_LIMIT_MESSAGE);
+  assert.throws(() => schema.type('Deep').decode(nothing), (e: unknown) => e instanceof PsszError && e.kind === 'limit');
+  assert.throws(() => new PsszJsonTranscoder(schema.type('Deep')).toJson(nothing), (e: unknown) => e instanceof PsszError && e.kind === 'limit');
+
+  // A reader that says so reads it.
+  const read = outer.decode(nothing, { limits: { zeroSizeElements: Infinity } }) as unknown[][];
+  assert.equal(read.length, 3000);
+  assert.equal(read[2999].length, 1000);
+
+  // One budget across calls.
+  const budget = { zeroSizeElements: 5_000_000 };
+  outer.psszToJson(nothing, 'json', { limits: budget });
+  assert.equal(budget.zeroSizeElements, 5_000_000 - 3_003_000);
+  assert.throws(() => outer.psszToJson(nothing, 'json', { limits: budget }), (e: unknown) => e instanceof PsszError && e.kind === 'limit');
+
+  // Bytes that are wrong are not a refusal under the limits.
+  assert.throws(() => outer.decode(new Uint8Array(1)), (e: unknown) => e instanceof PsszError && e.kind === 'bytes');
+  assert.equal(defaultReadLimits().zeroSizeElements, DEFAULT_ZERO_SIZE_ELEMENTS);
 });

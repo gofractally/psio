@@ -39,8 +39,8 @@
 // Every read is bounds-checked: malformed bytes are a `PsszError`.
 
 import {
-  Codec, MAX_DEPTH, Node, PsszError, setField, utf8Decode, utf8Valid, validating,
-  type DecodeContext, type PsszCustomHandler,
+  Codec, MAX_DEPTH, Node, PsszError, defaultReadLimits, setField, utf8Decode, utf8Valid, validating,
+  type DecodeContext, type PsszCustomHandler, type PsszReadLimits,
 } from './pssz-core.js';
 import { formatFloat, jsonKinds, valueToJson, writeString, type JsonFormat } from './pssz-json.js';
 import type { PsszToJsonOptions, PsszType } from './pssz.js';
@@ -478,8 +478,10 @@ class Run {
   constructor(
     private readonly b: Uint8Array, private readonly codec: Codec, private readonly format: JsonFormat,
     private readonly allowUnknown: boolean, private readonly ambiguousUntagged: boolean,
+    limits?: PsszReadLimits,
   ) {
-    this.ctx = { allowUnknown, hasUnknown: false, jsonText: true };
+    // One budget for the value: every node given to the codec reads under it.
+    this.ctx = { allowUnknown, hasUnknown: false, jsonText: true, limits: limits ?? defaultReadLimits() };
   }
 
   // 64 bits at `at` as text: a string beyond 2^53 - 1 under I-JSON.
@@ -842,15 +844,21 @@ export class PsszJsonTranscoder {
   }
 
   /** The JSON / I-JSON text of the value `bytes`. Throws a `PsszError` for bytes `psszToJson` refuses. */
-  toJson(bytes: Uint8Array): string {
+  /**
+   * `limits`: what this read may do (`PsszReadLimits`, counted down in the
+   * object given); absent, those of the options the transcoder was made
+   * with, else the defaults, for this read alone.
+   */
+  toJson(bytes: Uint8Array, limits?: PsszReadLimits): string {
     const root = this.root;
-    if (root === null) return this.type.psszToJson(bytes, this.format, this.options);
+    limits ??= this.options?.limits;
+    if (root === null) return this.type.psszToJson(bytes, this.format, limits ? { ...this.options, limits } : this.options);
     try {
       if (!(bytes instanceof Uint8Array)) throw new PsszError('bytes', 'pssz: input must be a Uint8Array');
       // A subclass (a Node Buffer) slices into views; decoded bytes must be copies.
       const input = bytes.constructor === Uint8Array ? bytes : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length);
       return validating(() => {
-        const run = new Run(input, this.codec, this.format, this.allowUnknown, this.ambiguousUntagged);
+        const run = new Run(input, this.codec, this.format, this.allowUnknown, this.ambiguousUntagged, limits);
         run.emit(root, 0, input.length);
         return run.s;
       });

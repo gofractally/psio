@@ -41,8 +41,8 @@
 // `PqlClient` does so itself.
 
 import {
-  PsszError, PsszSchema, type IrAnyType, type IrMember, type IrSchema, type PsszCustomHandlers, type PsszSchemaInput,
-  type PsszType, type PsszTypeInput,
+  PsszError, PsszSchema, defaultReadLimits, type IrAnyType, type IrMember, type IrSchema, type PsszCustomHandlers,
+  type PsszReadLimits, type PsszSchemaInput, type PsszType, type PsszTypeInput,
 } from './pssz.js';
 import { PsszJsonTranscoder } from './pssz-transcode.js';
 import {
@@ -1179,6 +1179,15 @@ export interface PqlReadOptions {
    * them). Default: I-JSON, an integer beyond 2^53 - 1 a string.
    */
   plain?: boolean;
+  /**
+   * What reading the answer may do (`PsszReadLimits`, counted down in the
+   * object given). An answer and the schema it is read with come from a
+   * service the caller does not control, so the default limits are on;
+   * `{ zeroSizeElements: Infinity }` for a service that is the caller's
+   * own. An answer refused under them is a `PqlAnswerError` whose message
+   * is `READ_LIMIT_MESSAGE`.
+   */
+  limits?: PsszReadLimits;
 }
 
 /** `{"errors":[{"message":...}]}`: a request that was not run. */
@@ -1278,7 +1287,7 @@ export function readAnswer(schema: PqlSchema, query: PqlQuery, answer: Uint8Arra
           // empty: it has its header.)
           if (data.length === 0) out.push('null');
           else
-            out.push(readerOf(schema, query, options?.handlers, options?.plain ? 'json' : 'ijson').toJson(data));
+            out.push(readerOf(schema, query, options?.handlers, options?.plain ? 'json' : 'ijson').toJson(data, options?.limits ?? defaultReadLimits()));
         } catch (e) {
           throw new PqlAnswerError(describeError(e), { cause: e });
         }
