@@ -312,7 +312,8 @@ TEST_CASE("pql client: the C++ fixture models", "[graphql][pql][client]")
       const corpus c{model, schema_from(fixture(std::string{"pql_cpp_"} + model + "_schema.bin")),
                      tsv_cases(model), cpp_model_handlers()};
       std::size_t  rejected = 0;
-      REQUIRE(c.cases.size() == 150);
+      // 150 generated queries, then those with arguments (with_arguments in the Rust test).
+      REQUIRE(c.cases.size() == (std::string_view{model} == "gqlt" ? 193u : 164u));
       CHECK(check(c, rejected) == c.cases.size());
    }
 }

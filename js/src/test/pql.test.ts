@@ -214,9 +214,10 @@ for (const model of ['gqlt', 'gqls']) {
       if (json.startsWith('{"data":null')) ++dataNull;
       ++passed;
     });
-    assert.equal(passed, 150);
+    // 150 generated queries, then those with arguments (`with_arguments` in the Rust test).
+    assert.equal(passed, model === 'gqlt' ? 193 : 164);
     if (model === 'gqlt') {
-      assert.equal(withErrors, 87);
+      assert.equal(withErrors, 88);
       assert.ok(dataNull > 0);
     }
   });
@@ -272,7 +273,7 @@ test('pql text: every corpus query round-trips through its text', () => {
     const lines = readFileSync(repo(`rust/psio/tests/fixtures/pql_cpp_${model}_cases.tsv`), 'utf8').split('\n');
     for (const line of lines) if (line.length > 0) roundTrip(schema, line.slice(0, line.indexOf('\t')), cppHandlers);
   }
-  assert.equal(count, 310);
+  assert.equal(count, 10 + 193 + 164);
 });
 
 test('pql text robustness: truncated and mutated pql', () => {

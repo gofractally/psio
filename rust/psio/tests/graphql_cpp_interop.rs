@@ -143,6 +143,84 @@ fn object(schema: &GqlSchema, index: u32, next: &mut dyn FnMut(usize) -> usize, 
     Some(out + "}")
 }
 
+/// Queries with arguments, per model: the generated ones above only use
+/// fields that need none. Each resolver here gives back what it was given
+/// (or a value made from it), so the response shows the argument arrived as
+/// written: integers at their limits and as immediates, strings with
+/// escapes, floats, booleans, enums, 64-bit integers past 2^53, bytes, a
+/// time, a custom scalar, an input object with and without its optional
+/// fields, lists and lists of lists, null and absent optionals, arguments
+/// in another order than declared, and the page arguments.
+fn with_arguments(name: &str) -> &'static [&'static str] {
+    match name {
+        "gqlt" => &[
+            r#"{ echo(text: "hello") }"#,
+            r#"{ echo(text: "") }"#,
+            r#"{ echo(text: "a\"b\\c\n\u00e9\ud83d\ude00") }"#,
+            "{ add(a: 2, b: 3) }",
+            "{ add(b: 1, a: 2) }",
+            "{ add(a: -2147483648, b: 2147483647) }",
+            "{ add(a: 255, b: 256) }",
+            "{ tiny(v: 127) }",
+            "{ tiny(v: -128) }",
+            "{ tiny(v: -1) }",
+            "{ tiny(v: 0) }",
+            "{ describe(filter: {names: []}) }",
+            r#"{ describe(filter: {status: frozen, minCount: -3, names: ["a", "b"], range: {lo: 1, hi: 2}}) }"#,
+            r#"{ describe(filter: {status: null, minCount: null, names: ["x"], range: null}) }"#,
+            r#"{ describe(filter: {range: {hi: 9, lo: -9}, names: ["n"], minCount: 2147483647, status: closed}) }"#,
+            "{ ints(values: []) }",
+            "{ ints(values: [1, -2, 300, 70000, -2147483648, 2147483647]) }",
+            "{ total(grid: []) }",
+            "{ total(grid: [[1, 2], [], [3]]) }",
+            "{ flip(status: active) }",
+            "{ flip(status: closed) }",
+            r#"{ owner(name: "acct-41") }"#,
+            "{ big(value: 0) }",
+            "{ big(value: 255) }",
+            "{ big(value: 256) }",
+            // (Not `big(value: 9007199254740992)` or more: the pql clients take an
+            // integer literal from 2^53 up for a 64-bit argument, the C++ text
+            // engine wants it as a string, so the two responses differ.)
+            "{ big(value: 9007199254740991) }",
+            r#"{ big(value: "18446744073709551615") }"#,
+            "{ half(value: 3) }",
+            "{ half(value: -0.5) }",
+            "{ half(value: 1e300) }",
+            r#"{ maybe(text: "t") }"#,
+            "{ maybe(text: null) }",
+            "{ maybe }",
+            "{ risky(ok: true) }",
+            "{ risky(ok: false) }",
+            "{ squares(first: 4) }",
+            "{ squares(first: 0) }",
+            r#"{ a: add(a: 1, b: 2) b: add(a: 3, b: 4) c: echo(text: "x") d: tiny(v: 5) e: big(value: 7) f: half(value: 1) }"#,
+            "{ accounts(first: 2) { edges { cursor } pageInfo { hasNextPage hasPreviousPage } } }",
+            "{ accounts(last: 1) { edges { cursor } pageInfo { hasNextPage hasPreviousPage } } }",
+            "{ accounts(first: 0) { edges { cursor } } }",
+            "{ itemPages(first: 1) { edges { cursor } } }",
+            r#"{ accountsOf(owner: "acct-1", first: 1) { edges { cursor } } }"#,
+        ],
+        "gqls" => &[
+            r#"{ getAccount(accountName: "a1") { __typename } }"#,
+            r#"{ getAccount(accountName: "a999999") { __typename } }"#,
+            r#"{ getAccounts(accountNames: []) { __typename } }"#,
+            r#"{ getAccounts(accountNames: ["a1", "a2", "a999999"]) { __typename } }"#,
+            "{ accounts(first: 2) { edges { cursor } pageInfo { hasNextPage } } }",
+            r#"{ accounts(gt: "a1", first: 2) { edges { cursor } } }"#,
+            r#"{ accounts(ge: "a1", le: "a3", last: 1) { edges { cursor } } }"#,
+            r#"{ accounts(lt: "a3", gt: null) { edges { cursor } } }"#,
+            r#"{ accountsFrom(start: "a2", first: 1) { edges { cursor } } }"#,
+            "{ blocks(gt: 1, lt: 5, first: 2) { edges { cursor } } }",
+            "{ blocks(ge: 0, le: 0) { edges { cursor } } }",
+            "{ block(blockNum: 3) { __typename } }",
+            "{ history(inviteId: 1, first: 2) { edges { cursor } } }",
+            "{ peers(first: 1) { edges { cursor } } }",
+        ],
+        _ => &[],
+    }
+}
+
 fn cpp_model(name: &str, handlers: &CustomHandlers, count: usize) {
     let published =
         Published::from_bytes(&std::fs::read(fixture(&format!("pql_cpp_{name}_schema.bin"))).unwrap()).unwrap();
@@ -160,6 +238,12 @@ fn cpp_model(name: &str, handlers: &CustomHandlers, count: usize) {
         let mut alias = 0;
         let Some(text) = object(schema, schema.query, &mut next, &mut alias, 0) else { continue };
         let query = Query::new(schema, &text, None, &Variables::new(), Some(handlers))
+            .unwrap_or_else(|e| panic!("{name}: {text}: {e}"));
+        cases.push_str(&format!("{text}\t{}\n", hex(&request(&query))));
+        queries.push(query);
+    }
+    for text in with_arguments(name) {
+        let query = Query::new(schema, text, None, &Variables::new(), Some(handlers))
             .unwrap_or_else(|e| panic!("{name}: {text}: {e}"));
         cases.push_str(&format!("{text}\t{}\n", hex(&request(&query))));
         queries.push(query);

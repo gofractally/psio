@@ -563,9 +563,10 @@ CPP_HANDLERS = {
     "AccountName": psio.Handler(to_text=lambda v: f"acct-{v['value']}", from_text=_decimal_text("acct-")),
     "AccountNumber": psio.Handler(to_text=lambda v: f"a{v['value']}", from_text=_decimal_text("a")),
 }
-CPP_CASES = 150
+#: Per model: 150 generated queries, then those with arguments (``with_arguments`` in the Rust test).
+CPP_CASES = {"gqlt": 193, "gqls": 164}
 #: Per model: the answers with field errors, and those of them whose data is null.
-CPP_ERRORS = {"gqlt": (87, 75), "gqls": (0, 0)}
+CPP_ERRORS = {"gqlt": (88, 75), "gqls": (0, 0)}
 
 
 class CppCorpus(unittest.TestCase):
@@ -583,7 +584,7 @@ class CppCorpus(unittest.TestCase):
         loaded = pql.load_schema(data)
         self.assertEqual(loaded.to_bytes(), data)
         cases, results = lines("cases"), lines("results")
-        self.assertEqual((len(cases), len(results)), (CPP_CASES, CPP_CASES))
+        self.assertEqual((len(cases), len(results)), (CPP_CASES[name], CPP_CASES[name]))
         with_errors = null_data = 0
         for case, result in zip(cases, results):
             text, request = case.split("\t")
@@ -1121,7 +1122,7 @@ class Text(unittest.TestCase):
                                               handlers=CPP_HANDLERS)
                     self.assertEqual((again.request, again.keys), (query.request, query.keys), line[:60])
                     count += 1
-        self.assertEqual(count, RTOKENS_CASES + 2 * CPP_CASES)
+        self.assertEqual(count, RTOKENS_CASES + sum(CPP_CASES.values()))
 
     def test_what_is_not_a_query_of_the_schema(self) -> None:
         loaded = schema()

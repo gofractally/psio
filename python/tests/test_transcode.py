@@ -633,7 +633,7 @@ class Pql(unittest.TestCase):
                 direct += done > 0 and deferred == 0
                 partly += done > 0 and deferred > 0
                 whole += done == 0
-        self.assertEqual(answers, 21 + 10 + 150 + 150 + 10)
+        self.assertEqual(answers, 21 + 10 + 193 + 164 + 10)
         self.assertGreater(trials, 30_000)
         self.assertGreater(accepted, 2_000)
         self.assertLess(accepted, trials // 2)
