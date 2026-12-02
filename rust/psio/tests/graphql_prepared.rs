@@ -60,6 +60,8 @@ fn item(id: u32) -> Item {
 
 /// The most rows `page` gives, whatever is asked.
 const PAGE_CAP: u32 = 5;
+/// The most rows `rows` gives.
+const ROWS_CAP: u32 = 3;
 
 #[derive(Default)]
 struct Root {
@@ -89,7 +91,15 @@ impl Root {
         c
     }
     fn opt(&self, n: Option<i32>, s: Option<String>, c: Option<Color>, on: Option<bool>) -> String {
-        format!("n={n:?} s={s:?} c={c:?} on={on:?}")
+        // Written so that a service in any language writes the same text.
+        let c = c.map(|c| if c == Color::Red { "RED" } else { "GREEN" });
+        format!(
+            "n={} s={} c={} on={}",
+            n.map_or("none".into(), |n| n.to_string()),
+            s.map_or("none".into(), |s| format!("<{s}>")),
+            c.unwrap_or("none"),
+            on.map_or("none".into(), |on| on.to_string()),
+        )
     }
     fn sum(&self, values: Vec<u32>) -> u32 {
         values.iter().fold(0, |sum, v| sum.wrapping_add(*v))
@@ -128,6 +138,12 @@ impl Root {
     }
     fn count(&self) -> u32 {
         self.counter.get()
+    }
+    /// At most [`ROWS_CAP`] rows. Its page sizes are 16 and 8 bits wide: a
+    /// cost limit reads each at its own width.
+    fn rows(&self, first: Option<u16>, last: Option<u8>) -> Vec<Item> {
+        let count = first.map(u32::from).or(last.map(u32::from)).unwrap_or(2).min(ROWS_CAP);
+        (0..count).map(item).collect()
     }
 }
 
@@ -254,6 +270,9 @@ const CASES: &[Case] = &[
             (r#"{"f": {"min": 1, "tags": []}, "g": null}"#, 0),
             (r#"{"f": {"min": 1}}"#, 0),
             (r#"{"f": {"min": 1, "tags": [], "color": "BLUE"}}"#, 0),
+            // A member the type does not have: not sent with it dropped.
+            (r#"{"f": {"min": 1, "tags": [], "limit": 5}}"#, 0),
+            (r#"{"f": {"min": 1, "tags": []}, "g": {"min": 1, "tags": [], "color": "RED", "Min": 2}}"#, 0),
         ],
     },
     Case {
@@ -311,6 +330,38 @@ const CASES: &[Case] = &[
         calls: &[("{}", 0), (r#"{"id": 2}"#, 0), (r#"{"id": null}"#, 0)],
     },
     Case { name: "no variables: the query as it always was", text: "{ item(id: 3) { id name } count }", bound: "{}", calls: &[("{}", 0)] },
+    Case {
+        name: "page sizes of 16 and 8 bits",
+        text: "query($first: Int = 2, $last: Int) {\n  rows(first: $first, last: $last) { id }\n}",
+        bound: "{}",
+        calls: &[
+            ("{}", 0),
+            (r#"{"first": 300, "last": 200}"#, 0),
+            // A cost limit reads `first` as the two bytes it is: 300 rows
+            // of one field, and the field itself.
+            (r#"{"first": 300, "last": 200}"#, 301),
+            (r#"{"first": 300, "last": 200}"#, 300),
+            (r#"{"first": null, "last": 200}"#, 201),
+            (r#"{"first": null, "last": 200}"#, 200),
+            (r#"{"first": 65535}"#, 65535),
+            (r#"{"first": 65536}"#, 0),
+        ],
+    },
+    // Every kind of value, written in the query and as a default: each is
+    // written back as the literal GraphQL has for it (an enum's value as
+    // its name, not a string), and that text compiles to the same bytes.
+    Case {
+        name: "every kind of value written in the query",
+        text: "{\n  ints(a: 1, b: -2, c: 300, d: -300, e: 70000, f: -70000, g: 18446744073709551615, h: -9223372036854775808)\n  floats(x: 1.5, y: -2e3)\n  flag(on: true)\n  text(s: \"a \\\"q\\\" \\\\ \\n ☃\")\n  short(s: \"abc\")\n  color(c: GREEN)\n  opt(n: null, s: \"RED\", c: RED, on: false)\n  sum(values: [1, 2, 300])\n  join(words: [\"a\", \"GREEN\", \"\"], sep: null)\n  items(filter: {min: 1, tags: [\"t0\"], color: GREEN}) { id }\n  filtered(filter: {min: 2, tags: [], color: null})\n  none: filtered(filter: null)\n  rows(first: 300, last: 7) { id }\n}",
+        bound: "{}",
+        calls: &[("{}", 0)],
+    },
+    Case {
+        name: "every kind of value as a default",
+        text: "query($b: Int = -2, $g: UInt64 = 18446744073709551615, $x: Float = 1.5, $on: Boolean = true, $s: String = \"a \\\"q\\\" GREEN\", $t: BoundedString_8 = \"abc\", $c: Color = GREEN, $values: [Int!] = [1, 2, 300], $words: [String!] = [\"RED\", \"\"], $f: Filter = {min: 1, tags: [\"t0\"], color: RED}, $first: Int = 300) {\n  pair(a: $b, b: $b)\n  ints(a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: $g, h: 8)\n  floats(x: $x, y: 2)\n  flag(on: $on)\n  text(s: $s)\n  short(s: $t)\n  color(c: $c)\n  sum(values: $values)\n  join(words: $words)\n  items(filter: $f) { id color }\n  rows(first: $first) { id }\n}",
+        bound: "{}",
+        calls: &[("{}", 0), (r#"{"c": "RED", "f": {"min": 2, "tags": [], "color": "GREEN"}, "first": 1}"#, 0), (r#"{"c": "GREEN", "first": 400}"#, 300)],
+    },
     // What cannot be prepared.
     Case { name: "a parameter inside a list", text: "query($a: Int!) { sum(values: [$a, 2]) }", bound: "{}", calls: &[] },
     Case {
@@ -336,6 +387,38 @@ const CASES: &[Case] = &[
     },
     Case { name: "a variable that is not defined", text: "query($a: Int!) { pair(a: $a, b: $b) }", bound: "{}", calls: &[] },
     Case { name: "a default that is no value of the type", text: "query($id: Int = \"x\") { item(id: $id) { id } }", bound: "{}", calls: &[] },
+    Case {
+        name: "an input object with a member its type does not have",
+        text: "{ items(filter: {min: 1, tags: [], limit: 5}) { id } }",
+        bound: "{}",
+        calls: &[],
+    },
+    Case {
+        name: "a default with a member its type does not have",
+        text: "query($f: Filter = {min: 1, tags: [], limit: 5}) { items(filter: $f) { id } }",
+        bound: "{}",
+        calls: &[],
+    },
+    Case {
+        name: "a bound variable whose declared type is not the argument's",
+        text: "query($id: String!, $n: Int!) { item(id: $id) { id } pair(a: $n, b: 1) }",
+        bound: r#"{"id": 3}"#,
+        calls: &[],
+    },
+];
+
+/// Per text that cannot be prepared for the type its variable declares:
+/// values with which compiling it for one request is refused too, in the
+/// same words. A text is refused the same way whichever is done with it.
+const INLINE: &[(&str, &str)] = &[
+    ("a declared type that is not the argument's", r#"{"id": 3}"#),
+    ("a list declared for a value", r#"{"id": 3}"#),
+    ("a nullable parameter for a required argument", r#"{"id": 3}"#),
+    ("a variable that is not defined", r#"{"a": 1}"#),
+    ("a default that is no value of the type", "{}"),
+    ("an input object with a member its type does not have", "{}"),
+    ("a default with a member its type does not have", "{}"),
+    ("a bound variable whose declared type is not the argument's", r#"{"id": 3, "n": 1}"#),
 ];
 
 /// A request a client would not write, made from one it would.
@@ -540,7 +623,80 @@ const RAW: &[Raw] = &[
         case: "no variables: the query as it always was",
         change: |_, body| body.extend([0, 0]),
     },
+    Raw {
+        name: "arguments out of order",
+        case: "a page by parameters",
+        change: |_, body| {
+            // `page(first: $first, after: $after)`: its two argument units,
+            // each still saying which is the last.
+            let unit = 8 + 8 + 2 * 2;
+            let (first, after) = (u16::from_le_bytes([body[unit], body[unit + 1]]), u16::from_le_bytes([body[unit + 2], body[unit + 3]]));
+            assert_eq!((first >> 10 & 31, after >> 10 & 31, after >> 15), (0, 1, 1));
+            body[unit..unit + 2].copy_from_slice(&(after & 0x7fff).to_le_bytes());
+            body[unit + 2..unit + 4].copy_from_slice(&(first | 0x8000).to_le_bytes());
+        },
+    },
+    Raw {
+        name: "an argument given twice",
+        case: "a page by parameters",
+        change: |_, body| {
+            // The second unit is for `first` again, with the other parameter.
+            let unit = 8 + 8 + 2 * 2 + 2;
+            body[unit + 1] &= !(31 << 2);
+        },
+    },
+    Raw {
+        name: "an input object with a member its type does not have",
+        case: "input objects as whole arguments",
+        change: |q, body| {
+            // What a later version of `Filter` would write: a field after
+            // the ones this service's has.
+            #[derive(PsszPack)]
+            struct Later {
+                min: u32,
+                tags: Vec<String>,
+                color: Option<Color>,
+                limit: Option<u32>,
+            }
+            let mut values = Values::new(2);
+            values.value(&Later { min: 1, tags: Vec::new(), color: Some(Color::Red), limit: Some(5) });
+            values.nothing();
+            body.truncate(values_at(q));
+            body.extend(values.finish().unwrap());
+        },
+    },
+    Raw {
+        name: "a costly query compiled for other definitions",
+        case: "a page by parameters",
+        change: |q, body| {
+            // Call 0 asks for the default page; ask for 1000 rows instead.
+            let mut values = Values::new(2);
+            values.value(&1000u32);
+            values.nothing();
+            body.truncate(values_at(q));
+            body.extend(values.finish().unwrap());
+            body[0] ^= 1;
+        },
+    },
+    Raw {
+        name: "a costly query",
+        case: "a page by parameters",
+        change: |q, body| {
+            let mut values = Values::new(2);
+            values.value(&1000u32);
+            values.nothing();
+            body.truncate(values_at(q));
+            body.extend(values.finish().unwrap());
+        },
+    },
 ];
+
+/// The cost limit of the service that answers a hand-made request, when it
+/// has one.
+fn raw_limits(name: &str) -> Limits {
+    let costly = matches!(name, "a costly query compiled for other definitions" | "a costly query");
+    Limits { max_complexity: costly.then_some(40), ..Limits::default() }
+}
 
 fn parameters_json(query: &Query) -> serde_json::Value {
     query
@@ -562,15 +718,27 @@ fn the_prepared_corpus_is_the_recorded_one() {
     let schema_bytes = schema.to_bytes().unwrap();
     let mut queries = Vec::new();
     let mut prepared = std::collections::HashMap::new();
-    let (mut answered, mut refused_by_client, mut not_prepared) = (0, 0, 0);
+    let (mut answered, mut refused_by_client, mut not_prepared, mut refused_inline) = (0, 0, 0, 0);
     for case in CASES {
         let bound = variables(case.bound);
         let query = match Query::prepare(&schema, case.text, None, &bound, None) {
             Ok(query) => query,
-            Err(_) => {
+            Err(why) => {
                 assert!(case.calls.is_empty(), "{}: calls of what cannot be prepared", case.name);
                 not_prepared += 1;
-                queries.push(serde_json::json!({ "name": case.name, "text": case.text, "bound": case.bound, "prepares": false }));
+                let mut row = serde_json::json!({
+                    "name": case.name, "text": case.text, "bound": case.bound, "prepares": false, "message": why.message,
+                });
+                // Compiled for one request with these values, the text is
+                // refused as well, and for the same reason.
+                if let Some((_, inline)) = INLINE.iter().find(|(name, _)| *name == case.name) {
+                    let refused = Query::new(&schema, case.text, None, &variables(inline), None)
+                        .expect_err(&format!("{}: compiled with {inline}", case.name));
+                    assert_eq!(refused.message, why.message, "{}", case.name);
+                    row["inline"] = (*inline).into();
+                    refused_inline += 1;
+                }
+                queries.push(row);
                 continue;
             }
         };
@@ -601,7 +769,7 @@ fn the_prepared_corpus_is_the_recorded_one() {
                     // answer is not always the same bytes: the path of a
                     // field error is in unit indices, and a value in the
                     // heap takes a unit that a parameter does not.)
-                    let inline_reply = ask(&request(&inline), &limits);
+                    let inline_reply = ask(&request(&inline).unwrap(), &limits);
                     let data = |answer: &[u8]| match answer[0] {
                         0 => answer[..5 + u32::from_le_bytes(answer[1..5].try_into().unwrap()) as usize].to_vec(),
                         _ => answer.to_vec(),
@@ -628,7 +796,11 @@ fn the_prepared_corpus_is_the_recorded_one() {
         }));
         prepared.insert(case.name, query);
     }
-    assert_eq!((answered, refused_by_client, not_prepared), (40, 17, 9), "what is answered, not sent, not prepared");
+    assert_eq!(
+        (answered, refused_by_client, not_prepared, refused_inline),
+        (51, 20, 12, 8),
+        "what is answered, not sent, not prepared, and not compiled either"
+    );
 
     let mut requests = Vec::new();
     for raw in RAW {
@@ -636,11 +808,16 @@ fn the_prepared_corpus_is_the_recorded_one() {
         let query = &prepared[raw.case];
         let mut body = query.request(&schema, &variables(case.calls[0].0), None).unwrap();
         (raw.change)(query, &mut body);
-        let reply = ask(&body, &Limits::default());
-        requests.push(serde_json::json!({
+        let limits = raw_limits(raw.name);
+        let reply = ask(&body, &limits);
+        let mut row = serde_json::json!({
             "name": raw.name, "query": raw.case, "request": hex(&body), "answer": hex(&reply),
             "response": query.response_json(&schema, None, &reply).unwrap(),
-        }));
+        });
+        if let Some(most) = limits.max_complexity {
+            row["max_complexity"] = most.into();
+        }
+        requests.push(row);
     }
 
     let text = serde_json::to_string_pretty(&serde_json::json!({ "queries": queries, "requests": requests })).unwrap() + "\n";
@@ -682,6 +859,10 @@ fn a_request_with_wrong_values_is_refused_as_one_with_wrong_arguments_is() {
         ("a default outside the heap", "a parameter the service cannot read"),
         ("a mutation whose second field has no value", "a required parameter has no value"),
         ("a query without parameters followed by values", "the size does not match the header"),
+        ("arguments out of order", "arguments out of order or given twice"),
+        ("an argument given twice", "arguments out of order or given twice"),
+        ("an input object with a member its type does not have", "an argument value with fields its type does not have"),
+        ("a costly query", "the query costs more than this service allows"),
     ];
     for raw in RAW {
         let case = CASES.iter().find(|c| c.name == raw.case).unwrap();
@@ -689,7 +870,7 @@ fn a_request_with_wrong_values_is_refused_as_one_with_wrong_arguments_is() {
         let mut body = query.request(&schema, &variables(case.calls[0].0), None).unwrap();
         (raw.change)(&query, &mut body);
         let root = Root::default();
-        let reply = answer_with_mutation(&root, &Mutation { root: &root }, &body, &Limits::default());
+        let reply = answer_with_mutation(&root, &Mutation { root: &root }, &body, &raw_limits(raw.name));
         // Whatever was refused, nothing ran.
         if reply[0] != 0 {
             assert_eq!(root.counter.get(), 0, "{}: nothing ran", raw.name);
@@ -700,9 +881,11 @@ fn a_request_with_wrong_values_is_refused_as_one_with_wrong_arguments_is() {
             "bytes after the values that no parameter uses" => assert_eq!(reply[0], 0, "{}", raw.name),
             // Units that are not a query of this service are, to a request
             // that says what it expects, a query for other definitions.
-            "another signature" | "an argument that names a parameter the query does not have" => {
-                assert_eq!(reply, [2], "{}", raw.name)
-            }
+            // (And a client is told that before it is told of a limit: it
+            // must compile again whatever else is true of its query.)
+            "another signature"
+            | "an argument that names a parameter the query does not have"
+            | "a costly query compiled for other definitions" => assert_eq!(reply, [2], "{}", raw.name),
             name => {
                 let why = expected.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name}: {reply:?}")).1;
                 assert_eq!(reason(&reply), why, "{name}");
@@ -724,7 +907,7 @@ fn a_request_with_wrong_values_is_refused_as_one_with_wrong_arguments_is() {
     body.pop();
     let by_parameter = reason(&ask(&body, &Limits::default()));
     let inline = Query::new(&schema, "{ page(first: 300) { nodes { id } } }", None, &Variables::new(), None).unwrap();
-    let mut body = request(&inline);
+    let mut body = request(&inline).unwrap();
     body.pop();
     // (Cut, its size no longer matches its header: put the header right.)
     let heap = u16::from_le_bytes([body[14], body[15]]) - 1;
@@ -748,7 +931,7 @@ fn a_query_without_parameters_prepares_to_the_query_it_always_was() {
         assert_eq!(prepared, plain, "{text}");
         assert_eq!(prepared.pql[3], 0);
         assert!(prepared.parameters.is_empty());
-        assert_eq!(prepared.request(&schema, &Variables::new(), None).unwrap(), request(&plain));
+        assert_eq!(prepared.request(&schema, &Variables::new(), None).unwrap(), request(&plain).unwrap());
     }
     // Variables that are all given a value when it is prepared: the same.
     let text = "query($id: Int!, $n: Int = 2) { item(id: $id) { id } page(first: $n) { nodes { id } } }";
@@ -829,14 +1012,14 @@ fn why_a_query_cannot_be_prepared() {
 #[test]
 fn a_prepared_query_as_text_names_its_parameters_again() {
     let schema = schema();
-    let text = "query($first: Int = 2, $after: String, $f: Filter = {min: 1, tags: [\"t0\"], color: \"RED\"}, $id: Int!) {\n  page(first: $first, after: $after) {\n    nodes {\n      id\n    }\n  }\n  items(filter: $f) {\n    id\n  }\n  item(id: $id) {\n    id\n  }\n}";
+    let text = "query($first: Int = 2, $after: String, $f: Filter = {min: 1, tags: [\"t0\"], color: RED}, $id: Int!) {\n  page(first: $first, after: $after) {\n    nodes {\n      id\n    }\n  }\n  items(filter: $f) {\n    id\n  }\n  item(id: $id) {\n    id\n  }\n}";
     let query = prepare(&schema, text);
     assert_eq!(to_graphql(&schema, &query, None).unwrap(), text);
     // Without the names (a query kept as bytes): numbered ones.
     let mut bytes_only = query.clone();
     bytes_only.parameters.clear();
     let numbered = to_graphql(&schema, &bytes_only, None).unwrap();
-    assert!(numbered.starts_with("query($p0: Int = 2, $p1: String, $p2: Filter = {min: 1, tags: [\"t0\"], color: \"RED\"}, $p3: Int!) {"), "{numbered}");
+    assert!(numbered.starts_with("query($p0: Int = 2, $p1: String, $p2: Filter = {min: 1, tags: [\"t0\"], color: RED}, $p3: Int!) {"), "{numbered}");
     assert_eq!(prepare(&schema, &numbered).pql, query.pql);
     // A mutation.
     let mutation = prepare(&schema, "mutation($by: Int!) { bump(by: $by) }");
@@ -910,7 +1093,7 @@ fn a_page_size_given_as_a_parameter_costs_what_the_request_asks() {
     assert!(!costly(r#"{"first": null}"#));
     let inline = |text: &str| {
         let query = Query::new(&schema, text, None, &Variables::new(), None).unwrap();
-        ask(&request(&query), &limits)[0] == 1
+        ask(&request(&query).unwrap(), &limits)[0] == 1
     };
     assert!(!inline("{ page(first: 5) { nodes { id name } } }"));
     assert!(inline("{ page(first: 50) { nodes { id name } } }"));
@@ -1114,7 +1297,7 @@ fn a_value_is_read_from_where_it_belongs() {
     // An argument value in the heap that would run on into the values is
     // refused as it was when nothing followed the heap.
     let inline = Query::new(&schema, "{ text(s: \"abc\") }", None, &Variables::new(), None).unwrap();
-    let mut body = request(&inline);
+    let mut body = request(&inline).unwrap();
     let heap_at = body.len() - 5;
     body[heap_at] = 9;
     let alone = reason(&ask(&body, &Limits::default()));
@@ -1198,7 +1381,7 @@ fn timings() {
         let values = variables(vars);
         let prepared = prepare(&schema, text);
         let inline = Query::new(&schema, text, None, &values, None).unwrap();
-        let (inline_body, prepared_body) = (request(&inline), prepared.request(&schema, &values, None).unwrap());
+        let (inline_body, prepared_body) = (request(&inline).unwrap(), prepared.request(&schema, &values, None).unwrap());
         assert_eq!(
             answer_with_mutation(&root, &mutation, &inline_body, &limits),
             answer_with_mutation(&root, &mutation, &prepared_body, &limits)
@@ -1211,7 +1394,7 @@ fn timings() {
         // The client: compiling the text with the values, against making a
         // request from a prepared query (from JSON-like values; from typed ones).
         let compile = ns_per_call(|| {
-            std::hint::black_box(request(&Query::new(&schema, text, None, &values, None).unwrap()));
+            std::hint::black_box(request(&Query::new(&schema, text, None, &values, None).unwrap()).unwrap());
         });
         let make = ns_per_call(|| {
             std::hint::black_box(prepared.request(&schema, &values, None).unwrap());
@@ -1277,10 +1460,185 @@ fn a_preparing_client_compiles_a_text_once() {
     }
     assert!(calls > 40, "{calls} calls");
     // One kept query per text that prepares, however many calls.
-    assert_eq!(preparing.prepared_count(), 12);
+    assert_eq!(preparing.prepared_count(), 15);
     // A text that cannot be prepared is compiled per call, as before.
     let text = "query($more: Boolean!) { item(id: 1) { id name @include(if: $more) } }";
     assert_eq!(preparing.graphql(text, &variables(r#"{"more": true}"#), None, post).unwrap(), r#"{"data":{"item":{"id":1,"name":"item 1"}}}"#);
     assert_eq!(preparing.graphql(text, &variables(r#"{"more": false}"#), None, post).unwrap(), r#"{"data":{"item":{"id":1}}}"#);
-    assert_eq!(preparing.prepared_count(), 12);
+    assert_eq!(preparing.prepared_count(), 15);
+}
+
+#[test]
+fn a_query_with_parameters_has_no_request_without_their_values() {
+    let schema = schema();
+    let prepared = prepare(&schema, "query($id: Int!) { item(id: $id) { id } }");
+    assert_eq!(request(&prepared).unwrap_err(), "the query has parameters: a request needs their values");
+    // The bytes alone say so, whatever is known of the parameters.
+    let bare = Query { parameters: Vec::new(), ..prepared.clone() };
+    assert_eq!(request(&bare).unwrap_err(), graphql::compile::NEEDS_VALUES);
+    assert_eq!(bare.request(&schema, &Variables::new(), None).unwrap_err(), graphql::compile::NEEDS_VALUES);
+    let plain = Query::new(&schema, "{ count }", None, &Variables::new(), None).unwrap();
+    assert_eq!(request(&plain).unwrap().len(), 8 + plain.pql.len());
+}
+
+#[test]
+fn only_the_answer_2_is_the_answer_2() {
+    let schema = schema();
+    let query = Query::new(&schema, "{ count }", None, &Variables::new(), None).unwrap();
+    assert!(query.response_json(&schema, None, &[2]).unwrap().contains("other definitions"));
+    assert!(query.response_json(&schema, None, &[2, 0]).is_err());
+    assert!(query.response_json(&schema, None, b"\x02xy").is_err());
+}
+
+#[test]
+fn a_member_its_type_does_not_have_is_not_sent() {
+    let schema = schema();
+    let refused = |text: &str, values: &str| Query::new(&schema, text, None, &variables(values), None).unwrap_err().message;
+    let limit = "Argument \"filter\" of field \"items\" has a member \"limit\" that its type does not have.";
+    assert_eq!(refused("{ items(filter: {min: 1, tags: [], limit: 5}) { id } }", "{}"), limit);
+    assert_eq!(refused("query($f: Filter!) { items(filter: $f) { id } }", r#"{"f": {"min": 1, "tags": [], "limit": 5}}"#), limit);
+    assert_eq!(refused("query($n: Int!) { items(filter: {min: 1, tags: [], limit: $n}) { id } }", r#"{"n": 5}"#), limit);
+    // The first, in the order the value lists its members.
+    assert_eq!(
+        refused("{ items(filter: {b: 1, min: 1, a: 2, tags: []}) { id } }", "{}"),
+        "Argument \"filter\" of field \"items\" has a member \"b\" that its type does not have."
+    );
+    let prepared = prepare(&schema, "query($f: Filter!) { items(filter: $f) { id } }");
+    assert_eq!(
+        prepared.request(&schema, &variables(r#"{"f": {"min": 1, "tags": [], "limit": 5}}"#), None).unwrap_err(),
+        "Variable \"$f\" has a member \"limit\" that its type does not have."
+    );
+}
+
+// ── The same answers from the C++ service ───────────────────────────────────
+//
+// cpp/tests/graphql_pql_differential_tests.cpp has this service written
+// again in C++. Both tests make, from every request of the corpus, the same
+// seeded mutants, answer each under three sets of limits, and require one
+// digest of the answers per request (`fixtures/pql_differential.tsv`,
+// written here). The C++ test also requires the corpus's recorded answers.
+//
+// A field's signature is a constant of each service's own code, so a
+// request goes to each service with that service's signature for the query
+// it was made from; everything after the signature is the same bytes.
+//
+//   PSIO_PQL_DIFF_DUMP=<file>   writes every request and answer, to compare
+//                               with the C++ test's dump
+
+struct Xorshift(u64);
+impl Xorshift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+const MUTANTS: usize = 48;
+
+/// Mutant `j` of `body` (a request after its signature), and what to change
+/// of the signature. The C++ test's `mutant`, step for step.
+fn mutant(rng: &mut Xorshift, body: &[u8], j: usize) -> (Vec<u8>, u64) {
+    let mut m = body.to_vec();
+    if j == 0 {
+        return (m, 0);
+    }
+    if j == 1 {
+        return (m, 1u64 << (rng.next() % 64));
+    }
+    let kind = rng.next() % 8;
+    let n = m.len();
+    if n == 0 {
+        return (m, 0);
+    }
+    match kind {
+        0..=3 => {
+            for _ in 0..1 + rng.next() % 3 {
+                let pos = (rng.next() % n as u64) as usize;
+                m[pos] = rng.next() as u8;
+            }
+        }
+        4 => {
+            let pos = (rng.next() % n as u64) as usize;
+            m[pos] ^= 1 << (rng.next() % 8);
+        }
+        5 => m.truncate((rng.next() % n as u64) as usize),
+        6 => {
+            for _ in 0..1 + rng.next() % 4 {
+                m.push(rng.next() as u8);
+            }
+        }
+        _ if n >= 12 => {
+            let p = 8 + 2 * (rng.next() % ((n as u64 - 8) / 2 - 1)) as usize;
+            m.swap(p, p + 2);
+            m.swap(p + 1, p + 3);
+        }
+        _ => (),
+    }
+    (m, 0)
+}
+
+#[test]
+fn mutated_requests_are_answered_as_the_cpp_service_answers_them() {
+    let corpus: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../conformance/pql/prepared.json")).unwrap(),
+    )
+    .unwrap();
+    let unhex = |text: &str| -> Vec<u8> { (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect() };
+    // The requests of the corpus, in its order: (name, request).
+    let mut bases: Vec<(String, Vec<u8>)> = Vec::new();
+    for query in corpus["queries"].as_array().unwrap() {
+        let Some(calls) = query["calls"].as_array() else { continue };
+        for (index, call) in calls.iter().enumerate() {
+            if let Some(request) = call["request"].as_str() {
+                bases.push((format!("{} #{index}", query["name"].as_str().unwrap()), unhex(request)));
+            }
+        }
+    }
+    for row in corpus["requests"].as_array().unwrap() {
+        bases.push((format!("raw: {}", row["name"].as_str().unwrap()), unhex(row["request"].as_str().unwrap())));
+    }
+    let limits = [
+        Limits::default(),
+        Limits { max_complexity: Some(40), ..Limits::default() },
+        Limits { max_response_bytes: 64, ..Limits::default() },
+    ];
+    let mut dump = std::env::var_os("PSIO_PQL_DIFF_DUMP").map(|path| std::fs::File::create(path).unwrap());
+    let mut summary = String::new();
+    let mut total = 0;
+    for (index, (name, request)) in bases.iter().enumerate() {
+        let (signature, body) = (u64::from_le_bytes(request[..8].try_into().unwrap()), &request[8..]);
+        let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15 ^ (index as u64 + 1).wrapping_mul(0x0000_0100_0000_01b3));
+        let mut digest = 0xcbf2_9ce4_8422_2325u64;
+        let (mut data, mut refused, mut other) = (0, 0, 0);
+        for j in 0..MUTANTS {
+            let (mutated, delta) = mutant(&mut rng, body, j);
+            let mut sent = (signature ^ delta).to_le_bytes().to_vec();
+            sent.extend_from_slice(&mutated);
+            for (l, limits) in limits.iter().enumerate() {
+                let answer = ask(&sent, limits);
+                for byte in (answer.len() as u32).to_le_bytes().iter().chain(&answer) {
+                    digest = (digest ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                match answer[0] {
+                    0 => data += 1,
+                    1 => refused += 1,
+                    _ => other += 1,
+                }
+                total += 1;
+                if let Some(dump) = dump.as_mut() {
+                    use std::io::Write;
+                    writeln!(dump, "{name} #{j} /{l}\t{}\t{}", hex(&mutated), hex(&answer)).unwrap();
+                }
+            }
+        }
+        summary.push_str(&format!("{name}\t{data}\t{refused}\t{other}\t{digest:016x}\n"));
+    }
+    assert!(total > 9000, "{total} answers");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pql_differential.tsv");
+    if std::env::var_os("PSIO_WRITE_FIXTURES").is_some() {
+        std::fs::write(path, &summary).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(path).expect("fixtures/pql_differential.tsv"), summary);
 }

@@ -38,7 +38,7 @@ pub mod text;
 
 pub use exec::{
     execute, execute_mutation, execute_with, respond, respond_checked, respond_with_mutation, Args, Context, FieldError, FieldScan,
-    FieldCost, Fields, Input, Invalid, Limits, Methods, Object, Output, RecordState, Res, Union, ViewFields, ViewOutput,
+    FieldCost, Fields, Input, PageArg, Invalid, Limits, Methods, Object, Output, RecordState, Res, Union, ViewFields, ViewOutput,
 };
 pub use schema::{
     schema_of, schema_with_mutation, Arg, Field, FieldType, GqlSchema, ObjectType, Registry, UnionType,

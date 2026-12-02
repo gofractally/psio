@@ -202,37 +202,37 @@
       "bound": "{}",
       "calls": [
         {
-          "answer": "003300000004000000040000006e3d4e6f6e6520733d536f6d65282264666c74222920633d536f6d6528477265656e29206f6e3d4e6f6e65",
+          "answer": "002700000004000000040000006e3d6e6f6e6520733d3c64666c743e20633d475245454e206f6e3d6e6f6e65",
           "request": "b5a81438dbc1c17d7001000405000700062000030107020b038f00000000020000000200060000000000040064666c740104000000000000000000",
-          "response": "{\"data\":{\"opt\":\"n=None s=Some(\\\"dflt\\\") c=Some(Green) on=None\"}}",
+          "response": "{\"data\":{\"opt\":\"n=none s=<dflt> c=GREEN on=none\"}}",
           "variables": "{}"
         },
         {
-          "answer": "003c00000004000000040000006e3d536f6d65282d352920733d536f6d652822676976656e222920633d536f6d652852656429206f6e3d536f6d65287472756529",
+          "answer": "002400000004000000040000006e3d2d3520733d3c676976656e3e20633d524544206f6e3d74727565",
           "request": "b5a81438dbc1c17d7001000405000700062000030107020b038f00000000020000000200060000000000040064666c740104000a000e0015001600fbffffff0500676976656e0001",
-          "response": "{\"data\":{\"opt\":\"n=Some(-5) s=Some(\\\"given\\\") c=Some(Red) on=Some(true)\"}}",
+          "response": "{\"data\":{\"opt\":\"n=-5 s=<given> c=RED on=true\"}}",
           "variables": "{\"n\": -5, \"s\": \"given\", \"c\": \"RED\", \"on\": true}"
         },
         {
-          "answer": "002400000004000000040000006e3d4e6f6e6520733d4e6f6e6520633d4e6f6e65206f6e3d4e6f6e65",
+          "answer": "002400000004000000040000006e3d6e6f6e6520733d6e6f6e6520633d6e6f6e65206f6e3d6e6f6e65",
           "request": "b5a81438dbc1c17d7001000405000700062000030107020b038f00000000020000000200060000000000040064666c740104000100010001000100",
-          "response": "{\"data\":{\"opt\":\"n=None s=None c=None on=None\"}}",
+          "response": "{\"data\":{\"opt\":\"n=none s=none c=none on=none\"}}",
           "variables": "{\"n\": null, \"s\": null, \"c\": null, \"on\": null}"
         },
         {
-          "answer": "003a00000004000000040000006e3d4e6f6e6520733d536f6d65282264666c74222920633d536f6d6528477265656e29206f6e3d536f6d652866616c736529",
+          "answer": "002800000004000000040000006e3d6e6f6e6520733d3c64666c743e20633d475245454e206f6e3d66616c7365",
           "request": "b5a81438dbc1c17d7001000405000700062000030107020b038f00000000020000000200060000000000040064666c740104000000000000000a0000",
-          "response": "{\"data\":{\"opt\":\"n=None s=Some(\\\"dflt\\\") c=Some(Green) on=Some(false)\"}}",
+          "response": "{\"data\":{\"opt\":\"n=none s=<dflt> c=GREEN on=false\"}}",
           "variables": "{\"on\": false}"
         },
         {
-          "answer": "003600000004000000040000006e3d536f6d6528372920733d536f6d65282264666c74222920633d536f6d6528477265656e29206f6e3d4e6f6e65",
+          "answer": "002400000004000000040000006e3d3720733d3c64666c743e20633d475245454e206f6e3d6e6f6e65",
           "request": "b5a81438dbc1c17d7001000405000700062000030107020b038f00000000020000000200060000000000040064666c740104000a0000000000000007000000",
-          "response": "{\"data\":{\"opt\":\"n=Some(7) s=Some(\\\"dflt\\\") c=Some(Green) on=None\"}}",
+          "response": "{\"data\":{\"opt\":\"n=7 s=<dflt> c=GREEN on=none\"}}",
           "variables": "{\"n\": 7, \"other\": \"a name the query does not have\"}"
         }
       ],
-      "graphql": "query($n: Int, $s: String = \"dflt\", $c: Color = \"GREEN\", $on: Boolean) {\n  opt(n: $n, s: $s, c: $c, on: $on)\n}",
+      "graphql": "query($n: Int, $s: String = \"dflt\", $c: Color = GREEN, $on: Boolean) {\n  opt(n: $n, s: $s, c: $c, on: $on)\n}",
       "name": "nullable and defaulted",
       "parameters": [
         {
@@ -359,6 +359,14 @@
         {
           "sent": false,
           "variables": "{\"f\": {\"min\": 1, \"tags\": [], \"color\": \"BLUE\"}}"
+        },
+        {
+          "sent": false,
+          "variables": "{\"f\": {\"min\": 1, \"tags\": [], \"limit\": 5}}"
+        },
+        {
+          "sent": false,
+          "variables": "{\"f\": {\"min\": 1, \"tags\": []}, \"g\": {\"min\": 1, \"tags\": [], \"color\": \"RED\", \"Min\": 2}}"
         }
       ],
       "graphql": "query($f: Filter!, $g: Filter) {\n  items(filter: $f) {\n    id\n    color\n    tags\n  }\n  filtered(filter: $g)\n}",
@@ -721,57 +729,297 @@
     },
     {
       "bound": "{}",
+      "calls": [
+        {
+          "answer": "001a0000000400000004000000080000000d00000004000000000401000000",
+          "request": "efc6e135c5c1c08170010002050002001030010000030187000002000000000000000200020000000000",
+          "response": "{\"data\":{\"rows\":[{\"id\":0},{\"id\":1}]}}",
+          "variables": "{}"
+        },
+        {
+          "answer": "002300000004000000040000000c0000001100000016000000040000000004010000000402000000",
+          "request": "efc6e135c5c1c081700100020500020010300100000301870000020000000000000002000200060008002c01c8",
+          "response": "{\"data\":{\"rows\":[{\"id\":0},{\"id\":1},{\"id\":2}]}}",
+          "variables": "{\"first\": 300, \"last\": 200}"
+        },
+        {
+          "answer": "002300000004000000040000000c0000001100000016000000040000000004010000000402000000",
+          "max_complexity": 301,
+          "request": "efc6e135c5c1c081700100020500020010300100000301870000020000000000000002000200060008002c01c8",
+          "response": "{\"data\":{\"rows\":[{\"id\":0},{\"id\":1},{\"id\":2}]}}",
+          "variables": "{\"first\": 300, \"last\": 200}"
+        },
+        {
+          "answer": "0174686520717565727920636f737473206d6f7265207468616e2074686973207365727669636520616c6c6f7773",
+          "max_complexity": 300,
+          "request": "efc6e135c5c1c081700100020500020010300100000301870000020000000000000002000200060008002c01c8",
+          "response": "{\"errors\":[{\"message\":\"the query costs more than this service allows\"}]}",
+          "variables": "{\"first\": 300, \"last\": 200}"
+        },
+        {
+          "answer": "002300000004000000040000000c0000001100000016000000040000000004010000000402000000",
+          "max_complexity": 201,
+          "request": "efc6e135c5c1c08170010002050002001030010000030187000002000000000000000200020001000600c8",
+          "response": "{\"data\":{\"rows\":[{\"id\":0},{\"id\":1},{\"id\":2}]}}",
+          "variables": "{\"first\": null, \"last\": 200}"
+        },
+        {
+          "answer": "0174686520717565727920636f737473206d6f7265207468616e2074686973207365727669636520616c6c6f7773",
+          "max_complexity": 200,
+          "request": "efc6e135c5c1c08170010002050002001030010000030187000002000000000000000200020001000600c8",
+          "response": "{\"errors\":[{\"message\":\"the query costs more than this service allows\"}]}",
+          "variables": "{\"first\": null, \"last\": 200}"
+        },
+        {
+          "answer": "0174686520717565727920636f737473206d6f7265207468616e2074686973207365727669636520616c6c6f7773",
+          "max_complexity": 65535,
+          "request": "efc6e135c5c1c08170010002050002001030010000030187000002000000000000000200020006000000ffff",
+          "response": "{\"errors\":[{\"message\":\"the query costs more than this service allows\"}]}",
+          "variables": "{\"first\": 65535}"
+        },
+        {
+          "sent": false,
+          "variables": "{\"first\": 65536}"
+        }
+      ],
+      "graphql": "query($first: Int = 2, $last: Int) {\n  rows(first: $first, last: $last) {\n    id\n  }\n}",
+      "name": "page sizes of 16 and 8 bits",
+      "parameters": [
+        {
+          "default": true,
+          "name": "first",
+          "nullable": true,
+          "required": false,
+          "type": "Int"
+        },
+        {
+          "default": false,
+          "name": "last",
+          "nullable": true,
+          "required": false,
+          "type": "Int"
+        }
+      ],
+      "query": "70010002050002001030010000030187000002000000000000000200",
+      "signature": "efc6e135c5c1c081",
+      "text": "query($first: Int = 2, $last: Int) {\n  rows(first: $first, last: $last) { id }\n}"
+    },
+    {
+      "bound": "{}",
+      "calls": [
+        {
+          "answer": "00e0000000320000003200000000000000003a9fc0007600000085000000018a0000002f010000a7000000af0000000200000000000000c100000031202d3220333030202d333030203730303030202d3730303030203138343436373434303733373039353531363135202d393232333337323033363835343737353830383c6120227122205c200a20e298833e5b6162635d6e3d6e6f6e6520733d3c5245443e20633d524544206f6e3d66616c7365612c475245454e2c080000000d000000040200000004040000000c0000001100000016000000040000000004010000000402000000",
+          "request": "0a2929b15a10d5bc7001000040009100002001000005000000090100000d0300001105000015090000190d00009d1500012000011d0000852100022000812900032000812a00042000813900052000813e000620000200053f0000094400008d45000720008146000820000154000086093001000081680000000a20008181000a2000821030010000018f0007840000fe2c01d4fe7011010090eefeffffffffffffffffff00000000000000800000c03f0000000000409fc0010d006120227122205c200a20e29883030061626301030052454400000c0001000000020000002c01000012000c0000000d0000001200000061475245454e17000c000000010000000c00000012000000040000007430010c000800000002000000080000002c01",
+          "response": "{\"data\":{\"ints\":\"1 -2 300 -300 70000 -70000 18446744073709551615 -9223372036854775808\",\"floats\":-1998.5,\"flag\":false,\"text\":\"<a \\\"q\\\" \\\\ \\n ☃>\",\"short\":\"[abc]\",\"color\":\"GREEN\",\"opt\":\"n=none s=<RED> c=RED on=false\",\"sum\":303,\"join\":\"a,GREEN,\",\"items\":[{\"id\":2},{\"id\":4}],\"filtered\":2,\"none\":0,\"rows\":[{\"id\":0},{\"id\":1},{\"id\":2}]}}",
+          "variables": "{}"
+        }
+      ],
+      "graphql": "{\n  ints(a: 1, b: -2, c: 300, d: -300, e: 70000, f: -70000, g: 18446744073709551615, h: -9223372036854775808)\n  floats(x: 1.5, y: -2000)\n  flag(on: true)\n  text(s: \"a \\\"q\\\" \\\\ \\n ☃\")\n  short(s: \"abc\")\n  color(c: GREEN)\n  opt(n: null, s: \"RED\", c: RED, on: false)\n  sum(values: [1, 2, 300])\n  join(words: [\"a\", \"GREEN\", \"\"], sep: null)\n  items(filter: {min: 1, tags: [\"t0\"], color: GREEN}) {\n    id\n  }\n  filtered(filter: {min: 2, tags: [], color: null})\n  none: filtered(filter: null)\n  rows(first: 300, last: 7) {\n    id\n  }\n}",
+      "name": "every kind of value written in the query",
+      "parameters": [],
+      "query": "7001000040009100002001000005000000090100000d0300001105000015090000190d00009d1500012000011d0000852100022000812900032000812a00042000813900052000813e000620000200053f0000094400008d45000720008146000820000154000086093001000081680000000a20008181000a2000821030010000018f0007840000fe2c01d4fe7011010090eefeffffffffffffffffff00000000000000800000c03f0000000000409fc0010d006120227122205c200a20e29883030061626301030052454400000c0001000000020000002c01000012000c0000000d0000001200000061475245454e17000c000000010000000c00000012000000040000007430010c000800000002000000080000002c01",
+      "signature": "0a2929b15a10d5bc",
+      "text": "{\n  ints(a: 1, b: -2, c: 300, d: -300, e: 70000, f: -70000, g: 18446744073709551615, h: -9223372036854775808)\n  floats(x: 1.5, y: -2e3)\n  flag(on: true)\n  text(s: \"a \\\"q\\\" \\\\ \\n ☃\")\n  short(s: \"abc\")\n  color(c: GREEN)\n  opt(n: null, s: \"RED\", c: RED, on: false)\n  sum(values: [1, 2, 300])\n  join(words: [\"a\", \"GREEN\", \"\"], sep: null)\n  items(filter: {min: 1, tags: [\"t0\"], color: GREEN}) { id }\n  filtered(filter: {min: 2, tags: [], color: null})\n  none: filtered(filter: null)\n  rows(first: 300, last: 7) { id }\n}"
+    },
+    {
+      "bound": "{}",
+      "calls": [
+        {
+          "answer": "008b0000002a00000036ffffff2a0000000000000000000c40004c00000059000000012f0100005e000000620000006c000000312032203320342035203620313834343637343430373337303935353136313520383c612022712220475245454e3e5b6162635d5245442c040000000501000000000c0000001100000016000000040000000004010000000402000000",
+          "request": "86beb9b26e721e1d7001000b250062000b20000300870020010002040308040c05100614011b089c012002030085100002200383032004830420058305200683072007830820088309300200098300000200103001000a830000020000000200040002000c0002001800020019000200260002002b0002002c0002003a000200470002006000feffffffffffffffffffffff0000c03f0000000000000040010b00612022712220475245454e0300616263010c0001000000020000002c0100000b00080000000b00000052454417000c000000010000000c00000012000000040000007430002c010b0000000000000000000000000000000000000000000000",
+          "response": "{\"data\":{\"pair\":-202,\"ints\":\"1 2 3 4 5 6 18446744073709551615 8\",\"floats\":3.5,\"flag\":false,\"text\":\"<a \\\"q\\\" GREEN>\",\"short\":\"[abc]\",\"color\":\"GREEN\",\"sum\":303,\"join\":\"RED,\",\"items\":[{\"id\":1,\"color\":\"RED\"}],\"rows\":[{\"id\":0},{\"id\":1},{\"id\":2}]}}",
+          "variables": "{}"
+        },
+        {
+          "answer": "00830000002a00000036ffffff2a0000000000000000000c40004c00000059000000002f0100005e0000006200000076000000312032203320342035203620313834343637343430373337303935353136313520383c612022712220475245454e3e5b6162635d5245442c080000000e000000050200000001050400000001040000000400000000",
+          "request": "86beb9b26e721e1d7001000b250062000b20000300870020010002040308040c05100614011b089c012002030085100002200383032004830420058305200683072007830820088309300200098300000200103001000a830000020000000200040002000c0002001800020019000200260002002b0002002c0002003a000200470002006000feffffffffffffffffffffff0000c03f0000000000000040010b00612022712220475245454e0300616263010c0001000000020000002c0100000b00080000000b00000052454417000c000000010000000c00000012000000040000007430002c010b0000000000000000000000000018000000000019002c000011000c000000020000000c0000000c000000010100",
+          "response": "{\"data\":{\"pair\":-202,\"ints\":\"1 2 3 4 5 6 18446744073709551615 8\",\"floats\":3.5,\"flag\":false,\"text\":\"<a \\\"q\\\" GREEN>\",\"short\":\"[abc]\",\"color\":\"RED\",\"sum\":303,\"join\":\"RED,\",\"items\":[{\"id\":2,\"color\":\"GREEN\"},{\"id\":4,\"color\":\"GREEN\"}],\"rows\":[{\"id\":0}]}}",
+          "variables": "{\"c\": \"RED\", \"f\": {\"min\": 2, \"tags\": [], \"color\": \"GREEN\"}, \"first\": 1}"
+        },
+        {
+          "answer": "0174686520717565727920636f737473206d6f7265207468616e2074686973207365727669636520616c6c6f7773",
+          "max_complexity": 300,
+          "request": "86beb9b26e721e1d7001000b250062000b20000300870020010002040308040c05100614011b089c012002030085100002200383032004830420058305200683072007830820088309300200098300000200103001000a830000020000000200040002000c0002001800020019000200260002002b0002002c0002003a000200470002006000feffffffffffffffffffffff0000c03f0000000000000040010b00612022712220475245454e0300616263010c0001000000020000002c0100000b00080000000b00000052454417000c000000010000000c00000012000000040000007430002c010b0000000000000000000000000018000000000000001900019001",
+          "response": "{\"errors\":[{\"message\":\"the query costs more than this service allows\"}]}",
+          "variables": "{\"c\": \"GREEN\", \"first\": 400}"
+        }
+      ],
+      "graphql": "query($b: Int = -2, $g: UInt64 = 18446744073709551615, $x: Float = 1.5, $on: Boolean = true, $s: String = \"a \\\"q\\\" GREEN\", $t: BoundedString_8 = \"abc\", $c: Color = GREEN, $values: [Int!] = [1, 2, 300], $words: [String!] = [\"RED\", \"\"], $f: Filter = {min: 1, tags: [\"t0\"], color: RED}, $first: Int = 300) {\n  pair(a: $b, b: $b)\n  ints(a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: $g, h: 8)\n  floats(x: $x, y: 2)\n  flag(on: $on)\n  text(s: $s)\n  short(s: $t)\n  color(c: $c)\n  sum(values: $values)\n  join(words: $words)\n  items(filter: $f) {\n    id\n    color\n  }\n  rows(first: $first) {\n    id\n  }\n}",
+      "name": "every kind of value as a default",
+      "parameters": [
+        {
+          "default": true,
+          "name": "b",
+          "nullable": false,
+          "required": false,
+          "type": "Int"
+        },
+        {
+          "default": true,
+          "name": "g",
+          "nullable": false,
+          "required": false,
+          "type": "UInt64"
+        },
+        {
+          "default": true,
+          "name": "x",
+          "nullable": false,
+          "required": false,
+          "type": "Float"
+        },
+        {
+          "default": true,
+          "name": "on",
+          "nullable": false,
+          "required": false,
+          "type": "Boolean"
+        },
+        {
+          "default": true,
+          "name": "s",
+          "nullable": false,
+          "required": false,
+          "type": "String"
+        },
+        {
+          "default": true,
+          "name": "t",
+          "nullable": false,
+          "required": false,
+          "type": "BoundedString_8"
+        },
+        {
+          "default": true,
+          "name": "c",
+          "nullable": false,
+          "required": false,
+          "type": "Color"
+        },
+        {
+          "default": true,
+          "name": "values",
+          "nullable": false,
+          "required": false,
+          "type": "[Int!]"
+        },
+        {
+          "default": true,
+          "name": "words",
+          "nullable": false,
+          "required": false,
+          "type": "[String!]"
+        },
+        {
+          "default": true,
+          "name": "f",
+          "nullable": false,
+          "required": false,
+          "type": "Filter"
+        },
+        {
+          "default": true,
+          "name": "first",
+          "nullable": true,
+          "required": false,
+          "type": "Int"
+        }
+      ],
+      "query": "7001000b250062000b20000300870020010002040308040c05100614011b089c012002030085100002200383032004830420058305200683072007830820088309300200098300000200103001000a830000020000000200040002000c0002001800020019000200260002002b0002002c0002003a000200470002006000feffffffffffffffffffffff0000c03f0000000000000040010b00612022712220475245454e0300616263010c0001000000020000002c0100000b00080000000b00000052454417000c000000010000000c00000012000000040000007430002c01",
+      "signature": "86beb9b26e721e1d",
+      "text": "query($b: Int = -2, $g: UInt64 = 18446744073709551615, $x: Float = 1.5, $on: Boolean = true, $s: String = \"a \\\"q\\\" GREEN\", $t: BoundedString_8 = \"abc\", $c: Color = GREEN, $values: [Int!] = [1, 2, 300], $words: [String!] = [\"RED\", \"\"], $f: Filter = {min: 1, tags: [\"t0\"], color: RED}, $first: Int = 300) {\n  pair(a: $b, b: $b)\n  ints(a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: $g, h: 8)\n  floats(x: $x, y: 2)\n  flag(on: $on)\n  text(s: $s)\n  short(s: $t)\n  color(c: $c)\n  sum(values: $values)\n  join(words: $words)\n  items(filter: $f) { id color }\n  rows(first: $first) { id }\n}"
+    },
+    {
+      "bound": "{}",
+      "message": "Variable \"$a\" is inside a list or an input object: a parameter is a whole argument value. Give it a value when the query is prepared, or pass the whole argument as one variable.",
       "name": "a parameter inside a list",
       "prepares": false,
       "text": "query($a: Int!) { sum(values: [$a, 2]) }"
     },
     {
       "bound": "{}",
+      "message": "Variable \"$m\" is inside a list or an input object: a parameter is a whole argument value. Give it a value when the query is prepared, or pass the whole argument as one variable.",
       "name": "a parameter inside an input object",
       "prepares": false,
       "text": "query($m: Int!) { items(filter: {min: $m, tags: []}) { id } }"
     },
     {
       "bound": "{}",
+      "message": "Variable \"$more\" decides what is selected, and so the type of the answer: it cannot be a parameter. Give it a value when the query is prepared.",
       "name": "a parameter that decides what is selected",
       "prepares": false,
       "text": "query($more: Boolean!) { item(id: 1) { id name @include(if: $more) } }"
     },
     {
       "bound": "{}",
+      "inline": "{\"id\": 3}",
+      "message": "Variable \"$id\" is declared \"String\" and argument \"id\" of field \"item\" takes \"Int\".",
       "name": "a declared type that is not the argument's",
       "prepares": false,
       "text": "query($id: String!) { item(id: $id) { id } }"
     },
     {
       "bound": "{}",
+      "inline": "{\"id\": 3}",
+      "message": "Variable \"$id\" is declared \"[Int!]\" and argument \"id\" of field \"item\" takes \"Int\".",
       "name": "a list declared for a value",
       "prepares": false,
       "text": "query($id: [Int!]!) { item(id: $id) { id } }"
     },
     {
       "bound": "{}",
+      "inline": "{\"id\": 3}",
+      "message": "Variable \"$id\" may be null and argument \"id\" of field \"item\" is required: declare it \"Int!\" or give it a default.",
       "name": "a nullable parameter for a required argument",
       "prepares": false,
       "text": "query($id: Int) { item(id: $id) { id } }"
     },
     {
       "bound": "{}",
+      "message": "Variable \"$n\" is given to arguments of different types (\"a\" and \"id\"): a parameter has one.",
       "name": "one parameter for two wire types",
       "prepares": false,
       "text": "query($n: Int!) { pair(a: $n, b: $n) item(id: $n) { id } }"
     },
     {
       "bound": "{}",
+      "inline": "{\"a\": 1}",
+      "message": "Variable \"$b\" is not defined.",
       "name": "a variable that is not defined",
       "prepares": false,
       "text": "query($a: Int!) { pair(a: $a, b: $b) }"
     },
     {
       "bound": "{}",
+      "inline": "{}",
+      "message": "Argument \"id\" of field \"item\" has an invalid value: \"x\"",
       "name": "a default that is no value of the type",
       "prepares": false,
       "text": "query($id: Int = \"x\") { item(id: $id) { id } }"
+    },
+    {
+      "bound": "{}",
+      "inline": "{}",
+      "message": "Argument \"filter\" of field \"items\" has a member \"limit\" that its type does not have.",
+      "name": "an input object with a member its type does not have",
+      "prepares": false,
+      "text": "{ items(filter: {min: 1, tags: [], limit: 5}) { id } }"
+    },
+    {
+      "bound": "{}",
+      "inline": "{}",
+      "message": "Argument \"filter\" of field \"items\" has a member \"limit\" that its type does not have.",
+      "name": "a default with a member its type does not have",
+      "prepares": false,
+      "text": "query($f: Filter = {min: 1, tags: [], limit: 5}) { items(filter: $f) { id } }"
+    },
+    {
+      "bound": "{\"id\": 3}",
+      "inline": "{\"id\": 3, \"n\": 1}",
+      "message": "Variable \"$id\" is declared \"String\" and argument \"id\" of field \"item\" takes \"Int\".",
+      "name": "a bound variable whose declared type is not the argument's",
+      "prepares": false,
+      "text": "query($id: String!, $n: Int!) { item(id: $id) { id } pair(a: $n, b: 1) }"
     }
   ],
   "requests": [
@@ -942,6 +1190,43 @@
       "query": "no variables: the query as it always was",
       "request": "6c3483051626c67770010000060000000c3002000380000001000f000000",
       "response": "{\"errors\":[{\"message\":\"the size does not match the header\"}]}"
+    },
+    {
+      "answer": "01617267756d656e7473206f7574206f66206f72646572206f7220676976656e207477696365",
+      "name": "arguments out of order",
+      "query": "a page by parameters",
+      "request": "3eb9fea9d0c29cf070010002100004000e300c0001070083001005000100001002000000010001100300000001000300020000000000000002000000020000000000",
+      "response": "{\"errors\":[{\"message\":\"arguments out of order or given twice\"}]}"
+    },
+    {
+      "answer": "01617267756d656e7473206f7574206f66206f72646572206f7220676976656e207477696365",
+      "name": "an argument given twice",
+      "query": "a page by parameters",
+      "request": "3eb9fea9d0c29cf070010002100004000e300c0000030183001005000100001002000000010001100300000001000300020000000000000002000000020000000000",
+      "response": "{\"errors\":[{\"message\":\"arguments out of order or given twice\"}]}"
+    },
+    {
+      "answer": "01616e20617267756d656e742076616c75652077697468206669656c647320697473207479706520646f6573206e6f742068617665",
+      "name": "an input object with a member its type does not have",
+      "query": "input objects as whole arguments",
+      "request": "22f790c42a47295570010002080000000930030000830000020003000a2001830100000000000000020006000000190010000000010000001000000010000000110000000005000000",
+      "response": "{\"errors\":[{\"message\":\"an argument value with fields its type does not have\"}]}"
+    },
+    {
+      "answer": "02",
+      "max_complexity": 40,
+      "name": "a costly query compiled for other definitions",
+      "query": "a page by parameters",
+      "request": "3fb9fea9d0c29cf070010002100004000e300c0000030187001005000100001002000000010001100300000001000300020000000000000002000000020006000000e8030000",
+      "response": "{\"errors\":[{\"message\":\"the query was compiled for other definitions of the fields it uses\"}]}"
+    },
+    {
+      "answer": "0174686520717565727920636f737473206d6f7265207468616e2074686973207365727669636520616c6c6f7773",
+      "max_complexity": 40,
+      "name": "a costly query",
+      "query": "a page by parameters",
+      "request": "3eb9fea9d0c29cf070010002100004000e300c0000030187001005000100001002000000010001100300000001000300020000000000000002000000020006000000e8030000",
+      "response": "{\"errors\":[{\"message\":\"the query costs more than this service allows\"}]}"
     }
   ]
 }

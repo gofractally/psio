@@ -63,7 +63,7 @@ __all__ = [
     "parse_graphql", "load_schema", "compile_query", "prepare", "prepared_values", "prepared_request",
     "derive_response", "read_answer", "request_error",
     "fold", "member_signature", "schema_hash", "variables_from_json", "is_introspection", "introspect", "to_sdl", "to_graphql",
-    "SET", "ARGS", "ON", "TYPENAME", "INDEX", "MAX_DEPTH", "SIGNATURE_START", "TYPENAME_SIGNATURE", "OTHER_SCHEMA",
+    "SET", "ARGS", "ON", "TYPENAME", "INDEX", "MAX_DEPTH", "MAX_SELECTIONS", "NEEDS_VALUES", "SIGNATURE_START", "TYPENAME_SIGNATURE", "OTHER_SCHEMA",
     "PARAMETER", "PARAM_REQUIRED", "PARAM_DEFAULT", "MAX_PARAMETERS", "MAX_VALUE_BYTES",
 ]
 
@@ -534,6 +534,69 @@ def _wire_small_max(types: Mapping[str, Any], ty: Any) -> int:
     return 255
 
 
+#: The most selections a query may have once its fragments are expanded (Rust ``MAX_SELECTIONS``).
+MAX_SELECTIONS = 1_000_000
+
+#: What a client is told when a request is asked for of a query with parameters and no values: every client
+#: says it in these words.
+NEEDS_VALUES = "the query has parameters: a request needs their values"
+
+
+def _ir_node(types: Mapping[str, Any], ty: Any) -> Optional[Tuple[str, Any]]:
+    """``ty`` through its aliases: the kind and the body of the node it names, or ``None``."""
+    for _ in range(len(types) + 1):
+        value = ty.get("value") if isinstance(ty, Mapping) else None
+        if not isinstance(value, Variant):
+            return None
+        if value.type != "Type":
+            return value.type, value.value
+        ty = types.get(value.value["type"])
+    return None
+
+
+def _unknown_member(types: Mapping[str, Any], ty: Any, value: Optional[Value],
+                    variable: Callable[[str], Optional[Value]], depth: int = 0) -> Optional[str]:
+    """The name of a member that an input object in ``value`` has and its type does not, if there is one
+    (Rust ``unknown_member``).  The JSON a value is encoded from is read as any JSON record is — unknown names
+    are skipped — and a request must not carry what the service would not be told of, so the compiler looks
+    first.  ``variable`` gives the value of a variable inside ``value``.  A value that is not of the type's
+    shape is the encoder's to refuse."""
+    if depth > 2 * MAX_DEPTH or value is None or value is _TOO_DEEP:
+        return None
+    if value.kind == "variable":
+        value = variable(value.value)
+        if value is None or value is _TOO_DEEP:
+            return None
+    node = _ir_node(types, ty)
+    if node is None:
+        return None
+    kind, body = node
+    if kind == "Option" or (kind == "Custom" and body["id"] == "box"):
+        return _unknown_member(types, body["type"], value, variable, depth + 1)
+    if kind in ("Struct", "Object") and value.kind == "object":
+        members = {m["name"]: m["type"] for m in body["members"]}
+        for name, item in value.value:
+            if name not in members:
+                return str(name)
+            found = _unknown_member(types, members[name], item, variable, depth + 1)
+            if found is not None:
+                return found
+        return None
+    if value.kind == "list":
+        if kind in ("List", "BoundedList", "Array"):
+            element = body["type"]
+            for item in value.value:
+                found = _unknown_member(types, element, item, variable, depth + 1)
+                if found is not None:
+                    return found
+        elif kind == "Tuple":
+            for member, item in zip(body["members"], value.value):
+                found = _unknown_member(types, member, item, variable, depth + 1)
+                if found is not None:
+                    return found
+    return None
+
+
 def _type_text(ty: TypeExpr) -> str:
     """A variable's declared type as text: ``[String!]!``."""
     if ty.kind == "named":
@@ -576,6 +639,8 @@ class _Compiler:
         self.field_units: List[int] = []
         self.positions: List[Pos] = []
         self.signature = SIGNATURE_START
+        #: Selections visited so far: fragments that spread fragments can make a short text expand without bound.
+        self.visited = 0
         #: Preparing: a variable ``variables`` has no value for is a parameter, and its value is each request's.
         self.prepare = prepare
         #: Preparing: per variable definition, what its uses as a parameter have said of it so far.
@@ -594,10 +659,16 @@ class _Compiler:
                 return index
         return None
 
-    def parameter_unit(self, definition: int, arg: Arg, field: AstField) -> None:
-        """The use of parameter ``definition`` as the argument ``arg`` (the parameter is numbered when the
-        query is whole).  Its first use says what type it has and puts its default in the heap; every other
-        use must be at that type."""
+    def visit(self) -> None:
+        self.visited += 1
+        if self.visited > MAX_SELECTIONS:
+            _error(self.operation.pos, "The query is too large.")
+
+    def declared(self, definition: int, arg: Arg, field: AstField) -> Optional[Value]:
+        """A variable given to an argument as its whole value: its declared type must be the argument's (the
+        outer ``!`` aside), and one that may be null needs a default to feed a required argument.  This is
+        asked whether the variable's value is compiled in or is each request's, so a text is refused the same
+        way whichever is done with it.  Returns the default, when it is one that counts."""
         variable = self.operation.variables[definition]
         required = variable.ty.kind == "non_null"
         text = _type_text(variable.ty.of if required else variable.ty)
@@ -608,6 +679,14 @@ class _Compiler:
         if not arg.optional and not required and default is None:
             _error(field.pos, f'Variable "${variable.name}" may be null and argument "{arg.name}" of field '
                               f'"{field.name}" is required: declare it "{text}!" or give it a default.')
+        return default
+
+    def parameter_unit(self, definition: int, arg: Arg, field: AstField) -> None:
+        """The use of parameter ``definition`` as the argument ``arg`` (the parameter is numbered when the
+        query is whole).  Its first use says what type it has and puts its default in the heap; every other
+        use must be at that type."""
+        variable = self.operation.variables[definition]
+        default = self.declared(definition, arg, field)
         first = self.uses[definition]
         if first is None:
             at = None
@@ -632,6 +711,16 @@ class _Compiler:
                 given = self.variables.get(name)
                 return given if given is not None else definition.default
         _error(pos, f'Variable "${name}" is not defined.')
+
+    def variable_value(self, name: str) -> Optional[Value]:
+        """The value of a variable inside a value that was written as JSON already (so it is defined)."""
+        given = self.variables.get(name)
+        if given is not None:
+            return given
+        for definition in self.operation.variables:
+            if definition.name == name:
+                return definition.default
+        return None
 
     def json(self, value: Value, pos: Pos, depth: int, out: List[str]) -> None:
         """``value`` as JSON text, variables substituted."""
@@ -721,6 +810,7 @@ class _Compiler:
     def collect(self, obj: ObjectType, selections: Sequence[Selection], spreading: List[str],
                 out: List[_Collected]) -> None:
         for selection in selections:
+            self.visit()
             if isinstance(selection, AstField):
                 field = selection
                 if not self.included(field.directives):
@@ -762,6 +852,7 @@ class _Compiler:
         schema = self.schema
         union = schema.unions[union_index]
         for selection in selections:
+            self.visit()
             directives: Sequence[Directive]
             if isinstance(selection, AstField):
                 if selection.name == "__typename":
@@ -848,6 +939,10 @@ class _Compiler:
         out: List[str] = []
         self.json(value, field.pos, 0, out)
         text = "".join(out)
+        unknown = _unknown_member(self.types, arg.ty, value, self.variable_value)
+        if unknown is not None:
+            _error(field.pos, f'Argument "{arg.name}" of field "{field.name}" has a member "{unknown}" that its '
+                              "type does not have.")
         try:
             encoded = codec.json_to_pssz(text, "ijson")
         except (PsioError, UnicodeError, RecursionError):
@@ -918,6 +1013,11 @@ class _Compiler:
                         given.append((index, definition))
                         continue
                     actual = self.variable(value.value, field.pos)
+                    # Its value is compiled in; its declaration is held to what a parameter's is.
+                    for number, defined in enumerate(self.operation.variables):
+                        if defined.name == value.value:
+                            self.declared(number, arg, field)
+                            break
                 if actual is None:
                     pass        # a variable with no value: the argument is not given
                 elif actual.kind == "null":
@@ -1015,8 +1115,8 @@ class PqlQuery:
 
         A query with parameters has no one request: :func:`prepared_request` makes one from their values
         (and this raises :class:`PqlRequestError`)."""
-        if self.parameters:
-            raise PqlRequestError("the query has parameters: a request needs their values (prepared_request)")
+        if self.parameters or (len(self.pql) > 3 and self.pql[3] != 0):
+            raise PqlRequestError(NEEDS_VALUES)
         return self.signature.to_bytes(8, "little") + self.pql
 
 
@@ -1247,6 +1347,7 @@ def prepared_values(schema: PqlSchema, query: PqlQuery, values: Any = None, *,
     elif not isinstance(values, Mapping):
         raise PqlRequestError("variables must be a JSON object")
     packers = _packers_of(schema, query, handlers)
+    types = _schema_types(schema)
     out = bytearray(2 + 2 * count)
     out[0] = count
     missing = _NOT_GIVEN
@@ -1270,6 +1371,10 @@ def prepared_values(schema: PqlSchema, query: PqlQuery, values: Any = None, *,
         text_parts: List[str] = []
         _value_json(value, 0, text_parts)
         text = "".join(text_parts)
+        unknown = _unknown_member(types, parameter.ty, value, lambda _name: None)
+        if unknown is not None:
+            raise PqlRequestError(f'Variable "${parameter.name}" has a member "{unknown}" that its type does not '
+                                  "have.")
         codec, fixed = packers[number]
         try:
             encoded = codec.json_to_pssz(text, "ijson")
@@ -1294,7 +1399,7 @@ def prepared_request(schema: PqlSchema, query: PqlQuery, values: Any = None, *,
     and the values of its parameters (:func:`prepared_values`; nothing for a query without parameters).
     Nothing is parsed or compiled.  Raises :class:`PqlRequestError`."""
     if not _parameter_count(query):
-        return query.signature.to_bytes(8, "little") + query.pql
+        return query.request
     return query.signature.to_bytes(8, "little") + query.pql + prepared_values(schema, query, values,
                                                                               handlers=handlers)
 
@@ -1508,7 +1613,8 @@ def read_answer(schema: PqlSchema, query: PqlQuery, answer: Any, *, handlers: Op
             return request_error(answer[1:].decode("utf-8"))
         except UnicodeDecodeError:
             raise PqlAnswerError(_MALFORMED_ANSWER) from None
-    if answer[0] == OTHER_SCHEMA:
+    # Exactly that answer: one byte.
+    if answer[0] == OTHER_SCHEMA and len(answer) == 1:
         return request_error(_OTHER_DEFINITIONS)
     if answer[0] != 0 or len(answer) < 5:
         raise PqlAnswerError(_MALFORMED_ANSWER)
@@ -2172,11 +2278,49 @@ def to_sdl(schema: PqlSchema) -> str:
     return text
 
 
-def _graphql_value(json: str, out: List[str]) -> None:
-    """JSON text as a GraphQL value: the names of an object's members are not quoted; the rest is copied."""
+def _written_type(types: Mapping[str, Any], ty: Any) -> Optional[Tuple[str, Any]]:
+    """The node a value of ``ty`` is written as: through aliases, optionals and boxes, none of which the text
+    shows (Rust ``written_type``)."""
+    for _ in range(64):
+        node = _ir_node(types, ty)
+        if node is None:
+            return None
+        kind, body = node
+        if kind == "Option" or (kind == "Custom" and body["id"] == "box"):
+            ty = body["type"]
+        else:
+            return node
+    return None
+
+
+def _is_integer(text: str) -> bool:
+    digits = text[1:] if text.startswith("-") else text
+    return digits != "" and digits.isascii() and digits.isdigit()
+
+
+def _graphql_value(types: Mapping[str, Any], ty: Any, json: str, out: List[str]) -> None:
+    """The JSON text ``json``, a value of the type ``ty``, as a GraphQL literal: an object's member names are
+    written bare, and so is the name of an enum's value (``RED``, not ``"RED"``: an enum literal is what
+    GraphQL takes for an enum), and an integer that I-JSON writes as a string (one past 2^53) is an integer
+    again.  Everything else is as JSON has it."""
     malformed = "an argument value that is not JSON"
-    in_object: List[bool] = []
+    # Where the value is: ("object", members or None), ("list", element type or None), ("tuple", types, [next]).
+    inside: List[Any] = []
+    expect = _written_type(types, ty)       # the node of the value that comes next
     key_next = False
+
+    def element() -> Optional[Tuple[str, Any]]:
+        if not inside:
+            return None
+        frame = inside[-1]
+        if frame[0] == "list":
+            return _written_type(types, frame[1]) if frame[1] is not None else None
+        if frame[0] == "tuple":
+            index = frame[2][0]
+            frame[2][0] += 1
+            return _written_type(types, frame[1][index]) if index < len(frame[1]) else None
+        return None
+
     at, n = 0, len(json)
     while at < n:
         c = json[at]
@@ -2194,27 +2338,50 @@ def _graphql_value(json: str, out: List[str]) -> None:
                     at += 1
             at += 1
             text = json[start:at]
+            name = text[1:-1]
             if key_next:
-                name = text[1:-1]
                 if not _is_name(name):
                     raise PqlError(f"an argument has a member named {text}, which GraphQL cannot write")
                 out.append(name)
                 key_next = False
+                expect = None
+                if inside and inside[-1][0] == "object" and inside[-1][1] is not None:
+                    for member in inside[-1][1]:
+                        if member["name"] == name:
+                            expect = _written_type(types, member["type"])
+                            break
+            elif expect is not None and expect[0] == "Enum" and _is_name(name) \
+                    and name not in ("true", "false", "null") \
+                    and any(member["name"] == name for member in expect[1]["members"]):
+                out.append(name)
+            elif expect is not None and expect[0] == "Int" and _is_integer(name):
+                out.append(name)
             else:
                 out.append(text)
         elif c in "{[":
-            in_object.append(c == "{")
+            kind = expect[0] if expect is not None else None
+            if c == "{":
+                inside.append(("object", expect[1]["members"] if kind in ("Struct", "Object") else None))
+            elif kind in ("List", "BoundedList", "Array"):
+                inside.append(("list", expect[1]["type"]))      # type: ignore[index]
+            elif kind == "Tuple":
+                inside.append(("tuple", expect[1]["members"], [0]))     # type: ignore[index]
+            else:
+                inside.append(("list", None))
             key_next = c == "{"
+            expect = element()
             out.append(c)
             at += 1
         elif c in "}]":
-            if in_object:
-                in_object.pop()
+            if inside:
+                inside.pop()
             key_next = False
+            expect = None
             out.append(c)
             at += 1
         elif c == ",":
-            key_next = bool(in_object) and in_object[-1]
+            key_next = bool(inside) and inside[-1][0] == "object"
+            expect = element()
             out.append(", ")
             at += 1
         elif c == ":":
@@ -2463,13 +2630,18 @@ class _TextWriter:
             offset += 2
         if offset + size > len(heap):
             raise PqlError(outside)
+        value = heap[offset:offset + size]
         try:
             # Fields the schema does not know cannot be written as text: they are refused.
             # (One budget for the argument values of the query.)
-            json = codec.pssz_to_json(heap[offset:offset + size], "ijson", reject_unknown=True, limits=self.limits)
+            json = codec.pssz_to_json(value, "ijson", reject_unknown=True, limits=self.limits)
         except PsioError as e:
-            raise PqlError(f"an argument value that is not valid: {e}") from e
-        _graphql_value(json, self.out)
+            try:
+                codec.pssz_to_json(value, "ijson", limits=self.limits)
+            except PsioError:
+                raise PqlError(f"an argument value that is not valid: {e}") from e
+            raise PqlError("an argument value with fields its type does not have") from None
+        _graphql_value(self.types, ty, json, self.out)
 
 
 def to_graphql(schema: PqlSchema, query: Any, *, handlers: Optional[Mapping[str, Any]] = None) -> str:

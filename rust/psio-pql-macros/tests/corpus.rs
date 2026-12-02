@@ -134,7 +134,7 @@ fn the_typed_clients_make_the_recorded_requests_and_read_the_recorded_answers() 
     corpus.check("nullable and defaulted", defaults::PQL, defaults::SIGNATURE);
     let (request, answer) = corpus.call("nullable and defaulted", 0);
     assert_eq!(defaults::Variables::default().request().unwrap(), request);
-    assert_eq!(data(defaults::read(&answer).unwrap()).opt, "n=None s=Some(\"dflt\") c=Some(Green) on=None");
+    assert_eq!(data(defaults::read(&answer).unwrap()).opt, "n=none s=<dflt> c=GREEN on=none");
     let (request, _) = corpus.call("nullable and defaulted", 1);
     let given = defaults::Variables { n: Some(-5), s: Some("given".into()), c: Some(Color::Red), on: Some(true) };
     assert_eq!(given.request().unwrap(), request);

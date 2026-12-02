@@ -708,7 +708,7 @@ class Compiler(unittest.TestCase):
     def test_fragments_variables_and_directives_are_resolved_before_sending(self) -> None:
         plain = "{ item(id: 5) { id note } scale(by: 2.5) }"
         fancy = """
-            query Q($id: Int!, $more: Boolean = false, $by: Float, $unused: String) {
+            query Q($id: Int!, $more: Boolean = false, $by: Float!, $unused: String) {
               ...Root
               scale(by: $by)
             }
@@ -730,6 +730,23 @@ class Compiler(unittest.TestCase):
         self.same("{ item(id: 7) { id } item(id: 7) { name id } }", "{ item(id: 7) { id name } }")
         # The order arguments are written in does not matter.
         self.same("{ scale(color: GREEN, by: 2) }", "{ scale(by: 2, color: GREEN) }")
+
+    def test_a_query_that_expands_without_bound_is_too_large(self) -> None:
+        # Fragments that each spread the next one twice: 2^25 selections from twenty-five lines.  The
+        # compiler stops at a million (as the Rust one does).
+        text = "{ item(id: 1) { ...F0 } }\n" + "".join(
+            f"fragment F{i} on Item {{ ...F{i + 1} ...F{i + 1} }}\n" for i in range(25)) + "fragment F25 on Item { id }\n"
+        self.assertEqual(pql.MAX_SELECTIONS, 1_000_000)
+        for compile_it in (lambda: pql.compile_query(self.schema, text), lambda: pql.prepare(self.schema, text)):
+            with self.assertRaises(PqlCompileError) as raised:
+                compile_it()
+            self.assertEqual(raised.exception.message, "The query is too large.")
+            self.assertEqual(raised.exception.pos, pql.Pos(1, 1))
+        # Under the limit the same shape compiles: 2^10 spreads of one field are one field.
+        small = "{ item(id: 1) { ...F0 } }\n" + "".join(
+            f"fragment F{i} on Item {{ ...F{i + 1} ...F{i + 1} }}\n" for i in range(10)) + "fragment F10 on Item { id }\n"
+        self.assertEqual(pql.compile_query(self.schema, small).pql,
+                         pql.compile_query(self.schema, "{ item(id: 1) { id } }").pql)
 
     def test_integers_in_the_unit_and_beyond_i_json(self) -> None:
         def units(text: str, **options: Any) -> List[int]:

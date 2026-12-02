@@ -66,7 +66,7 @@ fn a_rust_client_queries_the_cpp_service() {
         })
         .collect();
     let requests: String =
-        recorded.iter().zip(&queries).map(|(case, query)| format!("{}\t{}\n", case.name, hex(&request(query)))).collect();
+        recorded.iter().zip(&queries).map(|(case, query)| format!("{}\t{}\n", case.name, hex(&request(query).unwrap()))).collect();
     if std::env::var_os("PSIO_WRITE_FIXTURES").is_some() {
         std::fs::write(fixture("pql_cpp_requests.tsv"), &requests).unwrap();
     }
@@ -239,13 +239,13 @@ fn cpp_model(name: &str, handlers: &CustomHandlers, count: usize) {
         let Some(text) = object(schema, schema.query, &mut next, &mut alias, 0) else { continue };
         let query = Query::new(schema, &text, None, &Variables::new(), Some(handlers))
             .unwrap_or_else(|e| panic!("{name}: {text}: {e}"));
-        cases.push_str(&format!("{text}\t{}\n", hex(&request(&query))));
+        cases.push_str(&format!("{text}\t{}\n", hex(&request(&query).unwrap())));
         queries.push(query);
     }
     for text in with_arguments(name) {
         let query = Query::new(schema, text, None, &Variables::new(), Some(handlers))
             .unwrap_or_else(|e| panic!("{name}: {text}: {e}"));
-        cases.push_str(&format!("{text}\t{}\n", hex(&request(&query))));
+        cases.push_str(&format!("{text}\t{}\n", hex(&request(&query).unwrap())));
         queries.push(query);
     }
     let cases_path = fixture(&format!("pql_cpp_{name}_cases.tsv"));
@@ -480,7 +480,7 @@ fn a_rust_client_sends_prepared_queries_to_the_cpp_service() {
             assert_eq!(inline.pql[3], 0, "{name}: the values are in the query");
             assert_eq!(inline.signature, prepared.signature, "{name}: one signature");
             requests.push_str(&format!("{name}\t{}\n", hex(&body)));
-            requests.push_str(&format!("{name} inline\t{}\n", hex(&request(&inline))));
+            requests.push_str(&format!("{name} inline\t{}\n", hex(&request(&inline).unwrap())));
             expected.push((name.clone(), prepared.clone(), Some((format!("{name} inline"), inline))));
         }
     }

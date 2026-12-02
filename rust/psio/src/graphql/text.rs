@@ -18,7 +18,7 @@ use super::exec::{ARGS, ON, PARAM_DEFAULT, PARAM_REQUIRED, SET, TYPENAME};
 use super::schema::{Field, FieldType, GqlSchema};
 use crate::pssz::dynamic::json::{pssz_to_json_within, CustomHandlers};
 use crate::pssz::Pssz;
-use crate::pssz_schema_ir::AnyValue;
+use crate::pssz_schema_ir::{AnyType, AnyValue, Member, Object};
 use crate::IJson;
 
 /// The scalars GraphQL itself defines: a schema uses them without declaring them.
@@ -208,17 +208,43 @@ pub fn to_sdl(schema: &GqlSchema) -> String {
 
 // ── pql to GraphQL ──────────────────────────────────────────────────────────
 
-/// JSON text as a GraphQL value. The two differ in one place: the names of
-/// an object's members are not quoted in GraphQL. Everything else (numbers,
-/// strings and their escapes, `true` / `false` / `null`, lists) is copied.
-///
-/// A scan with a stack, not a recursive parser: `json` is well formed (it
-/// comes from the PSSZ decoder), and if it somehow is not, the result is
-/// text the GraphQL parser refuses, not a panic here.
-fn graphql_value(json: &str, out: &mut String) -> Result<(), String> {
+/// Where a JSON value being written as a GraphQL literal is, in its type:
+/// what the next value in an object or a list is a value of.
+enum Inside<'a> {
+    /// An object: the members of its type, when it is a record.
+    Object(Option<&'a [Member]>),
+    /// A list whose elements have one type.
+    List(Option<&'a AnyType>),
+    /// A tuple: the types of its elements, and the next one's index.
+    Tuple(&'a [Box<AnyType>], usize),
+}
+
+/// The type a value of `ty` is written as: through aliases, optionals and
+/// boxes, none of which the text shows.
+fn written_type<'a>(schema: &'a GqlSchema, ty: Option<&'a AnyType>) -> Option<&'a AnyType> {
+    let mut ty = ty?;
+    for _ in 0..64 {
+        ty = schema.ir.resolve(ty).ok()?;
+        match &ty.value {
+            AnyValue::Option(inner) => ty = &inner.r#type,
+            AnyValue::Custom(custom) if custom.id == "box" => ty = &custom.r#type,
+            _ => return Some(ty),
+        }
+    }
+    None
+}
+
+/// The JSON text `json`, a value of the type `ty`, as a GraphQL literal:
+/// an object's member names are written bare, and so is the name of an
+/// enum's value (`RED`, not `"RED"`: an enum literal is what GraphQL
+/// takes for an enum), and an integer that I-JSON writes as a string (one
+/// past 2^53) is an integer again. Everything else is as JSON has it.
+fn graphql_value(schema: &GqlSchema, ty: &AnyType, json: &str, out: &mut String) -> Result<(), String> {
     let malformed = || String::from("an argument value that is not JSON");
     let bytes = json.as_bytes();
-    let mut in_object: Vec<bool> = Vec::new();
+    let mut inside: Vec<Inside<'_>> = Vec::new();
+    // The type of the value that comes next.
+    let mut expect = written_type(schema, Some(ty));
     let mut key_next = false;
     let mut at = 0;
     while let Some(byte) = bytes.get(at) {
@@ -236,31 +262,58 @@ fn graphql_value(json: &str, out: &mut String) -> Result<(), String> {
                 }
                 at += 1;
                 let text = json.get(start..at).ok_or_else(malformed)?;
+                let name = &text[1..text.len() - 1];
                 if key_next {
-                    let name = &text[1..text.len() - 1];
                     if !is_name(name) {
                         return Err(format!("an argument has a member named {text}, which GraphQL cannot write"));
                     }
                     out.push_str(name);
                     key_next = false;
+                    expect = match inside.last() {
+                        Some(Inside::Object(Some(members))) => {
+                            written_type(schema, members.iter().find(|member| member.name == name).map(|m| &*m.r#type))
+                        }
+                        _ => None,
+                    };
+                } else if matches!(expect.map(|ty| &ty.value), Some(AnyValue::Enum(named)) if is_enum_literal(name) && named.members.iter().any(|member| member.name == name))
+                {
+                    out.push_str(name);
+                } else if matches!(expect.map(|ty| &ty.value), Some(AnyValue::Int(_))) && is_integer(name) {
+                    // I-JSON has an integer past 2^53 as a string; GraphQL
+                    // has it as the integer it is.
+                    out.push_str(name);
                 } else {
                     out.push_str(text);
                 }
             }
             b'{' | b'[' => {
-                in_object.push(*byte == b'{');
-                key_next = *byte == b'{';
+                let record = *byte == b'{';
+                inside.push(match (record, expect.map(|ty| &ty.value)) {
+                    (true, Some(AnyValue::Struct(crate::pssz_schema_ir::Struct { members, .. }) | AnyValue::Object(Object { members, .. }))) => {
+                        Inside::Object(Some(members))
+                    }
+                    (true, _) => Inside::Object(None),
+                    (false, Some(AnyValue::List(list))) => Inside::List(Some(&list.r#type)),
+                    (false, Some(AnyValue::BoundedList(list))) => Inside::List(Some(&list.r#type)),
+                    (false, Some(AnyValue::Array(array))) => Inside::List(Some(&array.r#type)),
+                    (false, Some(AnyValue::Tuple(tuple))) => Inside::Tuple(&tuple.members, 0),
+                    (false, _) => Inside::List(None),
+                });
+                key_next = record;
+                expect = element_type(schema, inside.last_mut());
                 out.push(char::from(*byte));
                 at += 1;
             }
             b'}' | b']' => {
-                in_object.pop();
+                inside.pop();
                 key_next = false;
+                expect = None;
                 out.push(char::from(*byte));
                 at += 1;
             }
             b',' => {
-                key_next = in_object.last() == Some(&true);
+                key_next = matches!(inside.last(), Some(Inside::Object(_)));
+                expect = element_type(schema, inside.last_mut());
                 out.push_str(", ");
                 at += 1;
             }
@@ -269,7 +322,6 @@ fn graphql_value(json: &str, out: &mut String) -> Result<(), String> {
                 at += 1;
             }
             _ => {
-                // A number or a word: up to the next structural character.
                 let start = at;
                 while bytes.get(at).is_some_and(|b| !matches!(b, b'"' | b'{' | b'}' | b'[' | b']' | b',' | b':')) {
                     at += 1;
@@ -279,6 +331,31 @@ fn graphql_value(json: &str, out: &mut String) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The type of the next element of the list or tuple a value is in (an
+/// object's next value has the type its key says).
+fn element_type<'a>(schema: &'a GqlSchema, inside: Option<&mut Inside<'a>>) -> Option<&'a AnyType> {
+    match inside? {
+        Inside::Object(_) => None,
+        Inside::List(element) => written_type(schema, *element),
+        Inside::Tuple(members, next) => {
+            *next += 1;
+            written_type(schema, members.get(*next - 1).map(|member| &**member))
+        }
+    }
+}
+
+/// `-?[0-9]+`
+fn is_integer(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A name GraphQL reads as an enum value: a name that is not `true`,
+/// `false` or `null`.
+fn is_enum_literal(name: &str) -> bool {
+    is_name(name) && !matches!(name, "true" | "false" | "null")
 }
 
 #[derive(Clone, Copy)]
@@ -577,7 +654,7 @@ impl<'a> Writer<'a> {
             // Fields the schema does not know cannot be written as text.
             return Err("an argument value with fields its type does not have".into());
         }
-        graphql_value(&json, &mut self.out)
+        graphql_value(schema, ty, &json, &mut self.out)
     }
 }
 

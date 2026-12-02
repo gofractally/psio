@@ -53,6 +53,12 @@ function prune(ir: IrSchema, roots: IrAnyType[]): IrSchema {
   };
 }
 
+function signatureBytes(signature: bigint): Uint8Array {
+  const out = new Uint8Array(8);
+  new DataView(out.buffer).setBigUint64(0, BigInt.asUintN(64, signature), true);
+  return out;
+}
+
 /**
  * The artifact of a query `prepareQuery` made against `schema`: plain JSON
  * that `loadPrepared` (pql-prepared.ts) makes requests from and reads
@@ -69,7 +75,7 @@ export function queryArtifact(schema: PqlSchema, query: PqlQuery): PqlArtifact {
       format: PQL_ARTIFACT_FORMAT,
       version: PQL_ARTIFACT_VERSION,
       query: toHex(query.pql),
-      signature: toHex(query.request.subarray(0, 8)),
+      signature: toHex(signatureBytes(query.signature)),
       keys: [...query.keys],
       units: [...query.units],
       positions: query.positions.map(({ line, column }) => ({ line, column })),

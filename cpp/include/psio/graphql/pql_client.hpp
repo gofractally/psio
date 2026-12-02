@@ -6,7 +6,7 @@
 //
 //    auto schema = pql::read_schema(schema_bytes);                 // published_schema
 //    auto query  = pql::compile(*schema, text, {.variables = R"({"id":5})"});
-//    auto answer = send(query->request());                         // bytes
+//    auto answer = send(*query->request());                         // bytes
 //    auto json   = pql::read_answer(*schema, *query, answer);      // {"data":...}
 //
 // or, over a transport that carries bytes, `pql::client`.
@@ -199,6 +199,10 @@ namespace psio::graphql::pql
    };
 
    // A query ready to send, and what is needed to read its answer.
+   // What a client is told when a request is asked for of a query with
+   // parameters and no values: every client says it in these words.
+   inline constexpr std::string_view needs_values = "the query has parameters: a request needs their values";
+
    struct compiled_query
    {
       std::vector<char>          pql;        // the bytes a service executes
@@ -218,9 +222,17 @@ namespace psio::graphql::pql
       // `reader = {}`).
       client_detail::reader_slot reader{};
 
-      // The request body: the signature, little-endian, then the pql. (Of a
-      // query without parameters; pql::request() makes one with their values.)
-      std::vector<char> request() const
+      // The request body: the signature, little-endian, then the pql. A
+      // query with parameters has no request without their values
+      // (pql::request() makes one): it is refused here, not sent short.
+      std::expected<std::vector<char>, std::string> request() const
+      {
+         if (pql.size() > 3 && pql[3] != 0)
+            return std::unexpected(std::string{needs_values});
+         return signed_query();
+      }
+      // The signature, then the query: what every request starts with.
+      std::vector<char> signed_query() const
       {
          std::vector<char> out;
          out.reserve(8 + pql.size());
@@ -539,6 +551,81 @@ namespace psio::graphql::pql
             out.insert_or_assign(m.first, std::move(v));
          }
          return out;
+      }
+
+      // ── Members a type does not have ───────────────────────────────────
+      //
+      // The name of a member that an input object in `v` has and its type
+      // does not, if there is one (the first, in the order the value lists
+      // its members). The JSON a value is encoded from is read as any JSON
+      // record is — unknown names are skipped — and a request must not carry
+      // what the service would not be told of, so the compiler looks first.
+      // `variable(name)` is the value of a variable inside `v`, or nullptr.
+      // A value that is not of the type's shape is the encoder's to refuse.
+      template <typename Value, typename Variable>
+      const std::string* unknown_member(const ::psio::Schema& schema, const ::psio::AnyType& type, const Value& given,
+                                        const Variable& variable, std::size_t depth = 0)
+      {
+         namespace st = ::psio::schema_types;
+         using kind   = typename Value::kind;
+         if (depth > 64)
+            return nullptr;
+         const Value* v = &given;
+         if (v->k == kind::variable)
+         {
+            v = variable(std::string_view{v->text});
+            if (!v)
+               return nullptr;
+         }
+         const ::psio::AnyType* ty = type.resolve(schema);
+         if (!ty)
+            return nullptr;
+         const auto next = [&](const ::psio::schema_types::Box<::psio::AnyType>& inner, const Value& value) -> const std::string* {
+            return inner.get() ? unknown_member(schema, *inner, value, variable, depth + 1) : nullptr;
+         };
+         const auto record = [&](const std::vector<::psio::Member>& members) -> const std::string* {
+            for (const auto& [name, value] : v->items)
+            {
+               const auto at = std::find_if(members.begin(), members.end(),
+                                            [&](const ::psio::Member& m) { return m.name == name; });
+               if (at == members.end())
+                  return &name;
+               if (const std::string* inner = next(at->type, value))
+                  return inner;
+            }
+            return nullptr;
+         };
+         const auto each = [&](const ::psio::schema_types::Box<::psio::AnyType>& element) -> const std::string* {
+            for (const auto& item : v->items)
+               if (const std::string* inner = next(element, item.second))
+                  return inner;
+            return nullptr;
+         };
+         if (const auto* option = std::get_if<st::Option>(&ty->value))
+            return next(option->type, *v);
+         if (const auto* custom = std::get_if<st::Custom>(&ty->value))
+            return custom->id == "box" ? next(custom->type, *v) : nullptr;
+         if (v->k == kind::object)
+         {
+            if (const auto* fields = std::get_if<st::Struct>(&ty->value))
+               return record(fields->members);
+            if (const auto* fields = std::get_if<st::Object>(&ty->value))
+               return record(fields->members);
+            return nullptr;
+         }
+         if (v->k != kind::list)
+            return nullptr;
+         if (const auto* list = std::get_if<st::List>(&ty->value))
+            return each(list->type);
+         if (const auto* list = std::get_if<st::BoundedList>(&ty->value))
+            return each(list->type);
+         if (const auto* array = std::get_if<st::Array>(&ty->value))
+            return each(array->type);
+         if (const auto* tuple = std::get_if<st::Tuple>(&ty->value))
+            for (std::size_t i = 0; i < tuple->members.size() && i < v->items.size(); ++i)
+               if (const std::string* inner = next(tuple->members[i], v->items[i].second))
+                  return inner;
+         return nullptr;
       }
 
       // ── Wire facts of an argument type ─────────────────────────────────
@@ -987,6 +1074,14 @@ namespace psio::graphql::pql
             std::string text;
             if (!json(v, f.pos, 0, text))
                return false;
+            // (Every variable in `v` is defined: json() went through them.)
+            const auto inner = [&](std::string_view name) -> const value* {
+               const value* found = nullptr;
+               return variable(name, f.pos, found) ? found : nullptr;
+            };
+            if (const std::string* name = unknown_member(schema.ir, arg.type, v, inner))
+               return fail(f.pos, "Argument " + quote(arg.name) + " of field " + quote(f.name) + " has a member " +
+                                     quote(*name) + " that its type does not have.");
             std::vector<char> encoded;
             const auto        status = ::psio::pssz_ir::json_to_pssz(
                schema.ir, arg.type, ::psio::ijson{}, std::span<const char>{text.data(), text.size()},
@@ -1015,7 +1110,13 @@ namespace psio::graphql::pql
          // parameter is numbered when the query is whole). Its first use
          // says what type it has and puts its default in the heap; every
          // other use must be at that type.
-         bool parameter_unit(std::size_t definition, const argument& arg, const ast::selection& f)
+         // A variable given to an argument as its whole value: its declared
+         // type must be the argument's (the outer `!` aside), and one that
+         // may be null needs a default to feed a required argument. This is
+         // asked whether the variable's value is compiled in or is each
+         // request's, so a text is refused the same way whichever is done
+         // with it.
+         bool declared(std::size_t definition, const argument& arg, const ast::selection& f)
          {
             const ast::variable& variable = doc.variables[operation.vars_first + definition];
             const bool           required = (variable.type.nonnull & 1) != 0;
@@ -1033,6 +1134,17 @@ namespace psio::graphql::pql
                return fail(f.pos, name + " may be null and argument " + quote(arg.name) + " of field " +
                                      quote(f.name) + " is required: declare it \"" + declared +
                                      "!\" or give it a default.");
+            return true;
+         }
+
+         bool parameter_unit(std::size_t definition, const argument& arg, const ast::selection& f)
+         {
+            if (!declared(definition, arg, f))
+               return false;
+            const ast::variable& variable = doc.variables[operation.vars_first + definition];
+            const std::string    name     = "Variable \"$" + std::string{variable.name} + "\"";
+            const std::optional<value>& fallback = defaults[definition];
+            const bool has_default = fallback && fallback->k != value::kind::null;
             if (std::optional<parameter_use>& first = uses[definition]; first)
             {
                if (!(first->arg->type == arg.type))
@@ -1490,8 +1602,21 @@ namespace psio::graphql::pql
                         given.push_back(given_arg{index, nullptr, definition});
                         continue;
                      }
-                  if (v->k == value::kind::variable && !variable(v->text, f.pos, v))
-                     return false;
+                  if (v->k == value::kind::variable)
+                  {
+                     const std::string name = v->text;
+                     if (!variable(name, f.pos, v))
+                        return false;
+                     // Its value is compiled in; its declaration is held
+                     // to what a parameter's is.
+                     for (std::uint32_t i = 0; i < operation.vars_count; ++i)
+                        if (doc.variables[operation.vars_first + i].name == name)
+                        {
+                           if (!declared(i, described->args[index], f))
+                              return false;
+                           break;
+                        }
+                  }
                   if (!v)
                      continue;  // a variable with no value: the argument is not given
                   given.push_back(given_arg{index, v->k == value::kind::null ? nullptr : v});
@@ -2119,6 +2244,9 @@ namespace psio::graphql::pql
             std::string text;
             if (const char* why = cd::value_json(at->second, 0, text))
                return std::unexpected(std::string{why});
+            if (const std::string* member = cd::unknown_member(
+                   schema.ir, p.type, at->second, [](std::string_view) -> const cd::value* { return nullptr; }))
+               return std::unexpected(name + " has a member \"" + *member + "\" that its type does not have.");
             std::vector<char> encoded;
             const auto        status = ::psio::pssz_ir::json_to_pssz(
                schema.ir, p.type, ::psio::ijson{}, std::span<const char>{text.data(), text.size()}, encoded,
@@ -2153,9 +2281,9 @@ namespace psio::graphql::pql
       const published_schema& schema, const compiled_query& query, std::string_view values,
       const ::psio::pssz_ir::CustomHandlers* handlers = nullptr)
    {
-      std::vector<char> out = query.request();
       if (query.parameters.empty())
-         return out;
+         return query.request();
+      std::vector<char> out = query.signed_query();
       auto block = parameter_values(schema, query, values, handlers);
       if (!block)
          return std::unexpected(std::move(block.error()));
@@ -2187,7 +2315,11 @@ namespace psio::graphql::pql
                   return malformed();
                return request_error(why);
             }
-            case 2: return request_error(cd::other_definitions);
+            case 2:
+               // Exactly that answer: one byte.
+               if (answer.size() != 1)
+                  return malformed();
+               return request_error(cd::other_definitions);
             case 0: break;
             default: return malformed();
          }
@@ -3232,14 +3364,58 @@ namespace psio::graphql::pql
             out += *closer;
       }
 
-      // JSON text as a GraphQL value. The two differ in one place: the
-      // names of an object's members are not quoted in GraphQL. A scan with
-      // a stack, not a recursive parser.
-      inline bool graphql_value(std::string_view json, std::string& out, std::string& why)
+      // The type a value of `type` is written as: through aliases,
+      // optionals and boxes, none of which the text shows.
+      inline const ::psio::AnyType* written_type(const ::psio::Schema& schema, const ::psio::AnyType* type)
       {
-         std::vector<bool> in_object;
-         bool              key_next = false;
-         std::size_t       at       = 0;
+         namespace st = ::psio::schema_types;
+         for (int hops = 0; type && hops < 64; ++hops)
+         {
+            type = type->resolve(schema);
+            if (!type)
+               return nullptr;
+            if (const auto* option = std::get_if<st::Option>(&type->value))
+               type = option->type.get();
+            else if (const auto* custom = std::get_if<st::Custom>(&type->value); custom && custom->id == "box")
+               type = custom->type.get();
+            else
+               return type;
+         }
+         return nullptr;
+      }
+
+      // The JSON text `json`, a value of `type`, as a GraphQL literal: an
+      // object's member names are written bare, and so is the name of an
+      // enum's value (`RED`, not `"RED"`: an enum literal is what GraphQL
+      // takes for an enum), and an integer that I-JSON writes as a string
+      // (one past 2^53) is an integer again. Everything else is as JSON has
+      // it. A scan with a stack, not a recursive parser.
+      inline bool graphql_value(const ::psio::Schema& schema, const ::psio::AnyType& type, std::string_view json,
+                                std::string& out, std::string& why)
+      {
+         namespace st = ::psio::schema_types;
+         // Where the value being written is, in its type.
+         struct inside
+         {
+            bool                                          object = false;
+            const std::vector<::psio::Member>*            members = nullptr;  // of a record
+            const ::psio::AnyType*                        element = nullptr;  // of a list
+            const std::vector<::psio::schema_types::Box<::psio::AnyType>>* tuple = nullptr;
+            std::size_t                                   next = 0;           // of a tuple
+         };
+         std::vector<inside>    stack;
+         // The type of the value that comes next.
+         const ::psio::AnyType* expect = written_type(schema, &type);
+         const auto             element_type = [&]() -> const ::psio::AnyType* {
+            if (stack.empty() || stack.back().object)
+               return nullptr;
+            inside& top = stack.back();
+            if (top.tuple)
+               return written_type(schema, top.next < top.tuple->size() ? (*top.tuple)[top.next++].get() : nullptr);
+            return written_type(schema, top.element);
+         };
+         bool        key_next = false;
+         std::size_t at       = 0;
          while (at < json.size())
          {
             const char byte = json[at];
@@ -3261,9 +3437,9 @@ namespace psio::graphql::pql
                   }
                   ++at;
                   const std::string_view text = json.substr(start, at - start);
+                  const std::string_view name = text.substr(1, text.size() - 2);
                   if (key_next)
                   {
-                     const std::string_view name = text.substr(1, text.size() - 2);
                      if (!is_name(name))
                      {
                         why = "an argument has a member named " + std::string{text} + ", which GraphQL cannot write";
@@ -3271,28 +3447,76 @@ namespace psio::graphql::pql
                      }
                      out += name;
                      key_next = false;
+                     expect   = nullptr;
+                     if (!stack.empty() && stack.back().members)
+                        for (const auto& member : *stack.back().members)
+                           if (member.name == name)
+                           {
+                              expect = written_type(schema, member.type.get());
+                              break;
+                           }
+                     break;
                   }
-                  else
-                     out += text;
+                  bool bare = false;
+                  if (expect)
+                  {
+                     if (const auto* named = std::get_if<st::Enum>(&expect->value))
+                        bare = is_name(name) && name != "true" && name != "false" && name != "null" &&
+                               std::any_of(named->members.begin(), named->members.end(),
+                                           [&](const auto& member) { return member.name == name; });
+                     else if (std::holds_alternative<st::Int>(expect->value))
+                     {
+                        // `-?[0-9]+`
+                        const std::string_view digits = !name.empty() && name[0] == '-' ? name.substr(1) : name;
+                        bare = !digits.empty() &&
+                               std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; });
+                     }
+                  }
+                  out += bare ? name : text;
                   break;
                }
                case '{':
                case '[':
-                  in_object.push_back(byte == '{');
-                  key_next = byte == '{';
+               {
+                  inside in;
+                  in.object = byte == '{';
+                  if (expect && in.object)
+                  {
+                     if (const auto* fields = std::get_if<st::Struct>(&expect->value))
+                        in.members = &fields->members;
+                     else if (const auto* fields = std::get_if<st::Object>(&expect->value))
+                        in.members = &fields->members;
+                  }
+                  else if (expect)
+                  {
+                     if (const auto* list = std::get_if<st::List>(&expect->value))
+                        in.element = list->type.get();
+                     else if (const auto* list = std::get_if<st::BoundedList>(&expect->value))
+                        in.element = list->type.get();
+                     else if (const auto* array = std::get_if<st::Array>(&expect->value))
+                        in.element = array->type.get();
+                     else if (const auto* tuple = std::get_if<st::Tuple>(&expect->value))
+                        in.tuple = &tuple->members;
+                  }
+                  stack.push_back(in);
+                  key_next = in.object;
+                  expect   = element_type();
                   out.push_back(byte);
                   ++at;
                   break;
+               }
                case '}':
                case ']':
-                  if (!in_object.empty())
-                     in_object.pop_back();
+                  if (!stack.empty())
+                     stack.pop_back();
                   key_next = false;
+                  expect   = nullptr;
                   out.push_back(byte);
                   ++at;
                   break;
                case ',':
-                  key_next = !in_object.empty() && in_object.back();
+                  key_next = !stack.empty() && stack.back().object;
+                  expect   = element_type();
                   out += ", ";
                   ++at;
                   break;
@@ -3549,7 +3773,7 @@ namespace psio::graphql::pql
                // Fields the schema does not know cannot be written as text.
                return fail("an argument value with fields its type does not have");
             std::string why;
-            return graphql_value(json, out, why) || fail(std::move(why));
+            return graphql_value(schema_.ir, type, json, out, why) || fail(std::move(why));
          }
 
         public:
@@ -3991,7 +4215,7 @@ namespace psio::graphql::pql
                }
                return outcome{outcome::kind::not_compiled, query.error().to_string()};
             }
-            const std::vector<char> body   = query->request();
+            const std::vector<char> body   = query->signed_query();
             auto                    answer = send(post{post::kind::query, body});
             if (!answer)
                return std::unexpected(std::move(answer.error()));

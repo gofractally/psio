@@ -1291,6 +1291,14 @@ psio_add_test(psio_graphql_pql_hostile_schema_tests graphql_pql_hostile_schema_t
 target_compile_definitions(psio_graphql_pql_hostile_schema_tests PRIVATE
    PSIO_PQL_CONFORMANCE="${CMAKE_CURRENT_SOURCE_DIR}/../../conformance/pql")
 
+# The C++ service and the Rust service answer the same request with the
+# same bytes: the corpus's requests and seeded mutants of them, against the
+# answers the Rust test recorded.
+psio_add_test(psio_graphql_pql_differential_tests graphql_pql_differential_tests.cpp)
+target_compile_definitions(psio_graphql_pql_differential_tests PRIVATE
+   PSIO_PQL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../../rust/psio/tests/fixtures"
+   PSIO_PQL_CONFORMANCE="${CMAKE_CURRENT_SOURCE_DIR}/../../conformance/pql")
+
 # PSSZ bytes straight to JSON text (pssz_transcode.hpp), against the
 # schema-driven codec: over the shared PSSZ vectors and the pql corpora.
 psio_add_test(psio_pssz_transcode_tests pssz_transcode_tests.cpp)

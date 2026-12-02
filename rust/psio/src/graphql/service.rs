@@ -46,13 +46,17 @@ pub fn published_schema<Q: Object>() -> PsszResult<(Vec<u8>, u32)> {
     Ok((bytes, hash))
 }
 
-/// The request body for a compiled query. (For one with parameters,
-/// [`Query::request`] adds their values.)
-pub fn request(query: &Query) -> Vec<u8> {
+/// The request body for a compiled query: its signature, then the query.
+/// A query with parameters has no request without their values
+/// ([`Query::request`] makes one): it is refused here, not sent short.
+pub fn request(query: &Query) -> Result<Vec<u8>, String> {
+    if query.pql.get(3).is_some_and(|parameters| *parameters != 0) {
+        return Err(super::compile::NEEDS_VALUES.into());
+    }
     let mut out = Vec::with_capacity(8 + query.pql.len());
     out.extend_from_slice(&query.signature.to_le_bytes());
     out.extend_from_slice(&query.pql);
-    out
+    Ok(out)
 }
 
 /// Answers one request body. Nothing about the schema is built here: the
@@ -189,7 +193,9 @@ impl Client {
             }
         }
         let query = Query::new(schema, text, None, variables, handlers)?;
-        Ok((request(&query), query))
+        // Compiled for this call, its values in it: it has no parameters.
+        let body = request(&query).map_err(|message| super::compile::CompileError { message, pos: Default::default() })?;
+        Ok((body, query))
     }
 
     /// The schema in use, if one was fetched.

@@ -456,7 +456,7 @@ test('pql: compile errors carry a message and a position', () => {
 test('pql: variables are exact, whatever their spelling', () => {
   const schema = loadSchema(bytesOf(SCHEMA));
   const wide = cases.find((c) => c.name === 'wide integers')!;
-  const text = 'query($n: U64, $m: I64) { big(n: $n, m: $m) }';
+  const text = 'query($n: UInt64!, $m: Int64!) { big(n: $n, m: $m) }';
   // A 64-bit integer in the JSON text of the variables, as a number and as an I-JSON string ...
   for (const variables of [
     '{"n": 18446744073709551615, "m": -9007199254740993}',

@@ -267,7 +267,7 @@ namespace
             FAIL_CHECK("does not compile: " << query.error().to_string());
          if (!query)
             continue;
-         const std::string request = hex(query->request());
+         const std::string request = hex(query->request().value());
          CHECK(request == r.request);
          const auto response = pql::read_answer(c.schema, *query, unhex(r.answer), {&c.handlers, false});
          if (!response)
@@ -390,7 +390,7 @@ TEST_CASE("pql client: what a compilation says and keeps", "[graphql][pql][clien
       CHECK(q->positions[0] == pql::position{2, 3});
       CHECK(q->positions[1] == pql::position{3, 5});
       CHECK(q->positions[2] == pql::position{3, 17});  // a byte order mark is one column
-      CHECK(q->request().size() == q->pql.size() + 8);
+      CHECK(q->request().value().size() == q->pql.size() + 8);
    }
 
    // A variable is the value written in its place: the same request.
@@ -410,7 +410,7 @@ TEST_CASE("pql client: what a compilation says and keeps", "[graphql][pql][clien
    // A float written for the variables is the float of the literal.
    {
       const auto literal = pql::compile(schema, "{ scale(by: 100.0) }");
-      const auto given   = pql::compile(schema, "query($by: Float) { scale(by: $by) }", {.variables = R"({"by":1e2})"});
+      const auto given   = pql::compile(schema, "query($by: Float!) { scale(by: $by) }", {.variables = R"({"by":1e2})"});
       REQUIRE(literal.has_value());
       REQUIRE(given.has_value());
       CHECK(hex(literal->pql) == hex(given->pql));
@@ -1108,9 +1108,9 @@ TEST_CASE("pql client: a compiled query as GraphQL text", "[graphql][pql][client
       CHECK(*written == *graphql->as_string());
       const auto again = pql::compile(schema, *written);
       REQUIRE(again.has_value());
-      CHECK(hex(again->request()) == *request->as_string());
+      CHECK(hex(again->request().value()) == *request->as_string());
       CHECK(again->keys == query->keys);
-      passed += *written == *graphql->as_string() && hex(again->request()) == *request->as_string();
+      passed += *written == *graphql->as_string() && hex(again->request().value()) == *request->as_string();
    }
    REQUIRE(total >= 21);
    CHECK(passed == total);
@@ -1143,9 +1143,9 @@ TEST_CASE("pql client: text of a query compiles to the query", "[graphql][pql][c
             FAIL_CHECK("the text does not compile: " << again.error().to_string());
          if (!again)
             continue;
-         CHECK(hex(again->request()) == hex(query->request()));
+         CHECK(hex(again->request().value()) == hex(query->request().value()));
          CHECK(again->keys == query->keys);
-         passed += again->request() == query->request() && again->keys == query->keys;
+         passed += again->request().value() == query->request().value() && again->keys == query->keys;
       }
       CHECK(passed == total);
    }
@@ -1284,7 +1284,7 @@ TEST_CASE("pql client: the prepared corpus", "[graphql][pql][client][prepared]")
    REQUIRE(raw);
 
    std::map<std::string, pql::compiled_query> prepared;
-   std::size_t answered = 0, refused_by_client = 0, not_prepared = 0;
+   std::size_t answered = 0, refused_by_client = 0, not_prepared = 0, not_compiled = 0;
    for (const auto& item : *queries)
    {
       const std::string name = text_of(item, "name");
@@ -1295,8 +1295,19 @@ TEST_CASE("pql client: the prepared corpus", "[graphql][pql][client][prepared]")
       if (!flag_of(item, "prepares", true))
       {
          CHECK_FALSE(query.has_value());
+         // Refused in the words every client has for it.
          if (!query)
-            CHECK_FALSE(query.error().message.empty());
+            CHECK(query.error().message == text_of(item, "message"));
+         // Compiled for one request with these values, the text is refused
+         // as well, and for the same reason.
+         if (const auto* with = member(item, "inline").as_string())
+         {
+            const auto compiled = pql::compile(schema, text, {.variables = *with});
+            CHECK_FALSE(compiled.has_value());
+            if (!compiled)
+               CHECK(compiled.error().message == text_of(item, "message"));
+            ++not_compiled;
+         }
          ++not_prepared;
          continue;
       }
@@ -1305,7 +1316,7 @@ TEST_CASE("pql client: the prepared corpus", "[graphql][pql][client][prepared]")
       if (!query)
          continue;
       CHECK(hex(query->pql) == text_of(item, "query"));
-      CHECK(hex(std::span<const char>{query->request()}.first(8)) == text_of(item, "signature"));
+      CHECK(hex(std::span<const char>{query->signed_query()}.first(8)) == text_of(item, "signature"));
       const auto* parameters = member(item, "parameters").as_array();
       REQUIRE(parameters);
       REQUIRE(query->parameters.size() == parameters->size());
@@ -1370,9 +1381,11 @@ TEST_CASE("pql client: the prepared corpus", "[graphql][pql][client][prepared]")
       prepared.emplace(name, *query);
    }
    // What rust/psio/tests/graphql_prepared.rs recorded.
-   CHECK(answered == 40);
-   CHECK(refused_by_client == 17);
-   CHECK(not_prepared == 9);
+   // (At least: the corpus grows.)
+   CHECK(answered >= 51);
+   CHECK(refused_by_client >= 20);
+   CHECK(not_prepared >= 12);
+   CHECK(not_compiled >= 8);
 
    // Requests no client writes: what the service answered them reads as recorded.
    std::size_t read_back = 0;
@@ -1608,4 +1621,85 @@ TEST_CASE("pql client: a prepared query as text names its parameters again", "[g
    }
    CHECK(written > 0);
    CHECK(refused > 0);
+}
+
+// ── What a client refuses, and in which words ───────────────────────────
+TEST_CASE("pql client: a member its type does not have is not sent", "[graphql][pql][client][prepared]")
+{
+   const auto schema = schema_from(conformance("prepared-schema.bin"));
+   const auto refused = [&](const char* text, const char* variables) {
+      const auto query = pql::compile(schema, text, {.variables = variables});
+      REQUIRE_FALSE(query.has_value());
+      return query.error().message;
+   };
+   const std::string limit = "Argument \"filter\" of field \"items\" has a member \"limit\" that its type does not have.";
+   CHECK(refused("{ items(filter: {min: 1, tags: [], limit: 5}) { id } }", "{}") == limit);
+   CHECK(refused("query($f: Filter!) { items(filter: $f) { id } }", R"({"f": {"min": 1, "tags": [], "limit": 5}})") == limit);
+   CHECK(refused("query($n: Int!) { items(filter: {min: 1, tags: [], limit: $n}) { id } }", R"({"n": 5})") == limit);
+   CHECK(refused("query($f: Filter = {min: 1, tags: [], limit: 5}) { items(filter: $f) { id } }", "{}") == limit);
+   // The first, in the order the value lists its members.
+   CHECK(refused("{ items(filter: {b: 1, min: 1, a: 2, tags: []}) { id } }", "{}") ==
+         "Argument \"filter\" of field \"items\" has a member \"b\" that its type does not have.");
+
+   const auto prepared = pql::prepare(schema, "query($f: Filter!) { items(filter: $f) { id } }");
+   REQUIRE(prepared.has_value());
+   const auto request = pql::request(schema, *prepared, R"({"f": {"min": 1, "tags": [], "limit": 5}})");
+   REQUIRE_FALSE(request.has_value());
+   CHECK(request.error() == "Variable \"$f\" has a member \"limit\" that its type does not have.");
+   CHECK(pql::request(schema, *prepared, R"({"f": {"min": 1, "tags": []}})").has_value());
+}
+
+TEST_CASE("pql client: a declared type is checked however the text is compiled", "[graphql][pql][client][prepared]")
+{
+   const auto schema = schema_from(conformance("prepared-schema.bin"));
+   const char* wrong   = "query($id: String!) { item(id: $id) { id } }";
+   const char* message = "Variable \"$id\" is declared \"String\" and argument \"id\" of field \"item\" takes \"Int\".";
+   const auto  inline_ = pql::compile(schema, wrong, {.variables = R"({"id": 3})"});
+   const auto  bound   = pql::prepare(schema, wrong, {.variables = R"({"id": 3})"});
+   const auto  open    = pql::prepare(schema, wrong);
+   REQUIRE_FALSE(inline_.has_value());
+   REQUIRE_FALSE(bound.has_value());
+   REQUIRE_FALSE(open.has_value());
+   CHECK(inline_.error().message == message);
+   CHECK(bound.error().message == message);
+   CHECK(open.error().message == message);
+   const char* nullable = "query($id: Int) { item(id: $id) { id } }";
+   const auto  given    = pql::compile(schema, nullable, {.variables = R"({"id": 3})"});
+   REQUIRE_FALSE(given.has_value());
+   CHECK(given.error().message ==
+         "Variable \"$id\" may be null and argument \"id\" of field \"item\" is required: declare it \"Int!\" or give it a default.");
+   // A variable inside a list or an input object is not a whole argument:
+   // its value is the encoder's to judge.
+   CHECK(pql::compile(schema, "query($t: Int) { items(filter: {min: 1, tags: [$t]}) { id } }", {.variables = R"({"t": "x"})"})
+            .has_value());
+}
+
+TEST_CASE("pql client: a query with parameters has no request without their values", "[graphql][pql][client][prepared]")
+{
+   const auto schema   = schema_from(conformance("prepared-schema.bin"));
+   const auto prepared = pql::prepare(schema, "query($id: Int!) { item(id: $id) { id } }");
+   REQUIRE(prepared.has_value());
+   const auto request = prepared->request();
+   REQUIRE_FALSE(request.has_value());
+   CHECK(request.error() == "the query has parameters: a request needs their values");
+   // The bytes alone say so, whatever is known of the parameters.
+   pql::compiled_query bare = *prepared;
+   bare.parameters.clear();
+   CHECK_FALSE(bare.request().has_value());
+   CHECK_FALSE(pql::request(schema, bare, "{}").has_value());
+   const auto plain = pql::compile(schema, "{ count }");
+   REQUIRE(plain.has_value());
+   CHECK(plain->request().has_value());
+}
+
+TEST_CASE("pql client: only the answer 2 is the answer 2", "[graphql][pql][client]")
+{
+   const auto schema = schema_from(conformance("prepared-schema.bin"));
+   const auto query  = pql::compile(schema, "{ count }");
+   REQUIRE(query.has_value());
+   const auto other = pql::read_answer(schema, *query, std::vector<char>{2});
+   REQUIRE(other.has_value());
+   CHECK(other->find("other definitions") != std::string::npos);
+   CHECK_FALSE(pql::read_answer(schema, *query, std::vector<char>{2, 0}).has_value());
+   CHECK_FALSE(pql::read_answer(schema, *query, std::vector<char>{2, 'x', 'y'}).has_value());
 }
