@@ -40,6 +40,11 @@ use crate::pssz::PsszResult;
 use crate::pssz_schema_ir::{wire_custom_id, AnyType, AnyValue, Member, Schema};
 
 const MAX_DEPTH: usize = 64;
+/// The most nodes a type may expand to and still be prepared (the C++
+/// transcoder's `max_nodes`). A schema names a type once and may refer to it
+/// from many places, so a few kilobytes of schema can be millions of nodes
+/// expanded; such a type is given to `pssz_to_json` whole.
+const MAX_NODES: usize = 1 << 16;
 
 type ToText = dyn Fn(&[u8]) -> PsszResult<String> + Send + Sync;
 type Check = super::json::Check;
@@ -253,14 +258,22 @@ impl<'a> Builder<'a> {
 }
 
 /// The deepest nesting of a value of `ty`; `None` when the type is recursive
-/// (or names a type the schema does not have).
-fn static_depth<'a>(schema: &'a Schema, ty: &'a AnyType, active: &mut Vec<&'a str>, depth: usize) -> Option<usize> {
-    if depth > MAX_DEPTH {
+/// (or names a type the schema does not have), or expands to more than
+/// `MAX_NODES` nodes (`steps` counts them).
+fn static_depth<'a>(
+    schema: &'a Schema,
+    ty: &'a AnyType,
+    active: &mut Vec<&'a str>,
+    depth: usize,
+    steps: &mut usize,
+) -> Option<usize> {
+    *steps += 1;
+    if depth > MAX_DEPTH || *steps > MAX_NODES {
         return None;
     }
     let mut deepest = depth;
     let mut child = |ty: &'a AnyType, active: &mut Vec<&'a str>| -> Option<()> {
-        deepest = deepest.max(static_depth(schema, ty, active, depth + 1)?);
+        deepest = deepest.max(static_depth(schema, ty, active, depth + 1, steps)?);
         Some(())
     };
     match &ty.value {
@@ -269,7 +282,8 @@ fn static_depth<'a>(schema: &'a Schema, ty: &'a AnyType, active: &mut Vec<&'a st
                 return None;
             }
             active.push(&t.r#type);
-            let inner = schema.get(&t.r#type).and_then(|inner| static_depth(schema, inner, active, depth));
+            let inner =
+                schema.get(&t.r#type).and_then(|inner| static_depth(schema, inner, active, depth, steps));
             active.pop();
             return inner;
         }
@@ -353,7 +367,7 @@ impl<'a> JsonTranscoder<'a> {
         // A deferred node starts that count again, so a type that can nest
         // near the limit (a recursive type, through a box) is deferred whole:
         // then the limit is the other function's, exactly.
-        let root = match static_depth(schema, root, &mut Vec::new(), 0) {
+        let root = match static_depth(schema, root, &mut Vec::new(), 0, &mut 0) {
             Some(depth) if depth <= MAX_DEPTH / 2 => builder.node(root, 0)?,
             _ => builder.defer(root),
         };

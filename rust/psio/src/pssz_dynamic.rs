@@ -725,9 +725,54 @@ pub fn layout<F: PsszFormat>(schema: &Schema, ty: &AnyType) -> PsszResult<Layout
 fn layout_of(schema: &Schema, ty: &AnyType) -> PsszResult<Layout> {
     layout_at(schema, ty, 0)
 }
+/// What one walk of a type found for the types beneath it.
+///
+/// A schema names a type once and may refer to it from many places: a type
+/// twelve names deep, each a record of four references to the next, is a few
+/// kilobytes of schema and 4^12 nodes when every reference is walked. A walk
+/// asks about each resolved type once.
+///
+/// `height`: how many nodes deep the walk went beneath the type. A walk
+/// refuses a node past the depth limit, so what was found for a type near the
+/// top is not an answer for the same type met too far down: it is used only
+/// where the walk it stands for would not have been refused, and the refusal
+/// is given where it would have been.
+///
+/// Nothing is kept until a walk has visited `LAYOUT_MEMO_AFTER` nodes: the
+/// layout of an ordinary type is a handful of nodes, asked for often, and
+/// does not pay for a map.
+#[derive(Default)]
+struct LayoutMemo {
+    visited: usize,
+    layouts: HashMap<usize, (Layout, usize)>,
+    empties: HashMap<usize, (bool, usize)>,
+}
+const LAYOUT_MEMO_AFTER: usize = 64;
+impl LayoutMemo {
+    fn on(&self) -> bool {
+        self.visited >= LAYOUT_MEMO_AFTER
+    }
+}
 fn layout_at(schema: &Schema, ty: &AnyType, n: usize) -> PsszResult<Layout> {
+    Ok(layout_in(schema, ty, n, &mut LayoutMemo::default())?.0)
+}
+/// The layout of the node, and how deep the walk went beneath it.
+fn layout_in(
+    schema: &Schema,
+    ty: &AnyType,
+    n: usize,
+    memo: &mut LayoutMemo,
+) -> PsszResult<(Layout, usize)> {
     depth(n)?;
     let ty = schema.wire(ty)?;
+    let key = ty as *const AnyType as usize;
+    if memo.on() {
+        if let Some(&(layout, height)) = memo.layouts.get(&key) {
+            depth(n + height)?;
+            return Ok((layout, height));
+        }
+    }
+    memo.visited += 1;
     let mut out = Layout {
         fixed: false,
         size: 0,
@@ -735,6 +780,7 @@ fn layout_at(schema: &Schema, ty: &AnyType, n: usize) -> PsszResult<Layout> {
         selector: false,
         omit: false,
     };
+    let mut height = 0;
     match &ty.value {
         AnyValue::Int(i) => {
             out.fixed = true;
@@ -748,10 +794,13 @@ fn layout_at(schema: &Schema, ty: &AnyType, n: usize) -> PsszResult<Layout> {
             out.optional = true;
             // Selector form iff the payload can encode to zero bytes; the
             // shared frame parser needs it to recognize a stored None.
-            out.selector = can_be_empty(schema, &o.r#type, n + 1)?;
+            let (selector, below) = can_be_empty_in(schema, &o.r#type, n + 1, memo)?;
+            out.selector = selector;
+            height = below + 1;
         }
         AnyValue::Array(a) => {
-            let element = layout_at(schema, &a.r#type, n + 1)?;
+            let (element, below) = layout_in(schema, &a.r#type, n + 1, memo)?;
+            height = below + 1;
             out.fixed = element.fixed;
             if out.fixed {
                 out.size = usize::try_from(a.len)
@@ -760,9 +809,9 @@ fn layout_at(schema: &Schema, ty: &AnyType, n: usize) -> PsszResult<Layout> {
                     .ok_or(failure("pssz dynamic: array size overflow"))?;
             }
         }
-        AnyValue::Struct(s) => return record_layout(schema, &s.members, true, n),
+        AnyValue::Struct(s) => (out, height) = record_layout_in(schema, &s.members, true, n, memo)?,
         AnyValue::Object(o) if dwnc(&o.attributes) => {
-            return record_layout(schema, &o.members, true, n)
+            (out, height) = record_layout_in(schema, &o.members, true, n, memo)?
         }
         AnyValue::Object(_)
         | AnyValue::Tuple(_)
@@ -787,7 +836,9 @@ fn layout_at(schema: &Schema, ty: &AnyType, n: usize) -> PsszResult<Layout> {
             }
         }
         AnyValue::Custom(c) if byte_adapter_id(&c.id) => {
-            return layout_at(schema, &c.r#type, n + 1)
+            let (inner, below) = layout_in(schema, &c.r#type, n + 1, memo)?;
+            out = inner;
+            height = below + 1;
         }
         // A list: variable size.
         AnyValue::Custom(c) if assoc_id(&c.id) => {
@@ -803,7 +854,10 @@ fn layout_at(schema: &Schema, ty: &AnyType, n: usize) -> PsszResult<Layout> {
         }
         AnyValue::Type(_) | AnyValue::Enum(_) => unreachable!("resolved to the wire type"),
     }
-    Ok(out)
+    if memo.on() {
+        memo.layouts.insert(key, (out, height));
+    }
+    Ok((out, height))
 }
 fn record_layout(
     schema: &Schema,
@@ -811,6 +865,15 @@ fn record_layout(
     stable: bool,
     n: usize,
 ) -> PsszResult<Layout> {
+    Ok(record_layout_in(schema, fields, stable, n, &mut LayoutMemo::default())?.0)
+}
+fn record_layout_in(
+    schema: &Schema,
+    fields: &[Member],
+    stable: bool,
+    n: usize,
+    memo: &mut LayoutMemo,
+) -> PsszResult<(Layout, usize)> {
     let mut out = Layout {
         fixed: stable,
         size: 0,
@@ -818,8 +881,10 @@ fn record_layout(
         selector: false,
         omit: false,
     };
+    let mut height = 0;
     for field in fields {
-        let inner = layout_at(schema, &field.r#type, n + 1)?;
+        let (inner, below) = layout_in(schema, &field.r#type, n + 1, memo)?;
+        height = height.max(below + 1);
         out.fixed &= inner.fixed;
         out.size = out
             .size
@@ -829,31 +894,57 @@ fn record_layout(
     if !out.fixed {
         out.size = 0;
     }
-    Ok(out)
+    Ok((out, height))
 }
 fn can_be_empty(schema: &Schema, ty: &AnyType, n: usize) -> PsszResult<bool> {
+    Ok(can_be_empty_in(schema, ty, n, &mut LayoutMemo::default())?.0)
+}
+fn can_be_empty_in(
+    schema: &Schema,
+    ty: &AnyType,
+    n: usize,
+    memo: &mut LayoutMemo,
+) -> PsszResult<(bool, usize)> {
     depth(n)?;
     let ty = schema.wire(ty)?;
-    Ok(match &ty.value {
+    let key = ty as *const AnyType as usize;
+    if memo.on() {
+        if let Some(&(empty, height)) = memo.empties.get(&key) {
+            depth(n + height)?;
+            return Ok((empty, height));
+        }
+    }
+    memo.visited += 1;
+    let mut height = 0;
+    let empty = match &ty.value {
         AnyValue::List(_) | AnyValue::BoundedList(_) | AnyValue::Nested(_) => true,
         AnyValue::Custom(c) if assoc_id(&c.id) => true,
-        AnyValue::Option(o) => !can_be_empty(schema, &o.r#type, n + 1)?,
+        AnyValue::Option(o) => {
+            let (inner, below) = can_be_empty_in(schema, &o.r#type, n + 1, memo)?;
+            height = below + 1;
+            !inner
+        }
         AnyValue::Array(a) => {
             a.len == 0 || {
-                let l = layout_at(schema, &a.r#type, n + 1)?;
+                let (l, below) = layout_in(schema, &a.r#type, n + 1, memo)?;
+                height = below + 1;
                 l.fixed && l.size == 0
             }
         }
         AnyValue::Struct(s) => {
-            let layout = record_layout(schema, &s.members, true, n)?;
+            let (layout, below) = record_layout_in(schema, &s.members, true, n, memo)?;
+            height = below;
             layout.fixed && layout.size == 0
         }
         AnyValue::Object(o) if dwnc(&o.attributes) => {
-            let layout = record_layout(schema, &o.members, true, n)?;
+            let (layout, below) = record_layout_in(schema, &o.members, true, n, memo)?;
+            height = below;
             layout.fixed && layout.size == 0
         }
         AnyValue::Custom(c) if byte_adapter_id(&c.id) => {
-            can_be_empty(schema, &c.r#type, n + 1)?
+            let (inner, below) = can_be_empty_in(schema, &c.r#type, n + 1, memo)?;
+            height = below + 1;
+            inner
         }
         AnyValue::Int(_)
         | AnyValue::Float(_)
@@ -869,7 +960,11 @@ fn can_be_empty(schema: &Schema, ty: &AnyType, n: usize) -> PsszResult<bool> {
             !list && count == 0
         }
         _ => return Err(failure("pssz dynamic: unsupported optional inner schema")),
-    })
+    };
+    if memo.on() {
+        memo.empties.insert(key, (empty, height));
+    }
+    Ok((empty, height))
 }
 fn byte_container(schema: &Schema, ty: &AnyType) -> PsszResult<(Option<usize>, bool)> {
     let (element, bound, exact) = match &schema.direct(ty)?.value {
@@ -940,6 +1035,18 @@ struct Codec<'a> {
     /// `schema`, the member count that bounds a plain list, and the cap in
     /// effect.
     widths: RefCell<HashMap<(usize, Option<u64>, Option<u64>), usize>>,
+    /// What `fixed_payload` and `bound_of` found for a resolved type, kept
+    /// for the life of the codec: a type referred to from many places is
+    /// walked once, not once per path (see `LayoutMemo`).
+    ///
+    /// The answer does not depend on the path the walk came by. A reference
+    /// is cut only when its type is already on the walk's path; every type
+    /// between is then on that cycle, descended (so has no cap that would
+    /// have answered for it, and is no empty sequence), and is unbounded,
+    /// or not a fixed payload, from wherever a walk enters it.
+    fixed_payloads: RefCell<HashMap<usize, bool>>,
+    /// (per `reserve_cap`; only for a node no member lengthBound reaches)
+    bounds: [RefCell<HashMap<usize, Bound>>; 2],
     /// The cap in effect at the value being read or written (automatic
     /// profile): the explicit maxDynamicData of the nearest enclosing record
     /// when it has one, none otherwise (the record has no cap, or the value
@@ -975,6 +1082,8 @@ impl<'a> Codec<'a> {
             schema,
             w: if F::AUTO { 0 } else { F::OFFSET_BYTES },
             widths: RefCell::new(HashMap::new()),
+            fixed_payloads: RefCell::new(HashMap::new()),
+            bounds: [RefCell::new(HashMap::new()), RefCell::new(HashMap::new())],
             active_cap: Cell::new(None),
             position_count: Cell::new(None),
             handlers: options.handlers.filter(|handlers| handlers.checks_values()),
@@ -989,6 +1098,8 @@ impl<'a> Codec<'a> {
             schema: self.schema,
             w: 0,
             widths: RefCell::new(HashMap::new()),
+            fixed_payloads: RefCell::new(HashMap::new()),
+            bounds: [RefCell::new(HashMap::new()), RefCell::new(HashMap::new())],
             active_cap: Cell::new(None),
             position_count: Cell::new(None),
             handlers: if handlers { self.handlers } else { None },
@@ -1080,12 +1191,18 @@ impl<'a> Codec<'a> {
     fn fixed_payload(&self, input: &AnyType, active: &mut Vec<usize>) -> PsszResult<bool> {
         let ty = self.schema.wire(input)?;
         let key = ty as *const AnyType as usize;
+        if let Some(known) = self.fixed_payloads.borrow().get(&key) {
+            return Ok(*known);
+        }
         if active.contains(&key) {
             return Ok(false);
         }
         active.push(key);
         let result = self.fixed_payload_of(ty, active);
         active.pop();
+        if let Ok(fixed) = result {
+            self.fixed_payloads.borrow_mut().insert(key, fixed);
+        }
         result
     }
     fn fixed_payload_of(&self, ty: &AnyType, active: &mut Vec<usize>) -> PsszResult<bool> {
@@ -1136,9 +1253,17 @@ impl<'a> Codec<'a> {
                 return Ok(usize::try_from(cap).ok());
             }
         }
+        // The bound of the type itself, when no member lengthBound reaches it.
+        let keep = annotation.is_none().then(|| &self.bounds[usize::from(reserve_cap)]);
+        if let Some(known) = keep.and_then(|kept| kept.borrow().get(&key).copied()) {
+            return Ok(known);
+        }
         active.push(key);
         let result = self.bound_inner(ty, annotation, active);
         active.pop();
+        if let (Some(kept), Ok(bound)) = (keep, &result) {
+            kept.borrow_mut().insert(key, *bound);
+        }
         result
     }
     /// N elements, each its reserved payload, and the offset table when
@@ -1840,6 +1965,8 @@ impl<'a> Codec<'a> {
                 schema: self.schema,
                 w: self.w,
                 widths: RefCell::new(HashMap::new()),
+            fixed_payloads: RefCell::new(HashMap::new()),
+            bounds: [RefCell::new(HashMap::new()), RefCell::new(HashMap::new())],
                 // The same position: the list is read at the same width.
                 active_cap: Cell::new(self.active_cap.get()),
                 position_count: Cell::new(None),
