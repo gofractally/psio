@@ -337,7 +337,19 @@ namespace psio::graphql::pql
          kind        k    = kind::null;
          bool        flag = false;
          std::string text{};  // a variable's name, a number's characters, a string, an enum value
-         std::vector<std::pair<std::string, value>> items{};  // list elements (no names), object members
+         // List elements (no names), object members. The element is a type
+         // of its own, defined below: a std::pair of a type that is not yet
+         // complete cannot be the element of a member vector under
+         // libstdc++ (Clang on Linux), though libc++ and GCC accept it.
+         struct entry;
+         std::vector<entry> items;
+      };
+      struct value::entry
+      {
+         std::string first{};
+         value       second{};
+         entry() = default;
+         entry(std::string name, value held) : first(std::move(name)), second(std::move(held)) {}
       };
 
       using variables_map = std::map<std::string, value, std::less<>>;
