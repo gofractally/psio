@@ -277,6 +277,13 @@ target_link_libraries(psio_bench_pql_views PRIVATE psio)
 target_compile_features(psio_bench_pql_views PRIVATE cxx_std_23)
 target_compile_options(psio_bench_pql_views PRIVATE -O2 -DNDEBUG)
 
+# A pql request with its argument values in the query against the same
+# query prepared once, its values in the request (docs/pql.md 3).
+add_executable(psio_bench_pql_params bench_pql_params.cpp)
+target_link_libraries(psio_bench_pql_params PRIVATE psio)
+target_compile_features(psio_bench_pql_params PRIVATE cxx_std_23)
+target_compile_options(psio_bench_pql_params PRIVATE -O2 -DNDEBUG)
+
 # Typed JSON / I-JSON text: decode per syntax layer (hand-written lexer,
 # simdjson on-demand) and encode, on five shapes. The header of the source
 # says how the "before" numbers are produced from the previous commit.
