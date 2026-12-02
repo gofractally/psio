@@ -152,14 +152,36 @@ inline bool operator==(const Variant &a, const Variant &b)
           (!a.payload ? !b.payload : b.payload && *a.payload == *b.payload);
 }
 
-// A fixed-count array of elements that take no bytes (an empty record, an
-// array of none) has nothing in the input behind its count: the bytes say
-// nothing about how many there are, the schema does. Such arrays nest and
-// sit beside each other, so the limit is on the whole decode, not on one
-// array: a decode that would produce more than this many zero-size elements
-// is refused. A schema from elsewhere could otherwise name 2^60 of them and
-// have a reader produce each.
-inline constexpr std::size_t zero_size_element_limit = std::size_t{1} << 20;
+// What a reader will do for a value. These are limits of the reader, not
+// rules of PSSZ: the bytes of a value that is refused under them are still
+// that value, and a reader given other limits reads them.
+//
+// zero_size_elements. A fixed-count array of elements that take no bytes (an
+// empty record, an array of none) has nothing in the input behind its count:
+// the bytes do not say how many there are, the schema does. A schema from
+// elsewhere can name 2^60 of them. Such arrays nest and sit beside each
+// other, so the limit is not on one array: it is how many zero-size elements
+// the whole read may produce, counted down as they are produced. One
+// read_limits given to several calls is one budget for all of them (a value
+// read in parts). `unlimited` turns it off: for a reader whose schemas are
+// its own, or one that runs under a time limit of its host, as a wasm
+// service does.
+struct read_limits
+{
+   static constexpr std::size_t unlimited = static_cast<std::size_t>(-1);
+   static constexpr std::size_t default_zero_size_elements = std::size_t{1} << 20;
+   std::size_t zero_size_elements = default_zero_size_elements;
+
+   static constexpr read_limits none() { return read_limits{unlimited}; }
+};
+// The message of a value refused under read_limits, and whether a status is
+// that refusal: the bytes were not found malformed, the read was not done.
+inline constexpr std::string_view read_limit_message =
+    "pssz IR: the value has more zero-size elements than the reader's limit";
+inline bool refused_by_read_limits(const codec_status &status)
+{
+   return !status.ok() && status.error().what == read_limit_message;
+}
 
 namespace detail
 {
@@ -2127,10 +2149,13 @@ template <std::size_t W> class Codec
          // never count through more of them than the decode is allowed.
          if (!info.size)
          {
-            std::size_t &used = zero_size_shared ? *zero_size_shared : zero_size_elements;
-            if (used > zero_size_element_limit || count > zero_size_element_limit - used)
-               return fail("pssz IR: zero-size element count exceeds the implementation limit");
-            used += count;
+            std::size_t &left = (limits ? *limits : own_limits).zero_size_elements;
+            if (left != read_limits::unlimited)
+            {
+               if (count > left)
+                  return fail(read_limit_message.data());
+               left -= count;
+            }
          }
          out.reserve(info.size ? count : 0);
          for (std::size_t i = 0; i < count; ++i)
@@ -2168,11 +2193,10 @@ template <std::size_t W> class Codec
  public:
    bool has_unknown = false;
    bool allow_unknown = false;
-   // How many elements that take no bytes this decode has produced (see
-   // zero_size_element_limit). A caller that reads one value in several
-   // decodes gives them one count to share.
-   std::size_t zero_size_elements = 0;
-   std::size_t *zero_size_shared = nullptr;
+   // What this decode may still do (read_limits): the caller's, which it may
+   // share between the decodes of one value, or the defaults.
+   read_limits own_limits{};
+   read_limits *limits = nullptr;
    // nested_bytes::opaque: a Nested node is read and written as Bytes.
    bool opaque_nested = false;
    // The registry of custom handlers, or null: structure only.
@@ -2975,11 +2999,11 @@ decode_compatible(const schema_types::Schema &schema, const schema_types::AnyTyp
                   std::span<const char> bytes, Value &output, bool &has_unknown,
                   const CustomHandlers *custom = nullptr,
                   nested_bytes nested = nested_bytes::typed,
-                  std::size_t *zero_size_used = nullptr)
+                  read_limits *limits = nullptr)
 {
    detail::Codec<W> codec(schema, custom, nested);
    codec.allow_unknown = true;
-   codec.zero_size_shared = zero_size_used;
+   codec.limits = limits;
    Value value;
    auto status = codec.metadata(root);
    if (!status.ok())
@@ -3037,10 +3061,9 @@ template <std::size_t W>
                                               bool &has_unknown,
                                               const CustomHandlers *custom = nullptr,
                                               nested_bytes nested = nested_bytes::typed,
-                                              std::size_t *zero_size_used = nullptr)
+                                              read_limits *limits = nullptr)
 {
-   return decode_compatible<0>(schema, root, bytes, output, has_unknown, custom, nested,
-                               zero_size_used);
+   return decode_compatible<0>(schema, root, bytes, output, has_unknown, custom, nested, limits);
 }
 // Checks `bytes` against the schema without keeping the value: structure,
 // and with a registry the invariants of its custom types.

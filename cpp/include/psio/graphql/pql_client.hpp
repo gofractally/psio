@@ -102,6 +102,12 @@ namespace psio::graphql::pql
       // Every 64-bit integer a JSON number (psio::json) instead of the
       // I-JSON rule (a string beyond 2^53 - 1).
       bool plain = false;
+      // What reading one answer may do (pssz_ir::read_limits). An answer and
+      // the schema it is read with come from a service the caller does not
+      // control, so the defaults are on; `read_limits::none()` for a service
+      // that is the caller's own. An answer refused under them is an error
+      // whose text is pssz_ir::read_limit_message.
+      ::psio::pssz_ir::read_limits limits{};
    };
 
    namespace client_detail
@@ -1782,13 +1788,16 @@ namespace psio::graphql::pql
                reader = std::make_shared<const cd::answer_reader>(schema.ir, query.response, options.handlers);
                query.reader.set(reader);
             }
-            if (!reader->transcoder.transcode(!options.plain, data, out).ok())
+            ::psio::pssz_ir::read_limits limits = options.limits;
+            if (!reader->transcoder.transcode(!options.plain, data, out, nullptr, &limits).ok())
             {
+               // Read again from the start, under the same limits.
+               limits = options.limits;
                const auto status =
                   options.plain ? ::psio::pssz_ir::pssz_to_json(schema.ir, query.response, ::psio::json{}, data,
-                                                                out, nullptr, options.handlers)
+                                                                out, nullptr, options.handlers, nullptr, &limits)
                                 : ::psio::pssz_ir::pssz_to_json(schema.ir, query.response, ::psio::ijson{}, data,
-                                                                out, nullptr, options.handlers);
+                                                                out, nullptr, options.handlers, nullptr, &limits);
                if (!status.ok())
                   return std::unexpected(std::string{status.error().what});
             }
@@ -2876,9 +2885,9 @@ namespace psio::graphql::pql
          std::span<const char>                  heap_;
          const std::vector<std::string>&        keys_;
          const ::psio::pssz_ir::CustomHandlers* handlers_;
-         // Zero-size elements the argument values have produced so far: one
-         // count for the query (pssz_ir::zero_size_element_limit).
-         std::size_t                            zero_size_ = 0;
+         // What reading the argument values may do between them: one budget
+         // for the query (pssz_ir::read_limits, the defaults).
+         ::psio::pssz_ir::read_limits           limits_{};
 
          bool fail(std::string why)
          {
@@ -3060,7 +3069,7 @@ namespace psio::graphql::pql
             bool        has_unknown = false;
             const auto  status =
                ::psio::pssz_ir::pssz_to_json(schema_.ir, type, ::psio::ijson{}, bytes, json, &has_unknown, handlers_,
-                                             nullptr, &zero_size_);
+                                             nullptr, &limits_);
             if (!status.ok())
                return fail("an argument value that is not valid: " + std::string{status.error().what});
             if (has_unknown)

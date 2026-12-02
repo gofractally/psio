@@ -1089,3 +1089,51 @@ TEST_CASE("pql client: a count with no bytes behind it is not counted through",
       exercise(*schema, cases, how, rng, t);
    }
 }
+
+// The limit is the reader's, not the format's: with it off the same bytes are
+// read, with it lower they are refused, and the refusal says which it is.
+TEST_CASE("pql client: the zero-size element limit is the reader's to set", "[graphql][pql][client][robust][hostile]")
+{
+   namespace ir = psio::pssz_ir;
+   psio::Schema      schema;
+   const AnyType     type = st::Array{AnyType{st::Array{AnyType{st::Struct{}}, 1000}}, 3000};  // 3,000,000 elements
+   const std::vector<char> nothing;
+   std::string       text;
+
+   // The defaults refuse it, as a refusal and not as malformed bytes.
+   auto status = ir::pssz_to_json(schema, type, psio::json{}, nothing, text);
+   REQUIRE(!status.ok());
+   CHECK(ir::refused_by_read_limits(status));
+
+   // A reader that says so reads it.
+   ir::read_limits none = ir::read_limits::none();
+   text.clear();
+   status = ir::pssz_to_json(schema, type, psio::json{}, nothing, text, nullptr, nullptr, nullptr, &none);
+   REQUIRE(status.ok());
+   CHECK(text.size() > 9'000'000);
+   CHECK(none.zero_size_elements == ir::read_limits::unlimited);
+
+   // One budget across calls: 3,003,000 are asked for (the 3,000 outer
+   // elements are zero-size too), twice.
+   ir::read_limits budget{5'000'000};
+   text.clear();
+   REQUIRE(ir::pssz_to_json(schema, type, psio::json{}, nothing, text, nullptr, nullptr, nullptr, &budget).ok());
+   CHECK(budget.zero_size_elements == 5'000'000 - 3'003'000);
+   text.clear();
+   status = ir::pssz_to_json(schema, type, psio::json{}, nothing, text, nullptr, nullptr, nullptr, &budget);
+   CHECK(ir::refused_by_read_limits(status));
+
+   // Bytes that are wrong are not a refusal under the limits.
+   const std::vector<char> one{0};
+   status = ir::pssz_to_json(schema, type, psio::json{}, one, text);
+   REQUIRE(!status.ok());
+   CHECK(!ir::refused_by_read_limits(status));
+
+   // Through the transcoder and through read_answer's options.
+   const ir::JsonTranscoder reader(schema, type, nullptr);
+   text.clear();
+   CHECK(ir::refused_by_read_limits(reader.transcode(true, nothing, text)));
+   none = ir::read_limits::none();
+   text.clear();
+   CHECK(reader.transcode(true, nothing, text, nullptr, &none).ok());
+}
