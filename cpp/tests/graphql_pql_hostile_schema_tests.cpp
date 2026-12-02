@@ -466,13 +466,14 @@ namespace
    // is an answer the hostile response type accepts, which is what gets a
    // reader past its first check.
    namespace ir = psio::pssz_ir;
-   ir::Value guess(const psio::Schema& schema, const AnyType& type, rng_t& rng, int depth)
+   ir::Value guess(const psio::Schema& schema, const AnyType& type, rng_t& rng, int depth, std::size_t& nodes)
    {
-      if (depth > 12)
+      // The value is this test's, not the codec's: keep it small.
+      if (depth > 12 || ++nodes > 4000)
          return ir::Value::none();
       const auto child = [&](const st::Box<AnyType>& box) -> ir::Value
       {
-         return box.get() ? guess(schema, *box, rng, depth + 1) : ir::Value::none();
+         return box.get() ? guess(schema, *box, rng, depth + 1, nodes) : ir::Value::none();
       };
       const auto record = [&](const std::vector<st::Member>& members) -> ir::Value
       {
@@ -548,7 +549,7 @@ namespace
             else if constexpr (std::is_same_v<T, st::Type>)
             {
                const AnyType* named = schema.get(t.type);
-               return named ? guess(schema, *named, rng, depth + 1) : ir::Value::none();
+               return named ? guess(schema, *named, rng, depth + 1, nodes) : ir::Value::none();
             }
             else if constexpr (std::is_same_v<T, st::Enum>)
                return t.members.empty() ? ir::Value{ir::Unsigned{0}}
@@ -683,8 +684,9 @@ namespace
          {
             std::vector<char> data;
             {
-               clock_guard g{"encoding a value of the response type", how};
-               const ir::Value value = guess(schema.ir, query->response, rng, 0);
+               std::size_t     nodes = 0;
+               const ir::Value value = guess(schema.ir, query->response, rng, 0, nodes);
+               clock_guard     g{"encoding a value of the response type", how};
                if (!ir::encode<0>(schema.ir, query->response, value, data).ok() || data.empty() ||
                    data.size() > 0xFFFFFF)
                   continue;
@@ -1011,5 +1013,79 @@ TEST_CASE("pql client: a type that is small to write and large to expand costs w
       tally t;
       exercise(*schema, cases, how, rng, t);
       CHECK(t.read > 0);
+   }
+}
+
+// A fixed count the schema declares, of elements that take no bytes: nothing
+// in the answer stands behind the count, so nothing may be done once per
+// element.
+TEST_CASE("pql client: a count with no bytes behind it is not counted through",
+          "[graphql][pql][client][robust][hostile]")
+{
+   auto start = pql::read_schema(read(conformance("schema.bin")));
+   REQUIRE(start.has_value());
+   const std::vector<recorded> cases = json_cases(conformance("cases.json"));
+   const std::uint64_t         many  = std::uint64_t{1} << 40;
+   const auto                  shape = [&](int which) -> AnyType
+   {
+      switch (which)
+      {
+         case 0: return st::Array{AnyType{st::Tuple{}}, many};
+         case 1: return st::Array{AnyType{st::Struct{}}, many};
+         case 2: return st::Array{AnyType{st::Array{AnyType{st::Int{8, false}}, 0}}, many};
+         case 3: return st::Array{AnyType{st::Type{"Z"}}, many};
+         case 4: return st::Array{AnyType{st::Array{AnyType{st::Tuple{}}, many}}, many};
+         case 5: return st::Tuple{{AnyType{st::Array{AnyType{st::Tuple{}}, many}}, AnyType{st::Int{8, false}}}};
+         case 6: return st::List{AnyType{st::Tuple{}}};
+         case 7: return st::BoundedList{AnyType{st::Struct{}}, many};
+         case 8: return st::Option{AnyType{st::Array{AnyType{st::Tuple{}}, many}}};
+         case 9: return st::Array{AnyType{st::Custom{AnyType{st::Tuple{}}, "no-such-handler"}}, many};
+         case 10: return st::Array{AnyType{st::Nested{AnyType{st::Tuple{}}}}, std::uint64_t{1} << 20};
+         // Each count within a limit of 2^20 for one array; the product is not.
+         case 11: return st::Array{AnyType{st::Array{AnyType{st::Struct{}}, std::uint64_t{1} << 20}}, std::uint64_t{1} << 20};
+         case 12:
+            return st::Array{
+               AnyType{st::Array{AnyType{st::Array{AnyType{st::Array{AnyType{st::Struct{}}, 1024}}, 1024}}, 1024}}, 1024};
+         default:
+         {
+            // Many arrays of 2^20 beside each other.
+            st::Tuple t;
+            for (int i = 0; i < 250; ++i)
+               t.members.emplace_back(AnyType{st::Array{AnyType{st::Struct{}}, std::uint64_t{1} << 20}});
+            return t;
+         }
+      }
+   };
+   for (int which = 0; which <= 13; ++which)
+   {
+      pql::published_schema hostile = *start;
+      hostile.ir.types.push_back(st::Member{"Z", AnyType{st::Tuple{}}, {}});
+      hostile.string = shape(which);
+      for (auto& object : hostile.objects)
+         for (auto& slot : object.slots)
+            if (slot)
+            {
+               if (auto* leaf = std::get_if<pql::leaf_type>(&slot->type.value))
+                  leaf->wire = shape(which);
+               for (auto& a : slot->args)
+                  a.type = shape(which);
+            }
+      const std::vector<char> bytes = psio::to_pssz(hostile);
+      if (const char* dump = std::getenv("PSIO_PQL_HOSTILE_DUMP"))
+      {
+         std::ofstream out(std::string{dump} + "/count-" + std::to_string(which) + ".bin", std::ios::binary);
+         out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      }
+      const std::string how = "a count with no bytes behind it, shape " + std::to_string(which);
+      if (std::getenv("PSIO_PQL_HOSTILE_TRACE"))
+         std::cerr << how << std::endl;
+      if (std::getenv("PSIO_PQL_HOSTILE_DUMP_ONLY"))
+         continue;
+      auto schema = pql::read_schema(bytes);
+      if (!schema)
+         continue;
+      rng_t rng(static_cast<std::uint32_t>(which));
+      tally t;
+      exercise(*schema, cases, how, rng, t);
    }
 }
