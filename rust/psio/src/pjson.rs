@@ -387,16 +387,39 @@ pub fn canonicalize(bytes: &[u8]) -> PjsonResult<Vec<u8>> {
 /// the call stack. Decoding applies the same bound before recursion.
 pub const K_MAX_VALIDATION_DEPTH: usize = 64;
 
-/// Top-level validate entry point — walks the buffer once, asserting
-/// every internal invariant while parsing values, and
-/// rejecting any buffer whose container nesting exceeds
-/// `K_MAX_VALIDATION_DEPTH`.
+/// Top-level validate entry point — walks the buffer once, in place,
+/// asserting every internal invariant and rejecting any buffer whose
+/// container nesting exceeds `K_MAX_VALIDATION_DEPTH`.
 ///
 /// `psio::pjson` is one encoding per value of a given type (the canonical
 /// form, `pjson_canonical`; docs/pjson-spec.md §15): a well-formed frame
 /// that is not the canonical encoding of its value in the types it is
 /// written in is refused here and accepted by [`lazy::validate`].
+///
+/// Nothing is written and nothing is allocated: the check is
+/// [`pjson_check::check`](crate::pjson_check::check), which decides what
+/// re-encoding the frame and comparing would, without the encoder. (The
+/// re-encoding is [`canonicalize`]'s business, for a caller that wants the
+/// canonical bytes.) The four errors it has say which kind of refusal it
+/// was; a frame that is refused for two reasons reports the first one met.
 pub fn validate(bytes: &[u8]) -> PjsonResult<()> {
+    use crate::pjson_check::Fault;
+    crate::pjson_check::check(bytes).map_err(|fault| {
+        PjsonError(match fault {
+            Fault::Malformed => "pjson: not a well-formed frame",
+            Fault::NotCanonical => "pjson: a well-formed frame that is not the canonical encoding of its value",
+            Fault::TooDeep => "pjson: max validation depth exceeded",
+            Fault::NotText => "pjson: a string or a member name is not UTF-8: it has no canonical form",
+        })
+    })
+}
+
+/// What [`validate`] decides, the long way: the frame is well formed, and
+/// writing it again in its canonical form gives the same bytes. It
+/// allocates and links the encoder; it is kept as the definition
+/// `validate` is tested against.
+#[doc(hidden)]
+pub fn validate_by_reencoding(bytes: &[u8]) -> PjsonResult<()> {
     lazy::validate(bytes)?;
     if crate::pjson_canonical::normalized_of_valid(bytes, true)? != bytes {
         return Err(PjsonError("pjson: a well-formed frame that is not the canonical encoding of its value"));

@@ -1880,6 +1880,27 @@ needs, a decimal with a trailing zero, a string in `escape_form`, a generic
 array of integers, an empty typed array, the notation hint. `psio::pjson`
 refuses them; `psio::pjson_lazy` accepts any well-formed frame.
 
+"The one encoding" also fixes the layout, which the table leaves unsaid: the
+elements of an array, the entries of an object, and the records, fields and
+names of a row array are contiguous from offset 0 in the order of their
+tables; a decimal's mantissa and scale, a long key's length (§5.4) and a row
+array's name count take the fewest bytes; an empty array or object holds no
+bytes that nothing addresses.
+
+**The check need not write.** The definition is "writing the frame again in
+its canonical form gives the same bytes", and a validator may decide that
+without the encoder: every row above, and the layout, is a property of the
+bytes. The rule of §15.2 for a generic array of numbers is the one that
+needs arithmetic — whether binary64 carries a decimal asks for the float
+nearest it and that float's shortest digits — and that takes an integer of
+about 1200 bits, no table. Rust's `psio::pjson::validate` is such a check
+(`psio::pjson_check`: one pass in place, no allocation, no encoder, no
+formatting; in a wasm32 build about a hundred bytes of stack per level of
+nesting and a kilobyte while a float is converted); the
+re-encoding (`validate_by_reencoding`) is kept as the definition it is
+tested against, and `canonicalize` is for a caller that wants the canonical
+bytes.
+
 The untyped view and the JSON emitter read any well-formed frame. A typed
 view's access by member index needs the canonical shape of its type and
 looks members up by name otherwise.
