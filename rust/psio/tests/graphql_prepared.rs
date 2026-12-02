@@ -1222,3 +1222,56 @@ fn timings() {
         println!("{:<34} | {a:>10.1} {b:>10.1} {:>7.3} |", "  with a cost limit", b / a);
     }
 }
+
+// ── A client that keeps what it compiles ────────────────────────────────────
+
+/// `Client::preparing`: a text is compiled once, and each call sends the
+/// kept query and that call's values. The responses are those of a client
+/// that compiles each call.
+#[test]
+fn a_preparing_client_compiles_a_text_once() {
+    use psio::graphql::service::{published_schema, Client, Post};
+    let (schema_bytes, _) = {
+        let schema = schema();
+        (schema.to_bytes().unwrap(), 0)
+    };
+    let _ = published_schema::<Root>;
+    let sent: RefCell<Vec<Vec<u8>>> = RefCell::new(Vec::new());
+    let post = |what: Post<'_>| -> Result<Vec<u8>, String> {
+        Ok(match what {
+            Post::Schema => schema_bytes.clone(),
+            Post::Query(body) => {
+                sent.borrow_mut().push(body.to_vec());
+                ask(body, &Limits::default())
+            }
+        })
+    };
+    let mut each_call = Client::new();
+    let mut preparing = Client::new().preparing();
+    let mut calls = 0;
+    for case in CASES.iter().filter(|c| !c.calls.is_empty() && c.bound == "{}") {
+        for (call, cost) in case.calls.iter().filter(|(_, cost)| *cost == 0) {
+            let values = variables(call);
+            let expected = each_call.graphql(case.text, &values, None, post).unwrap();
+            let inline = sent.borrow_mut().pop();
+            let got = preparing.graphql(case.text, &values, None, post).unwrap();
+            assert_eq!(got, expected, "{} {call}", case.name);
+            // Sent with its values after it, when it has parameters and
+            // the values are ones a request can carry.
+            if let (Some(inline), Some(prepared)) = (inline, sent.borrow_mut().pop()) {
+                let parameters = prepared[8 + 3];
+                assert_eq!(parameters != 0, inline != prepared, "{} {call}", case.name);
+            }
+            let _ = cost;
+            calls += 1;
+        }
+    }
+    assert!(calls > 40, "{calls} calls");
+    // One kept query per text that prepares, however many calls.
+    assert_eq!(preparing.prepared_count(), 12);
+    // A text that cannot be prepared is compiled per call, as before.
+    let text = "query($more: Boolean!) { item(id: 1) { id name @include(if: $more) } }";
+    assert_eq!(preparing.graphql(text, &variables(r#"{"more": true}"#), None, post).unwrap(), r#"{"data":{"item":{"id":1,"name":"item 1"}}}"#);
+    assert_eq!(preparing.graphql(text, &variables(r#"{"more": false}"#), None, post).unwrap(), r#"{"data":{"item":{"id":1}}}"#);
+    assert_eq!(preparing.prepared_count(), 12);
+}

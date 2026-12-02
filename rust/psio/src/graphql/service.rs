@@ -114,10 +114,17 @@ pub enum Post<'a> {
 /// it, and reads the answer. When the service says the query was compiled
 /// for other field definitions (it was upgraded), the schema is fetched
 /// again and the query compiled again, once.
+///
+/// [`Client::preparing`] keeps each query it compiles: a text is compiled
+/// once per schema, its variables as parameters, and every later call sends
+/// the kept query and the values.
 #[derive(Default)]
 pub struct Client {
     published: Option<Published>,
     plain: bool,
+    /// The queries prepared against `published`, by their text; `None`:
+    /// queries are compiled per call, their variables' values in them.
+    prepared: Option<std::collections::HashMap<String, Query>>,
 }
 
 /// What [`Client::try_graphql`] has for a query.
@@ -137,7 +144,52 @@ impl Client {
     /// A client that writes every 64-bit integer as a JSON number, as
     /// async-graphql does (`Query::plain_reader`).
     pub fn plain_json() -> Self {
-        Self { published: None, plain: true }
+        Self { published: None, plain: true, prepared: None }
+    }
+
+    /// This client, preparing its queries: a text with variables is
+    /// compiled once ([`Query::prepare`]) and kept; each call sends it with
+    /// that call's values. A text that cannot be prepared (a variable
+    /// inside a list, or one a directive tests) is compiled per call as
+    /// before. The service must know parameters: one from before them
+    /// refuses such a request as not a pql query.
+    pub fn preparing(mut self) -> Self {
+        self.prepared = Some(std::collections::HashMap::new());
+        self
+    }
+
+    /// How many prepared queries are kept.
+    pub fn prepared_count(&self) -> usize {
+        self.prepared.as_ref().map_or(0, std::collections::HashMap::len)
+    }
+
+    /// The request for `text` with `variables`, and the query to read the
+    /// answer with: from the kept prepared query when there is one, else
+    /// compiled now.
+    fn compile(
+        &mut self,
+        text: &str,
+        variables: &Variables,
+        handlers: Option<&CustomHandlers>,
+    ) -> Result<(Vec<u8>, Query), super::compile::CompileError> {
+        let schema = &self.published.as_ref().expect("fetched by the caller").schema;
+        if let Some(kept) = self.prepared.as_mut() {
+            if !kept.contains_key(text) {
+                if let Ok(query) = Query::prepare(schema, text, None, &Variables::new(), handlers) {
+                    kept.insert(text.to_string(), query);
+                }
+            }
+            if let Some(query) = kept.get(text) {
+                // Values the prepared query cannot take (a null it has no
+                // place for, a value of another type) are the compiler's
+                // to explain: fall through to it.
+                if let Ok(body) = query.request(schema, variables, handlers) {
+                    return Ok((body, query.clone()));
+                }
+            }
+        }
+        let query = Query::new(schema, text, None, variables, handlers)?;
+        Ok((request(&query), query))
     }
 
     /// The schema in use, if one was fetched.
@@ -185,8 +237,8 @@ impl Client {
             if super::introspection::is_introspection(text) {
                 return Ok(Outcome::Answer(super::introspection::introspect(&published.schema, text, variables)));
             }
-            let query = match Query::new(&published.schema, text, None, variables, handlers) {
-                Ok(query) => query,
+            let (body, query) = match self.compile(text, variables, handlers) {
+                Ok(compiled) => compiled,
                 // A query that does not compile against a stale schema may
                 // compile against the current one: ask before refusing it.
                 Err(error) if attempt == 0 && !self.is_current(&mut post)? => {
@@ -195,7 +247,8 @@ impl Client {
                 }
                 Err(error) => return Ok(Outcome::NotCompiled(error.to_string())),
             };
-            let answer = post(Post::Query(&request(&query)))?;
+            let published = self.published.as_ref().expect("fetched above");
+            let answer = post(Post::Query(&body))?;
             if answer == [OTHER_SCHEMA] {
                 // The service was upgraded since the schema was fetched: get
                 // the new one and compile again. If it publishes the schema
@@ -225,6 +278,12 @@ impl Client {
         let fresh = Published::from_bytes(&bytes)
             .map_err(|e| E::from(format!("the service's schema cannot be read: {e}")))?;
         let current = self.published.as_ref().is_some_and(|held| held.hash == fresh.hash);
+        if !current {
+            // What was prepared was prepared for the schema that is gone.
+            if let Some(kept) = self.prepared.as_mut() {
+                kept.clear();
+            }
+        }
         self.published = Some(fresh);
         Ok(current)
     }
