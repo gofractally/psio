@@ -1,0 +1,56 @@
+# pql against GraphQL text: one service, the same data and the same queries
+# answered both ways, timed natively and inside WebAssembly, and the size of
+# the service as a .wasm with each engine. See README.md.
+#
+# Not a member of the workspace: it is also built for wasm32-wasip1 and
+# wasm32-unknown-unknown, with its own profiles.
+[package]
+name = "pql-vs-graphql-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "bench"
+required-features = ["pql", "text", "agql"]
+
+[[bin]]
+name = "write_schema"
+required-features = ["pql"]
+
+[dependencies]
+psio = { path = "../psio" }
+psio-pql-macros = { path = "../psio-pql-macros" }
+# The GraphQL text engine psibase's Rust query services are written for.
+async-graphql = { version = "=7.0.17", default-features = false, optional = true }
+serde_json = { version = "1.0.135", optional = true }
+
+[features]
+default = []
+# The service answers pql: psio::graphql::service::answer.
+pql = []
+# The service answers GraphQL text through psio: the text is compiled to pql
+# in the service, executed, and the PSSZ answer written as JSON
+# (psio::graphql::run). This path contains the pql executor.
+text = ["pql"]
+# The service answers GraphQL text through async-graphql and writes JSON
+# with serde_json.
+agql = ["dep:async-graphql", "dep:serde_json"]
+
+# Timing builds (native, wasm32-wasip1) and the "speed" size builds.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# The size builds: the flags of psio-pql-macros/examples/wasm-client.
+[profile.size]
+inherits = "release"
+opt-level = "z"
+strip = true
