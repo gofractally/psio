@@ -1619,6 +1619,9 @@ psio_nested_compile_fail(other_format NESTED_FAIL_OTHER_FORMAT "psio::ssz: .*uns
 # sets"): every core format, typed and schema-driven, the canonical order and
 # its checks, hostile input.
 psio_add_test(psio_assoc_tests assoc_tests.cpp)
+# Lookup by key on the views of pssz maps and sets, over the hex frames the
+# Rust test of the same lookups asserts (rust/psio/tests/pssz_assoc_lookup.rs).
+psio_add_test(psio_pssz_assoc_lookup_tests pssz_assoc_lookup_tests.cpp)
 # The multi containers, and a map / set whose key type has no key encoding
 # (or only an adapter's), must fail with a clear message.
 function(psio_assoc_compile_fail NAME DEFINE MESSAGE)
