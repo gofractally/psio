@@ -236,7 +236,7 @@ pub use pssz::{
     validate_pssz,
     Pssz, PsszBuffer, SharedPssz,
 };
-pub use pssz_view::{PsszMapEntry, PsszMutMapEntry, PsszMutView, PsszView};
+pub use pssz_view::{PsszKeyProbe, PsszMapEntry, PsszMutMapEntry, PsszMutView, PsszView};
 #[cfg(feature = "ssz")]
 pub use ssz::{
     from_ssz, from_ssz_trusted, ssz_size, to_ssz, to_ssz_into, validate_ssz, SharedSsz, Ssz,
