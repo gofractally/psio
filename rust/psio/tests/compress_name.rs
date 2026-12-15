@@ -33,6 +33,9 @@ fn every_name_has_the_number_cpp_gives_it() {
         // A number is a name's only if it decodes to the name.
         if method != 0 {
             assert_eq!(method_to_number(&number_to_method(method)), method, "{name:?}");
+            if !is_hash_name(method) {
+                assert_eq!(number_to_method(method), name.to_ascii_lowercase());
+            }
         }
         if id != 0 {
             assert_eq!(number_to_name(id), name);
@@ -62,59 +65,51 @@ fn every_number_has_the_text_cpp_gives_it() {
     }
 }
 
-/// The vectors psibase pins for its `MethodNumber`
-/// (`rust/psibase/src/method_number.rs`).
+/// The method grammar, hash tag and SeaHash vectors are independent
+/// of the learned frequencies. C++ pins the arithmetic IDs in the fixture.
 #[test]
-fn the_method_numbers_psibase_pins() {
-    for (name, number) in [
-        ("", 0u64),
-        ("?", 0),
-        ("what?", 0),
-        ("?what", 0),
-        ("eaorintsl?", 0),
-        ("????", 0),
-        ("a", 32783),
-        ("b", 196),
-        ("c", 32884),
-        ("abc123", 691485674271),
-        ("spiderman", 311625498215),
-        ("brucewayne", 56488722015273161),
-        ("anthonystark", 50913722085663764),
-        ("natasharomanoff", 6905860632893337981),
-        ("abcdefghijklmnopqrstuvwxyz", 2393445670689189432),
-        ("#hneunophpilcroch", 13346021867974402139),
-        ("#niiutpmlecuamehe", 796603392265069093),
-        // Case is ignored.
-        ("A", 32783),
-    ] {
-        assert_eq!(method_to_number(name), number, "{name:?}");
+fn method_spellings_preserve_every_symbol_except_ascii_case() {
+    assert_eq!(method_to_number(""), 0);
+    for name in ["?", "what?", "hello ", "a-b", "a\n", "a\0b", "é", "K"] {
+        assert_eq!(method_to_number(name), 0, "{name:?}");
     }
-    for (number, name) in [
-        (0u64, ""),
-        (32783, "a"),
-        (196, "b"),
-        (32884, "c"),
-        (311625498215, "spiderman"),
-        (50913722085663764, "anthonystark"),
-        (6905860632893337981, "#psaoryoiluhlrpyn"),
-    ] {
-        assert_eq!(number_to_method(number), name, "{number}");
+    for name in ["closeP2P", "List_V2", "3DS", "pay_99", "_0", "123", "_"] {
+        let id = method_to_number(name);
+        assert_ne!(id, 0);
+        assert!(!is_hash_name(id));
+        assert_eq!(number_to_method(id), name.to_ascii_lowercase());
+        assert_eq!(id, method_to_number(&name.to_ascii_uppercase()));
     }
-    assert!(is_hash_name(6905860632893337981));
-    assert!(!is_hash_name(311625498215));
-    // A hash round-trips through its text.
-    assert_eq!(method_to_number("#psaoryoiluhlrpyn"), 6905860632893337981);
-    // Any other text that starts with '#' is not a method name: a wrong
-    // length, a character that is not one of the sixteen letters, sixteen
-    // letters that spell a number without the hash bit.
-    assert_eq!(method_to_number("#"), 0);
-    assert_eq!(method_to_number("#short"), 0);
-    assert_eq!(method_to_number("#psaoryoiluhlrpyz"), 0);
-    assert_eq!(method_to_number("#eeeeeeeeeeeeeeee"), 0);
-    // A code that would be cut off at 64 bits takes the hash form
-    // (conformance/README.md "Name coders").
-    assert_eq!(method_to_number("getSymbolType"), 0xd55d_f307_0b87_58eb);
-    assert_eq!(number_to_method(0xd55d_f307_0b87_58eb), "#hmlnslheseoypnnp");
+    assert_ne!(method_to_number("closeP2P"), method_to_number("closepip"));
+    assert_ne!(method_to_number("a_b"), method_to_number("aqb"));
+    // Null and noncanonical readable IDs must not coerce to a name.
+    assert_eq!(number_to_method(0), "");
+    assert_eq!(number_to_method(1), "");
+    assert_eq!(number_to_method(method_to_number("a") | 1), "");
+}
+
+#[test]
+fn tagged_methods_are_bounded_and_round_trip() {
+    let text = "7Xy2_Qq9abcDef00".repeat(16);
+    assert_eq!(text.len(), 256);
+    let id = 0xae70_f2b8_c085_9888;
+    assert_eq!(method_to_number(&text), id);
+    assert_eq!(method_to_number(&text.to_ascii_lowercase()), id);
+    assert!(is_hash_name(id));
+    assert_eq!(number_to_method(id), "#ae70f2b8c0859888");
+    assert_eq!(method_to_number(&format!("{text}a")), 0);
+    // Invalid bytes after the arithmetic payload would already be full.
+    assert_eq!(method_to_number(&format!("{}!", &text[..255])), 0);
+    for number in [1 << 63, id, u64::MAX] {
+        assert_eq!(method_to_number(&number_to_method(number)), number);
+    }
+    for invalid in [
+        "#", "#short", "#0000000000000000", "#7fffffffffffffff",
+        "#800000000000000", "#80000000000000000", "#800000000000000g",
+        "#A000000000000000", "#a00000000000000F", "#ae70f2b8c0859888\n",
+    ] {
+        assert_eq!(method_to_number(invalid), 0, "{invalid:?}");
+    }
 }
 
 #[test]
@@ -141,10 +136,14 @@ fn the_encoders_are_const_and_never_panic() {
             .collect();
         let text = String::from_utf8_lossy(&bytes);
         let method = method_to_number(&text);
-        number_to_method(method);
+        let canonical = number_to_method(method);
+        assert_eq!(method_to_number(&canonical), method);
         number_to_name(name_to_number(&text));
         let number = next();
-        number_to_method(number);
+        let decoded = number_to_method(number);
+        if !decoded.is_empty() {
+            assert_eq!(method_to_number(&decoded), number);
+        }
         number_to_name(number);
     }
 }

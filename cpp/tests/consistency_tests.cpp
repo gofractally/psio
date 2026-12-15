@@ -199,31 +199,26 @@ TEST_CASE("method_to_number: compressed only when the number decodes to the name
           "[consistency][name]")
 {
    using namespace psio::detail;
-   static_assert(method_to_number("spiderman") == 311625498215ull);
+   static_assert(method_to_number("spiderman") == 0x20569e3aaa800000ull);
    static_assert(method_to_number("transfer") == method_to_number("Transfer"));
-   CHECK(number_to_method(method_to_number("Transfer")) == "transfer");
-   // The code of "getSymbolType" overflows 64 bits; the cut-off code decoded
-   // to "getsymboltyp". It is a hash now, like any name that does not fit.
-   static_assert(method_to_number("getSymbolType") == 0xd55df3070b8758ebull);
-   static_assert(is_hash_name(method_to_number("getSymbolType")));
-   CHECK(number_to_method(0x7ea96086faa7f7c0ull) == "getsymboltyp");   // the old, cut-off code
-   static_assert(method_to_number("getsymboltyp") != 0x7ea96086faa7f7c0ull);
-   CHECK(number_to_method(0xd55df3070b8758ebull) == "#hmlnslheseoypnnp");
-   static_assert(method_to_number("#hmlnslheseoypnnp") == 0xd55df3070b8758ebull);
-   // The hash is of the bytes as written: case matters there.
-   static_assert(method_to_number("getSymbolType") != method_to_number("getsymboltype"));
-   static_assert(is_hash_name(method_to_number("getsymboltype")));
-   // Malformed hash text is not a name: 0 (it was 2^64 - 1).
+   static_assert(method_to_number("getSymbolType") == 0x481ed021d9a00000ull);
+   static_assert(method_to_number("closeP2P") != method_to_number("closepip"));
+   static_assert(method_to_number("buy_disk") != method_to_number("buyqdisk"));
+   static_assert(psio::is_compressed_name(psio::hash_name("getSymbolType")));
+   CHECK(number_to_method(method_to_number("getSymbolType")) == "getsymboltype");
+   CHECK(number_to_method(method_to_number("closeP2P")) == "closep2p");
+   constexpr auto fallback = method_to_number("someVeryLongMethodNameThatHashes");
+   static_assert(is_hash_name(fallback) && fallback == 0xd1a24054a986cd32ull);
+   static_assert(method_to_number("someverylongmethodnamethathashes") == fallback);
+   CHECK(number_to_method(fallback) == "#d1a24054a986cd32");
+   static_assert(method_to_number("#d1a24054a986cd32") == fallback);
    static_assert(method_to_number("#") == 0 && method_to_number("#abc") == 0 &&
-                 method_to_number("#hmlnslheseoypnnpe") == 0 &&
-                 method_to_number("#hmlnslheseoypnnz") == 0);
-   // ... nor is well-formed hash text of a number that is not a hash number.
-   static_assert(method_to_number("#eeeeeeeeeeeeeeee") == 0);
-   // Outside the alphabet, empty: 0, as before.
+                 method_to_number("#800000000000000A") == 0 &&
+                 method_to_number("#7fffffffffffffff") == 0);
    static_assert(method_to_number("") == 0 && method_to_number("a-b") == 0);
-   // psio::hash_name / is_compressed_name are the same function.
-   static_assert(psio::hash_name("getSymbolType") == 0xd55df3070b8758ebull);
-   static_assert(!psio::is_compressed_name(psio::hash_name("getSymbolType")));
+   CHECK(is_hash_name(method_to_number(std::string(256, 'z'))));
+   CHECK(method_to_number(std::string(257, 'z')) == 0);
+   CHECK(number_to_method(method_to_number("getSymbolType") | 1).empty());
 
    std::uint64_t     state = 0x2545f4914f6cdd1dull;
    const std::string alphabet = "abcdefghijklmnopqrstuvwxyzABCXYZ_019";
@@ -246,7 +241,7 @@ TEST_CASE("method_to_number: compressed only when the number decodes to the name
       {
          std::string canonical;
          for (unsigned char c : text)
-            canonical += func_model::symbol_to_char[func_model::char_to_symbol[c]];
+            canonical += char(c >= 'A' && c <= 'Z' ? c + 32 : c);
          if (number_to_method(number) != canonical)
             FAIL("method_to_number(" << text << ") decodes to " << number_to_method(number));
       }

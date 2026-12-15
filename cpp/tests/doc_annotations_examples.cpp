@@ -1101,18 +1101,16 @@ struct Directory
 };
 
 // ── ref-names: names as numbers ────────────────────────────────────────────
-// An account name: a number is given only to text it decodes back to.
+// Identifier names must fit without loss.
 static_assert(psio::name_to_number("alice") == 6697231);
-static_assert(psio::name_to_number("x--b") == 0);    // no number decodes to it: not a name
-static_assert(psio::name_to_number("Alice") == 0);   // outside the alphabet
-// A method name: compressed when the number decodes to the case-folded name ...
+static_assert(psio::name_to_number("x--b") == 0);
+static_assert(psio::name_to_number("Alice") == 0);
+// Both paths use the same lowercase spelling.
 static_assert(psio::detail::method_to_number("transfer") == psio::detail::method_to_number("Transfer"));
-static_assert(!psio::detail::is_hash_name(psio::detail::method_to_number("transfer")));
-// ... and a hash of the name as written otherwise (here the code needs more than 64 bits).
-static_assert(psio::detail::method_to_number("getSymbolType") == 0xd55df3070b8758ebull);
-static_assert(psio::detail::is_hash_name(psio::detail::method_to_number("getSymbolType")));
-static_assert(psio::hash_name("getSymbolType") == 0xd55df3070b8758ebull);
-static_assert(psio::detail::method_to_number("#abc") == 0);   // malformed hash text: not a name
+static_assert(psio::is_compressed_name(psio::hash_name("transfer")));
+static_assert(psio::hash_name("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == 0xa1373a280ea02e38ull);
+static_assert(psio::detail::is_hash_name(psio::hash_name("abcdefghijklmnopqrstuvwxyz")));
+static_assert(psio::detail::method_to_number("#abc") == 0);   // malformed hash text
 
 // ── ref-time: time values ──────────────────────────────────────────────────
 struct Event
@@ -2073,9 +2071,10 @@ TEST_CASE("reference: names as numbers", "[doc][ref-names]")
    // ── ref-names-run ──
    CHECK(psio::number_to_name(6697231) == "alice");
    CHECK(psio::detail::number_to_method(psio::detail::method_to_number("Transfer")) == "transfer");
-   // A hash number is shown as '#' and 16 letters, and reads back.
-   CHECK(psio::detail::number_to_method(0xd55df3070b8758ebull) == "#hmlnslheseoypnnp");
-   CHECK(psio::detail::method_to_number("#hmlnslheseoypnnp") == 0xd55df3070b8758ebull);
+   CHECK(psio::detail::number_to_method(psio::hash_name("List_V2")) == "list_v2");
+   // A tagged ID prints as '#' and sixteen lowercase hex digits.
+   CHECK(psio::detail::number_to_method(0xa1373a280ea02e38ull) == "#a1373a280ea02e38");
+   CHECK(psio::detail::method_to_number("#a1373a280ea02e38") == 0xa1373a280ea02e38ull);
    // ── /ref-names-run ──
 }
 

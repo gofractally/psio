@@ -6,16 +6,17 @@
 //   account, a service, a table). A bijection: a text that has no exact code
 //   has no number (0).
 // - `methodToNumber` / `numberToMethod` (C++ `psio::detail::method_to_number`
-//   / `number_to_method`, psio/compress_name.hpp): method names. A name the
-//   coder cannot represent exactly takes a hash of its bytes with bit 56 set,
-//   written "#" + 16 letters.
+//   / `number_to_method`, psio/compress_name.hpp): method names. Digits
+//   and underscores stay distinct. A name too long for a complete code
+//   takes a tagged SeaHash of its lowercase spelling.
 //
-// Both give a number only to a text it decodes back to; every row of
-// conformance/name-vectors.json is checked (test/compress-name.test.ts).
+// The tests check every row of conformance/name-vectors.json.
 //
 // Derived from Mark Nelson's "Data Compression With Arithmetic Coding" (MIT
 // license, 2014), adapted by Daniel Larimer for short names; ported from the
 // C++ headers, whose tables these are.
+
+import { model, words } from './method-model.js';
 
 interface Model {
   /** Symbol -> character code (symbol 0 ends the name). */
@@ -26,53 +27,6 @@ interface Model {
   readonly cf: readonly (readonly number[])[];
   readonly width: number;
 }
-
-// prettier-ignore
-const METHOD_MODEL: Model = {
-  symbolToChar: [
-  0,101,97,105,111,116,110,114,115,108,99,117,104,100,112,109,121,103,98,102,119,118,107,122,120,113,106,
-  ],
-  charToSymbol: new Uint8Array([
-  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8,9,10,0,0,0,0,0,0,
-  0,2,18,10,13,1,19,17,12,3,26,22,9,15,6,4,14,25,7,8,5,11,21,20,24,16,23,0,0,0,0,25,
-  0,2,18,10,13,1,19,17,12,3,26,22,9,15,6,4,14,25,7,8,5,11,21,20,24,16,23,0,0,0,0,0,
-  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-  ]),
-  cf: [
-  [0,0,1956,4146,6063,7423,9305,10276,11226,13687,14907,16131,17056,18369,19922,21644,23210,24604,25065,26398,28475,30408,31395,31725,32367,32402,32623,32767],
-  [0,4880,5243,6669,7714,8472,9634,11619,15233,16738,18031,18650,18993,20913,22653,25217,25802,26404,26589,28244,29312,31398,31845,32080,32183,32478,32695,32767],
-  [0,1737,2901,3020,3666,3734,8543,12634,15523,17208,21367,22949,23407,24602,25562,26470,28001,28323,29045,30727,31040,31251,32084,32387,32496,32598,32745,32767],
-  [0,1420,3454,4922,5132,6751,9959,13993,14547,18653,20482,23055,23598,23956,25067,25566,27966,27973,28483,29334,29844,30620,31685,31882,32375,32425,32757,32767],
-  [0,4209,5209,5503,5994,6779,9809,13734,16394,17728,20734,21636,23733,24071,24785,26194,28482,28566,29403,30186,30894,31383,32100,32294,32382,32531,32744,32767],
-  [0,6157,9213,10380,13294,15931,16600,16829,17987,18142,18574,18667,19055,21787,22406,24449,24772,25604,25663,29173,30781,31791,31995,32219,32350,32610,32748,32767],
-  [0,4891,8913,10772,13035,15218,19118,19893,20080,21202,22114,23568,23895,24392,26546,26760,27744,28021,30534,31037,31376,31650,32250,32490,32548,32565,32709,32767],
-  [0,4689,9532,12839,16144,19335,21427,21880,22583,23728,24811,25404,25957,26777,27443,28035,29213,30179,30481,31447,31666,31782,32303,32484,32510,32511,32751,32767],
-  [0,5750,9495,10402,12127,13082,19468,19684,19710,21681,23775,24600,25576,26982,27084,27953,30214,30492,30515,30947,31019,31446,31709,31847,31884,31884,32761,32767],
-  [0,1827,5418,7243,11598,13806,14484,14972,15432,15532,16785,16863,17441,18465,19298,23066,24626,26449,26523,27067,29601,31460,31683,32257,32266,32312,32318,32767],
-  [0,3085,6902,11386,13498,18692,21202,21246,22818,22950,23980,24484,25962,30168,30176,30181,30391,31287,31288,31293,31294,31297,31592,32703,32712,32712,32767,32767],
-  [0,1460,2488,3382,4190,4382,7997,13589,16710,21209,25118,26178,26204,26432,27181,28387,30216,30257,30864,31867,32177,32219,32374,32455,32551,32617,32754,32767],
-  [0,3497,9469,11581,13649,15750,19606,19858,20362,20409,23728,23738,24110,26020,26170,26284,28241,29240,29247,29296,29442,29819,30442,30559,30604,30604,32763,32767],
-  [0,7725,13656,15552,18212,19436,22322,22566,23251,23443,26247,26267,26704,26809,27460,27622,29567,30839,30969,31225,31379,31448,32114,32127,32143,32143,32739,32767],
-  [0,3654,6677,7904,9941,12843,16232,16550,19915,20300,22842,22898,23406,25127,25246,25931,27743,28101,28153,28321,29252,31975,32243,32396,32480,32494,32721,32767],
-  [0,2259,4242,6358,8676,10453,10663,11361,12343,12503,13022,13049,13568,15061,16673,21204,22114,23775,23801,26743,28089,29382,31518,31992,32482,32634,32711,32767],
-  [0,8569,10926,11269,11458,12219,15419,15811,16168,19632,21864,22233,22272,23584,23897,24563,27086,27677,27838,30347,30897,31720,32305,32316,32374,32410,32766,32767],
-  [0,5421,10228,13261,16435,18453,18538,19596,22477,22749,25180,25189,26615,28325,28370,28391,28704,29610,30232,30341,30376,30446,32750,32760,32764,32764,32765,32767],
-  [0,3536,8233,9248,10667,11916,16198,16366,17262,17620,22341,22384,23103,23432,24178,24653,27955,28446,28462,29156,29914,30860,31440,31618,31718,31718,32711,32767],
-  [0,6957,8777,9282,11114,12083,14679,14746,15172,16789,19423,19431,20076,20456,21353,21603,22831,23934,24047,24077,26986,30996,32258,32271,32421,32421,32764,32767],
-  [0,4391,7270,8148,9018,9499,14426,14654,14752,18571,23671,23681,23696,24591,24714,24801,27775,27825,27830,30016,30215,30862,31659,31682,31823,31824,32740,32767],
-  [0,508,5145,6952,9251,10376,10985,11140,11725,11743,12502,12513,12662,15602,17187,22455,22627,23556,23562,26519,30666,32564,32574,32641,32646,32708,32730,32767],
-  [0,2561,9484,10526,12712,13144,24077,24752,24913,25311,29557,29584,29814,30171,30199,30250,31654,31986,32003,32134,32255,32412,32625,32686,32687,32687,32751,32767],
-  [0,1902,10556,12815,13501,14918,18520,18600,18633,21631,26209,26218,26391,26794,26889,27833,30807,31246,31254,31774,32060,32183,32247,32252,32655,32655,32756,32767],
-  [0,3478,6497,8308,12600,13818,17038,17122,17152,17528,20748,21906,22255,22599,22677,24481,25735,28777,28815,28891,29073,31075,31424,31433,31485,31485,32764,32767],
-  [0,17596,18281,18455,19256,19875,20521,20599,20949,21038,21413,21416,23479,24932,25804,26610,28270,29555,29557,30312,31584,32451,32516,32525,32623,32701,32703,32767],
-  [0,392,8308,10995,11504,13348,22180,22194,22231,22248,23981,23981,26646,26978,27000,27014,30409,30435,30435,30457,30474,30503,30697,30704,30818,30818,31861,32767],
-  ],
-  width: 27,
-};
 
 // prettier-ignore
 const NAME_MODEL: Model = {
@@ -138,7 +92,7 @@ const MAX_CODE = (1 << CODE_VALUE_BITS) - 1;
 const ONE_FOURTH = 1 << (CODE_VALUE_BITS - 2);
 const ONE_HALF = 2 * ONE_FOURTH;
 const THREE_FOURTHS = 3 * ONE_FOURTH;
-const HASH_BIT = 1n << 56n;
+const HASH_BIT = 1n << 63n;
 const U64_MASK = (1n << 64n) - 1n;
 /** What the C++ decoders write for a number no coder produced and cannot be read. */
 const LOGIC_ERROR = 'RUNTIME LOGIC ERROR';
@@ -148,32 +102,19 @@ function symbolOf(model: Model, text: string, at: number): number {
   return code < 256 ? model.charToSymbol[code] : 0;
 }
 
-// The arithmetic encoder shared by the two coders. `method`: the method
-// coder's bit sink (a one at bit 63 voids the code; trailing bits past 64
-// are dropped); otherwise the name coder's (bits past 64 void the code).
-// 0: the text has no code.
-function compress(model: Model, input: string, method: boolean): bigint {
+// The identifier encoder. Zero means no code fits.
+function compress(model: Model, input: string): bigint {
   let at = 0;
   let last = 0;
   let bit = 0;
   let nextByte = 0;
   let mask = 0x80;
   let output = 0n;
-  let bitc = 0;
   const putBit = (b: boolean) => {
-    if (method && b && bitc === 63) {
-      output = 0n;
-      bit = 64;
-      return;
-    }
-    ++bitc;
     if (b) nextByte |= mask;
     mask >>= 1;
     if (mask) return;
-    if (method) {
-      if (bit >= 64) return;
-      output |= BigInt(nextByte) << BigInt(bit);
-    } else if (bit < 64) output |= BigInt(nextByte) << BigInt(bit);
+    if (bit < 64) output |= BigInt(nextByte) << BigInt(bit);
     bit += 8;
     mask = 0x80;
     nextByte = 0;
@@ -211,7 +152,7 @@ function compress(model: Model, input: string, method: boolean): bigint {
   putBitPlusPending(low >= ONE_FOURTH);
   if (mask !== 0x80) {
     if (bit < 64) output |= BigInt(nextByte) << BigInt(bit);
-    else if (!method) output = 0n;
+    else output = 0n;
   }
   if (at < input.length || c !== 0) return 0n;
   return output & U64_MASK;
@@ -302,70 +243,163 @@ function seahash(input: string): bigint {
 
 // ── Method names (psio/compress_name.hpp) ───────────────────────────────────
 
-/**
- * The number of a method name (C++ `psio::detail::method_to_number`):
- *
- * - a name the coder represents exactly: its compressed number, and
- *   `numberToMethod(number)` is the name in canonical form (lower case; a
- *   digit or `_` as the letter of its symbol);
- * - any other name made of the coder's characters (letters, digits, `_`): a
- *   hash of its bytes with bit 56 set (`isHashName`), written `#` + 16
- *   letters — also a name whose code does not decode back to it
- *   (`getSymbolType`) or lands on bit 56;
- * - `#` + 16 letters of a hash number: that number;
- * - the empty name, a name with a character outside the alphabet, malformed
- *   `#` text: `0n`.
- *
- * So `methodToNumber(numberToMethod(n)) === n` for every `n` it returns.
- */
+const ALPHABET = '\0abcdefghijklmnopqrstuvwxyz0123456789_';
+const MAX_LENGTH = 256;
+const ESCAPE = 38;
+const HALF = 0x80000000;
+const QUARTER = 0x40000000;
+
+// Each row holds 39 four-bit frequency exponents and a little-endian sum.
+// The initial context and the end-of-name symbol are both zero.
+function weight(row: number, symbol: number): number {
+  return 1 << ((model[row + (symbol >> 1)] >> (4 * (symbol & 1))) & 15);
+}
+
+function total(row: number): number {
+  return model[row + 20] + 256 * model[row + 21];
+}
+
+function prefix(text: string, at: number): number {
+  return (text.charCodeAt(at) << 8) | text.charCodeAt(at + 1);
+}
+
+// Find the contiguous group of dictionary entries with matching initial
+// bytes, then take the longest matching spelling. No expanded trie or CDF.
+function longestWord(text: string, at: number): number {
+  if (text.length - at < 3) return -1;
+  const key = prefix(text, at);
+  let first = 0, end = words.length;
+  while (first < end) {
+    const mid = (first + end) >>> 1;
+    if (prefix(words[mid], 0) < key) first = mid + 1;
+    else end = mid;
+  }
+  let best = -1;
+  for (let i = first; i < words.length && prefix(words[i], 0) === key; ++i) {
+    if ((best < 0 || words[i].length > words[best].length) && text.startsWith(words[i], at)) best = i;
+  }
+  return best;
+}
+
+// The range is at most 2^32 and totals fit 16 bits. All products are exact
+// integers in a JS number. Accumulating the 63-bit code requires bigint.
+function compressMethod(text: string): bigint {
+  let low = 0, high = 0xffffffff;
+  let bits = 0n, shifts = 0, pending = 0;
+  const emit = (bit: bigint) => {
+    bits = (bits << 1n) | bit;
+    for (; pending; --pending) bits = (bits << 1n) | (1n - bit);
+  };
+  const put = (start: number, end: number, count: number): boolean => {
+    const width = high - low + 1;
+    high = low + Math.floor(width * end / count) - 1;
+    low += Math.floor(width * start / count);
+    for (;;) {
+      if (high < HALF) emit(0n);
+      else if (low >= HALF) emit(1n);
+      else if (low >= QUARTER && high < 3 * QUARTER) {
+        ++pending;
+        low -= QUARTER;
+        high -= QUARTER;
+      } else break;
+      // Every shift emits or defers one bit. Reserve two for termination.
+      if (++shifts > 61) return false;
+      low = (low * 2) >>> 0;
+      high = (high * 2 + 1) >>> 0;
+    }
+    return true;
+  };
+  let row = 0, at = 0;
+  for (;;) {
+    const index = longestWord(text, at);
+    const symbol = at === text.length ? 0 : index >= 0 ? ESCAPE : ALPHABET.indexOf(text[at]);
+    let start = 0;
+    for (let i = 0; i < symbol; ++i) start += weight(row, i);
+    if (!put(start, start + weight(row, symbol), total(row))) return 0n;
+    if (!symbol) break;
+    if (index >= 0) {
+      if (!put(index, index + 1, words.length)) return 0n;
+      at += words[index].length;
+    } else ++at;
+    row = symbol * 22;
+  }
+  ++pending;
+  emit(low < QUARTER ? 0n : 1n);
+  return bits << BigInt(61 - shifts);
+}
+
+function decompressMethod(input: bigint): string {
+  let low = 0, high = 0xffffffff;
+  let code = Number(input >> 31n);
+  const tail = Number(input & 0x7fffffffn);
+  let remaining = 31;
+  const scaled = (count: number) => Math.floor(((code - low + 1) * count - 1) / (high - low + 1));
+  const consume = (start: number, end: number, count: number) => {
+    const width = high - low + 1;
+    high = low + Math.floor(width * end / count) - 1;
+    low += Math.floor(width * start / count);
+    for (;;) {
+      if (high >= HALF && low < HALF) {
+        if (low < QUARTER || high >= 3 * QUARTER) break;
+        code -= QUARTER;
+        low -= QUARTER;
+        high -= QUARTER;
+      }
+      const bit = remaining ? (tail >>> --remaining) & 1 : 0;
+      code = (code * 2 + bit) >>> 0;
+      low = (low * 2) >>> 0;
+      high = (high * 2 + 1) >>> 0;
+    }
+  };
+  let text = '', row = 0;
+  for (;;) {
+    const count = total(row);
+    const value = scaled(count);
+    let symbol = 0, start = 0, end = weight(row, 0);
+    while (value >= end) {
+      start = end;
+      end += weight(row, ++symbol);
+    }
+    // Reject alternate segmentations and nonzero padding.
+    if (!symbol) return text && compressMethod(text) === input ? text : '';
+    consume(start, end, count);
+    row = symbol * 22;
+    let token: string;
+    if (symbol === ESCAPE) {
+      const index = scaled(words.length);
+      consume(index, index + 1, words.length);
+      token = words[index];
+    } else token = ALPHABET[symbol];
+    if (text.length + token.length > MAX_LENGTH) return '';
+    text += token;
+  }
+}
+
+/** Encode 1 to 256 ASCII letters, digits and underscores. ASCII case is
+ * ignored, including on the SeaHash fallback. A tagged ID is written as
+ * `#` and sixteen lowercase hex digits. Invalid text and empty text give 0n. */
 export function methodToNumber(name: string): bigint {
-  if (name.length === 0) return 0n;
-  const model = METHOD_MODEL;
-  if (name[0] === '#') {
-    // '#' and sixteen of the letters "eaiotnrslcuhdpmy", one per 4 bits,
-    // of a number with bit 56 set; anything else has no number.
-    if (name.length !== 17) return 0n;
-    let output = 0n;
-    for (let i = 1; i < 17; ++i) {
-      const symbol = symbolOf(model, name, i);
-      if (symbol < 1 || symbol > 16) return 0n;
-      output |= BigInt(symbol - 1) << BigInt(4 * (i - 1));
-    }
-    return output & HASH_BIT ? output : 0n;
-  }
-  for (let i = 0; i < name.length; ++i) if (!symbolOf(model, name, i)) return 0n;
-  const output = compress(model, name, true);
-  // A compressed number is the name's only if it decodes back to the name
-  // in its canonical form and is not a hash number.
-  if (output !== 0n && !(output & HASH_BIT)) {
-    let canonical = '';
-    for (let i = 0; i < name.length; ++i) canonical += String.fromCharCode(model.symbolToChar[symbolOf(model, name, i)]);
-    if (decompress(model, output) === canonical) return output;
-  }
-  return seahash(name) | HASH_BIT;
+  if (!name.length || name.length > MAX_LENGTH) return 0n;
+  if (name[0] === '#') return /^#[89a-f][0-9a-f]{15}$/.test(name) ? BigInt('0x' + name.slice(1)) : 0n;
+  if (/[^a-zA-Z0-9_]/.test(name)) return 0n;
+  const canonical = name.toLowerCase();
+  return compressMethod(canonical) || (seahash(canonical) | HASH_BIT);
 }
 
-/** The text of a method number (C++ `psio::detail::number_to_method`): the name, or `#` + 16 letters of a hash number. */
+/** The canonical method name or tagged hex ID. Zero and malformed
+ * arithmetic codes produce the empty string. */
 export function numberToMethod(number: bigint): string {
-  let input = asU64(number);
+  const input = asU64(number);
   if (input === 0n) return '';
-  if (isHashName(input)) {
-    let text = '#';
-    for (let i = 0; i < 16; ++i) {
-      text += String.fromCharCode(METHOD_MODEL.symbolToChar[Number(input & 0xfn) + 1]);
-      input >>= 4n;
-    }
-    return text;
-  }
-  return decompress(METHOD_MODEL, input) ?? LOGIC_ERROR;
+  return isHashName(input) ? '#' + input.toString(16) : decompressMethod(input);
 }
 
-/** Whether a method number is a hash number (bit 56), not a compressed name. */
+/** Whether the method ID has the SeaHash tag. */
 export function isHashName(number: bigint): boolean {
   return (number & HASH_BIT) !== 0n;
 }
 
-/** Whether a method number is a compressed name. */
+/** Whether the method ID has the arithmetic tag. This tests only the tag. */
 export function isCompressedName(number: bigint): boolean {
   return !isHashName(number);
 }
@@ -383,7 +417,7 @@ export function nameToNumber(name: string): bigint {
   if (name.length === 0 || name.length > 18) return 0n;
   if (name.charCodeAt(0) <= 0x39) return 0n;
   for (let i = 0; i < name.length; ++i) if (!symbolOf(NAME_MODEL, name, i)) return 0n;
-  const output = compress(NAME_MODEL, name, false);
+  const output = compress(NAME_MODEL, name);
   return output !== 0n && decompress(NAME_MODEL, output) === name ? output : 0n;
 }
 

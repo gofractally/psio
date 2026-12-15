@@ -2839,45 +2839,47 @@ member. A `bitlist` is not a key type.
 
 ### 6.21 Names as numbers
 
-Not an annotation, but part of what an interface publishes: an account
-name and a method name each have a 64-bit number, and the two coders
-follow one rule — **a number is given only to text it decodes back to.**
+PSIO represents identifiers and methods as unsigned 64-bit numbers.
+Each has its own spelling rules and encoding.
 
 ```cpp
-// An account name: a number is given only to text it decodes back to.
+// Identifier names must fit without loss.
 static_assert(psio::name_to_number("alice") == 6697231);
-static_assert(psio::name_to_number("x--b") == 0);    // no number decodes to it: not a name
-static_assert(psio::name_to_number("Alice") == 0);   // outside the alphabet
-// A method name: compressed when the number decodes to the case-folded name ...
+static_assert(psio::name_to_number("x--b") == 0);
+static_assert(psio::name_to_number("Alice") == 0);
+// Both paths use the same lowercase spelling.
 static_assert(psio::detail::method_to_number("transfer") == psio::detail::method_to_number("Transfer"));
-static_assert(!psio::detail::is_hash_name(psio::detail::method_to_number("transfer")));
-// ... and a hash of the name as written otherwise (here the code needs more than 64 bits).
-static_assert(psio::detail::method_to_number("getSymbolType") == 0xd55df3070b8758ebull);
-static_assert(psio::detail::is_hash_name(psio::detail::method_to_number("getSymbolType")));
-static_assert(psio::hash_name("getSymbolType") == 0xd55df3070b8758ebull);
-static_assert(psio::detail::method_to_number("#abc") == 0);   // malformed hash text: not a name
+static_assert(psio::is_compressed_name(psio::hash_name("transfer")));
+static_assert(psio::hash_name("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == 0xa1373a280ea02e38ull);
+static_assert(psio::detail::is_hash_name(psio::hash_name("abcdefghijklmnopqrstuvwxyz")));
+static_assert(psio::detail::method_to_number("#abc") == 0);   // malformed hash text
 ```
 
 ```cpp
 CHECK(psio::number_to_name(6697231) == "alice");
 CHECK(psio::detail::number_to_method(psio::detail::method_to_number("Transfer")) == "transfer");
-// A hash number is shown as '#' and 16 letters, and reads back.
-CHECK(psio::detail::number_to_method(0xd55df3070b8758ebull) == "#hmlnslheseoypnnp");
-CHECK(psio::detail::method_to_number("#hmlnslheseoypnnp") == 0xd55df3070b8758ebull);
+CHECK(psio::detail::number_to_method(psio::hash_name("List_V2")) == "list_v2");
+// A tagged ID prints as '#' and sixteen lowercase hex digits.
+CHECK(psio::detail::number_to_method(0xa1373a280ea02e38ull) == "#a1373a280ea02e38");
+CHECK(psio::detail::method_to_number("#a1373a280ea02e38") == 0xa1373a280ea02e38ull);
 ```
 
-- `psio::name_to_number(text)` (`psio/name.hpp`): the number of an account
-  name, or 0 when the text is not a name — outside the alphabet, a doubled
-  hyphen, or a code that does not fit in 64 bits. `psio::number_to_name`
-  reads it back.
-- `psio::detail::method_to_number(text)` (`psio/compress_name.hpp`): the
-  compressed number when it decodes to the case-folded name (so
-  `transfer` and `Transfer` are one method), otherwise a **hash** of the
-  name as written (case matters there), shown as `#` and 16 letters.
-  Malformed `#` text is 0. `psio::hash_name` / `psio::is_compressed_name`
-  (`psio/get_type_name.hpp`) are the same function.
-- The shared rows are `conformance/name-vectors.json`; the other
-  languages' coders are in [4.1](#41-tooling-per-language).
+- `psio::name_to_number(text)` in `psio/name.hpp` returns an identifier's
+  number, or 0 for invalid text or a code that exceeds 64 bits.
+  `psio::number_to_name` recovers the spelling.
+- `psio::detail::method_to_number(text)` in `psio/compress_name.hpp`
+  accepts 1 through 256 ASCII letters, digits and underscores. It
+  lowercases letters and preserves digits and underscores. When a full
+  code exceeds 63 bits, the method ID uses SeaHash of the lowercase
+  spelling with bit 63 set. `number_to_method` returns a readable name
+  or `#` followed by the tagged ID's sixteen lowercase hex digits.
+  Invalid input, including malformed hash text, gives 0.
+- `psio::hash_name` in `psio/get_type_name.hpp` calls the method encoder.
+  `psio::is_compressed_name` checks whether the high bit is clear.
+- The [method format](../conformance/methods.md) defines the encoding.
+  All four languages use the shared vectors in
+  `conformance/name-vectors.json`. See [4.1](#41-tooling-per-language)
+  for the entry points.
 
 ## 7. Reading: views, validation, trust
 

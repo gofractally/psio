@@ -393,7 +393,7 @@ namespace psio {
    // `hash_name` returns the 64-bit identifier for a method-name string,
    // delegating to `compress_name`.  Names that compress within the
    // arithmetic-coding budget produce a "compressed" u64; longer names
-   // overflow into a fallback hash (bit 7 set).  `is_compressed_name`
+   // overflow into a fallback hash (bit 63 set).  `is_compressed_name`
    // distinguishes the two.
    //
    // Naming nit (carried from v1): the `hash_name` name is misleading

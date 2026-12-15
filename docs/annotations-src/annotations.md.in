@@ -1701,26 +1701,29 @@ member. A `bitlist` is not a key type.
 
 ### 6.21 Names as numbers
 
-Not an annotation, but part of what an interface publishes: an account
-name and a method name each have a 64-bit number, and the two coders
-follow one rule — **a number is given only to text it decodes back to.**
+PSIO represents identifiers and methods as unsigned 64-bit numbers.
+Each has its own spelling rules and encoding.
 
 @@SEC ref-names@@
 
 @@RUN ref-names-run@@
 
-- `psio::name_to_number(text)` (`psio/name.hpp`): the number of an account
-  name, or 0 when the text is not a name — outside the alphabet, a doubled
-  hyphen, or a code that does not fit in 64 bits. `psio::number_to_name`
-  reads it back.
-- `psio::detail::method_to_number(text)` (`psio/compress_name.hpp`): the
-  compressed number when it decodes to the case-folded name (so
-  `transfer` and `Transfer` are one method), otherwise a **hash** of the
-  name as written (case matters there), shown as `#` and 16 letters.
-  Malformed `#` text is 0. `psio::hash_name` / `psio::is_compressed_name`
-  (`psio/get_type_name.hpp`) are the same function.
-- The shared rows are `conformance/name-vectors.json`; the other
-  languages' coders are in [4.1](#41-tooling-per-language).
+- `psio::name_to_number(text)` in `psio/name.hpp` returns an identifier's
+  number, or 0 for invalid text or a code that exceeds 64 bits.
+  `psio::number_to_name` recovers the spelling.
+- `psio::detail::method_to_number(text)` in `psio/compress_name.hpp`
+  accepts 1 through 256 ASCII letters, digits and underscores. It
+  lowercases letters and preserves digits and underscores. When a full
+  code exceeds 63 bits, the method ID uses SeaHash of the lowercase
+  spelling with bit 63 set. `number_to_method` returns a readable name
+  or `#` followed by the tagged ID's sixteen lowercase hex digits.
+  Invalid input, including malformed hash text, gives 0.
+- `psio::hash_name` in `psio/get_type_name.hpp` calls the method encoder.
+  `psio::is_compressed_name` checks whether the high bit is clear.
+- The [method format](../conformance/methods.md) defines the encoding.
+  All four languages use the shared vectors in
+  `conformance/name-vectors.json`. See [4.1](#41-tooling-per-language)
+  for the entry points.
 
 ## 7. Reading: views, validation, trust
 

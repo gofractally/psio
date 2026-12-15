@@ -27,6 +27,7 @@ test('name-vectors.json: every name row, the method coder and the name coder', (
     else if (isHashName(m)) ++count.methodHashed;
     else {
       assert.ok(isCompressedName(m), label);
+      assert.equal(methodText, text.toLowerCase(), label);
       ++count.methodCompressed;
     }
     const n = nameToNumber(text);
@@ -65,18 +66,33 @@ test('names: the rules the fixture pins (cpp/tests/consistency_tests.cpp)', () =
     assert.ok(isCompressedName(number) && number !== 0n, name);
     assert.equal(numberToMethod(number), name);
   }
-  // A code that runs past 64 bits used to be cut ("getsymboltyp"): now the hash.
-  assert.equal(methodToNumber('getSymbolType'), 0xd55df3070b8758ebn);
-  assert.equal(numberToMethod(0xd55df3070b8758ebn), '#hmlnslheseoypnnp');
-  assert.equal(methodToNumber('#hmlnslheseoypnnp'), 0xd55df3070b8758ebn);
-  assert.ok(isHashName(methodToNumber('getSymbolType')));
-  // Case and the symbol of a digit / '_' are the canonical form's.
-  assert.equal(methodToNumber('Hello'), methodToNumber('hello'));
-  // Malformed '#' text has no number.
-  for (const text of ['#', '#abc', '#hmlnslheseoypnn', '#hmlnslheseoypnnpp', '#zzzzzzzzzzzzzzzz', '#HMLNSLHESEOYPNN!', '#eeeeeeeeeeeeeeee'])
-    assert.equal(methodToNumber(text), 0n, text);
-  // A character outside the alphabet: no number.
-  for (const text of ['a b', 'a-b', 'é', 'a.b', '\u0000']) assert.equal(methodToNumber(text), 0n, JSON.stringify(text));
+  // ASCII case is ignored. Every digit and '_' has its own symbol.
+  for (const name of ['closeP2P', 'List_V2', '3DS', 'pay_99', '_0', '123', '_']) {
+    const id = methodToNumber(name);
+    assert.equal(numberToMethod(id), name.toLowerCase());
+    assert.equal(id, methodToNumber(name.toUpperCase()));
+  }
+  assert.notEqual(methodToNumber('closeP2P'), methodToNumber('closepip'));
+  assert.notEqual(methodToNumber('a_b'), methodToNumber('aqb'));
+  assert.equal(numberToMethod(1n), '');
+  assert.equal(numberToMethod(methodToNumber('a') | 1n), ''); // nonzero padding
+  // Both arithmetic and hash paths use the complete lowercase spelling.
+  const text = '7Xy2_Qq9abcDef00'.repeat(16);
+  const id = 0xae70f2b8c0859888n;
+  assert.equal(text.length, 256);
+  assert.equal(methodToNumber(text), id);
+  assert.equal(methodToNumber(text.toLowerCase()), id);
+  assert.equal(numberToMethod(id), '#ae70f2b8c0859888');
+  assert.ok(isHashName(id));
+  assert.equal(methodToNumber(text + 'a'), 0n);
+  assert.equal(methodToNumber(text.slice(1) + '!'), 0n);
+  for (const number of [1n << 63n, id, (1n << 64n) - 1n])
+    assert.equal(methodToNumber(numberToMethod(number)), number);
+  for (const invalid of [
+    '#', '#abc', '#0000000000000000', '#7fffffffffffffff', '#800000000000000',
+    '#80000000000000000', '#800000000000000g', '#A000000000000000', '#a00000000000000F',
+    '#ae70f2b8c0859888\n', 'a b', 'a-b', 'é', 'K', 'a.b', '\u0000', 'a\n',
+  ]) assert.equal(methodToNumber(invalid), 0n, JSON.stringify(invalid));
 
   // The name coder: a bijection between names and their numbers.
   assert.equal(nameToNumber(''), 0n);
@@ -101,4 +117,15 @@ test('names: the rules the fixture pins (cpp/tests/consistency_tests.cpp)', () =
   // Numbers are unsigned 64-bit.
   assert.throws(() => numberToName(-1n), RangeError);
   assert.throws(() => numberToMethod(1n << 64n), RangeError);
+});
+
+test('any decoded non-empty spelling maps back to the same unsigned ID', () => {
+  let state = 0x9e3779b97f4a7c15n;
+  for (let i = 0; i < 10000; ++i) {
+    state = BigInt.asUintN(64, state ^ (state << 13n));
+    state ^= state >> 7n;
+    state = BigInt.asUintN(64, state ^ (state << 17n));
+    const text = numberToMethod(state);
+    if (text) assert.equal(methodToNumber(text), state);
+  }
 });
