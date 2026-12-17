@@ -105,6 +105,9 @@ pub use json::{
     pssz_to_json_with, read_json, read_json_with, validate_pssz, validate_pssz_with,
     value_to_json, value_to_json_with, CustomHandlers, JsonContext, SchemaJsonError,
 };
+pub use json::{
+    json_to_pssz_beside, json_to_value_beside, pssz_to_json_beside, value_to_json_beside, BytesSink, BytesSource, BYTES_IN_TEXT,
+};
 
 /// What the codec does with the bytes of a `Nested` node.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

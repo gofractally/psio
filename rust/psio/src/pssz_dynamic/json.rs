@@ -361,6 +361,9 @@ struct Reader<'a, C: JsonCursor> {
     c: &'a mut C,
     ijson: bool,
     handlers: Option<&'a CustomHandlers>,
+    /// Where the bytes of the bytes nodes are, when they are not in the
+    /// text, and how many such nodes were met.
+    beside: Option<(&'a mut dyn BytesSource, usize)>,
 }
 
 impl<C: JsonCursor> Reader<'_, C> {
@@ -688,6 +691,32 @@ impl<C: JsonCursor> Reader<'_, C> {
             return Ok(Value::String(text.into_owned()));
         }
         let mut bytes = Vec::new();
+        if self.beside.is_some() {
+            // The bytes are beside the text: in it is the placeholder, and
+            // nothing a reader could take for content.
+            let empty = if self.ijson {
+                self.c.kind()? == JsonKind::String && self.c.string()?.0.is_empty()
+            } else if self.c.kind()? == JsonKind::Array {
+                self.c.begin_array()?;
+                !self.c.next_element()?
+            } else {
+                false
+            };
+            if !empty {
+                return self.fail(BYTES_IN_TEXT);
+            }
+            let Some((source, met)) = self.beside.as_mut() else { return self.fail(BYTES_IN_TEXT) };
+            let index = *met;
+            *met += 1;
+            let bytes = match source.bytes(index) {
+                Ok(bytes) => bytes,
+                Err(error) => return self.fail(error.0),
+            };
+            if !shape.admits(bytes.len()) {
+                return self.fail(if shape.exact { "json: bytes of the wrong length" } else { "json: array exceeds its bound" });
+            }
+            return Ok(Value::Bytes(bytes));
+        }
         if self.ijson {
             if self.c.kind()? != JsonKind::String {
                 return self.fail("ijson: expected a hex string");
@@ -1033,6 +1062,9 @@ struct ValueWriter<'a> {
     schema: &'a Schema,
     w: Writer,
     handlers: Option<&'a CustomHandlers>,
+    /// Where the bytes of the bytes nodes go, when they are not written
+    /// into the text, and how many such nodes were met.
+    beside: Option<(&'a mut dyn BytesSink, usize)>,
 }
 
 impl ValueWriter<'_> {
@@ -1230,6 +1262,15 @@ impl ValueWriter<'_> {
         };
         if !shape.admits(bytes.len()) {
             return self.fail("json: array exceeds its bound");
+        }
+        if let Some((sink, met)) = self.beside.as_mut() {
+            // The bytes go beside the text; in it, the placeholder.
+            let index = *met;
+            *met += 1;
+            if let Err(error) = sink.bytes(index, bytes) {
+                return self.fail(error.0);
+            }
+            return u8::write_json_slice(&[], &mut self.w);
         }
         // Hex under IJson, an array of numbers under Json.
         u8::write_json_slice(bytes, &mut self.w)
@@ -1803,7 +1844,7 @@ fn read_with<C: JsonCursor>(
     handlers: Option<&CustomHandlers>,
 ) -> Result<Value, JsonTextError> {
     let value =
-        Reader { schema, c: &mut *cursor, ijson, handlers }.read(root, IntForm::Natural, 0)?;
+        Reader { schema, c: &mut *cursor, ijson, handlers, beside: None }.read(root, IntForm::Natural, 0)?;
     cursor.finish()?;
     Ok(value)
 }
@@ -1864,7 +1905,7 @@ fn write_value<F: JsonFormat>(
     if checks {
         run_checks(schema, root, value, handlers)?;
     }
-    let mut writer = ValueWriter { schema, w: Writer::new(F::IJSON), handlers };
+    let mut writer = ValueWriter { schema, w: Writer::new(F::IJSON), handlers, beside: None };
     writer.write(root, value, 0)?;
     // The writer only emits validated UTF-8.
     String::from_utf8(writer.w.into_bytes()).map_err(|_| {
@@ -1910,6 +1951,156 @@ pub fn value_to_json_with<F: JsonFormat>(
     handlers: &CustomHandlers,
 ) -> Result<String, SchemaJsonError> {
     from_value::<F>(schema, root, value, Some(handlers))
+}
+
+// ── Bytes beside the text ───────────────────────────────────────────────────
+//
+// A host that has a value's byte buffers as bytes (a page's `Uint8Array`s,
+// carried beside the JSON of a call's arguments) should not turn them into
+// hex and back. With a source or a sink, the bytes nodes of a type (Custom
+// "hex": what `Vec<u8>`, `BoundedList<u8, N>` and `[u8; N]` are) are not in
+// the text at all:
+//
+// * READING, each bytes node asks the source for "the buffer of bytes node
+//   N", N counting the bytes nodes in the order the text has them, from 0.
+//   In the text the node must be the placeholder; byte content there is
+//   refused ([`BYTES_IN_TEXT`]), so the text cannot say one thing and the
+//   buffers another.
+// * WRITING, each bytes node hands its buffer to the sink, with its N, and
+//   writes the placeholder.
+//
+// The placeholder is the empty value of the node's own JSON form: `""`
+// under I-JSON, `[]` under JSON. It is fixed, holds nothing to parse, and
+// the text stays one the plain reader takes (as empty bytes).
+//
+// Only the bytes nodes the walk itself reads and writes are counted: not
+// one inside a custom type whose handler has a JSON or text form (the
+// handler writes that text), not a map's key (a key is text), and not a
+// raw string. Without a source or a sink nothing here changes: the plain
+// entry points do not pass through this code's branches.
+
+/// What a reader with a [`BytesSource`] says of a bytes node whose text is
+/// not the placeholder.
+pub const BYTES_IN_TEXT: &str = "json: byte content in the text, where the bytes are given beside it";
+
+/// Where a reader gets the bytes of the bytes nodes: see
+/// [`json_to_value_beside`]. A closure `FnMut(usize) -> Result<Vec<u8>,
+/// PsszError>` is one.
+pub trait BytesSource {
+    /// The buffer of bytes node `index` (the bytes nodes of the text, in
+    /// order, from 0). An error is the read's error, in its words.
+    fn bytes(&mut self, index: usize) -> Result<Vec<u8>, PsszError>;
+}
+impl<F: FnMut(usize) -> Result<Vec<u8>, PsszError>> BytesSource for F {
+    fn bytes(&mut self, index: usize) -> Result<Vec<u8>, PsszError> {
+        self(index)
+    }
+}
+
+/// Where a writer puts the bytes of the bytes nodes: see
+/// [`value_to_json_beside`]. A `Vec<Vec<u8>>` is one (each buffer is
+/// pushed: its place is its N), and so is a closure `FnMut(usize, &[u8])
+/// -> Result<(), PsszError>`.
+pub trait BytesSink {
+    /// The buffer of bytes node `index` (the bytes nodes of the text, in
+    /// order, from 0). An error is the write's error, in its words.
+    fn bytes(&mut self, index: usize, bytes: &[u8]) -> Result<(), PsszError>;
+}
+impl BytesSink for Vec<Vec<u8>> {
+    fn bytes(&mut self, _index: usize, bytes: &[u8]) -> Result<(), PsszError> {
+        self.push(bytes.to_vec());
+        Ok(())
+    }
+}
+impl<F: FnMut(usize, &[u8]) -> Result<(), PsszError>> BytesSink for F {
+    fn bytes(&mut self, index: usize, bytes: &[u8]) -> Result<(), PsszError> {
+        self(index, bytes)
+    }
+}
+
+/// [`json_to_value`] / [`json_to_value_with`] with the bytes of the bytes
+/// nodes taken from `source` instead of the text. Returns the value and how
+/// many bytes nodes the text had (a caller that was handed more buffers
+/// than that refuses the call).
+pub fn json_to_value_beside<F: JsonFormat>(
+    schema: &Schema,
+    root: &AnyType,
+    text: &[u8],
+    handlers: Option<&CustomHandlers>,
+    source: &mut dyn BytesSource,
+) -> Result<(Value, usize), SchemaJsonError> {
+    metadata(schema, root, true)?;
+    let mut cursor = TextCursor::new(text, F::IJSON)?;
+    let mut reader = Reader { schema, c: &mut cursor, ijson: F::IJSON, handlers, beside: Some((source, 0)) };
+    let value = reader.read(root, IntForm::Natural, 0)?;
+    let met = reader.beside.map_or(0, |(_, met)| met);
+    cursor.finish()?;
+    run_checks(schema, root, &value, handlers)?;
+    Ok((value, met))
+}
+
+/// [`json_to_pssz`] / [`json_to_pssz_with`] with the bytes of the bytes
+/// nodes taken from `source`: the canonical PSSZ bytes, and how many bytes
+/// nodes the text had.
+pub fn json_to_pssz_beside<F: JsonFormat>(
+    schema: &Schema,
+    root: &AnyType,
+    text: &[u8],
+    handlers: Option<&CustomHandlers>,
+    source: &mut dyn BytesSource,
+) -> Result<(Vec<u8>, usize), SchemaJsonError> {
+    let (value, met) = json_to_value_beside::<F>(schema, root, text, handlers, source)?;
+    Ok((super::encode::<Pssz>(schema, root, &value)?, met))
+}
+
+/// [`value_to_json`] / [`value_to_json_with`] with the bytes of the bytes
+/// nodes handed to `sink` and the placeholder written in their place.
+pub fn value_to_json_beside<F: JsonFormat>(
+    schema: &Schema,
+    root: &AnyType,
+    value: &Value,
+    handlers: Option<&CustomHandlers>,
+    sink: &mut dyn BytesSink,
+) -> Result<String, SchemaJsonError> {
+    write_beside::<F>(schema, root, value, handlers, true, sink)
+}
+
+fn write_beside<F: JsonFormat>(
+    schema: &Schema,
+    root: &AnyType,
+    value: &Value,
+    handlers: Option<&CustomHandlers>,
+    checks: bool,
+    sink: &mut dyn BytesSink,
+) -> Result<String, SchemaJsonError> {
+    metadata(schema, root, true)?;
+    if checks {
+        run_checks(schema, root, value, handlers)?;
+    }
+    let mut writer = ValueWriter { schema, w: Writer::new(F::IJSON), handlers, beside: Some((sink, 0)) };
+    writer.write(root, value, 0)?;
+    String::from_utf8(writer.w.into_bytes()).map_err(|_| {
+        JsonTextError { what: "json: string is not valid UTF-8".into(), offset: 0, format: F::NAME }.into()
+    })
+}
+
+/// [`pssz_to_json`] / [`pssz_to_json_with`] with the bytes of the bytes
+/// nodes handed to `sink` and the placeholder written in their place. The
+/// second result: unknown appended optional fields were dropped.
+pub fn pssz_to_json_beside<F: JsonFormat>(
+    schema: &Schema,
+    root: &AnyType,
+    bytes: &[u8],
+    handlers: Option<&CustomHandlers>,
+    sink: &mut dyn BytesSink,
+) -> Result<(String, bool), SchemaJsonError> {
+    let decoded = match handlers {
+        Some(handlers) => super::decode_compatible_with::<Pssz>(schema, root, bytes, Options::handlers(handlers))?,
+        None => super::decode_compatible::<Pssz>(schema, root, bytes)?,
+    };
+    // (A decode with handlers ran their checks; the writer need not repeat them.)
+    let text = write_beside::<F>(schema, root, &decoded.value, handlers, handlers.is_none(), sink)?;
+    Ok((text, decoded.has_unknown))
 }
 
 // ── What a schema-only consumer calls ───────────────────────────────────────

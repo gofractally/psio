@@ -255,6 +255,51 @@ the C++ value model: 64/128/256-bit integers are `bigint`, a NaN with a payload
 is a `PsszNaN` (bit-exact re-encode), `Some` of a nested optional is
 `{ some }`.
 
+## Bytes beside the JSON (Rust)
+
+A host that carries a call's arguments as JSON often has the byte buffers
+as bytes already (a page's `Uint8Array`s, sent beside the text). Turning
+them into hex for the text and back costs twice their size and a pass over
+each. The schema-driven converters of `psio::pssz_dynamic::json` take an
+optional source or sink for them (gofractally/psio#32):
+
+```rust
+pub trait BytesSource { fn bytes(&mut self, index: usize) -> Result<Vec<u8>, PsszError>; }
+pub trait BytesSink   { fn bytes(&mut self, index: usize, bytes: &[u8]) -> Result<(), PsszError>; }
+
+json_to_value_beside::<F>(schema, root, text, handlers, &mut source) -> Result<(Value, usize), _>
+json_to_pssz_beside::<F>(schema, root, text, handlers, &mut source)  -> Result<(Vec<u8>, usize), _>
+value_to_json_beside::<F>(schema, root, value, handlers, &mut sink)  -> Result<String, _>
+pssz_to_json_beside::<F>(schema, root, bytes, handlers, &mut sink)   -> Result<(String, bool), _>
+```
+
+(`handlers`: `Option<&CustomHandlers>`. A closure is a source or a sink; a
+`Vec<Vec<u8>>` is a sink, each buffer pushed.)
+
+* A **bytes node** is a `Custom "hex"` node: what `Vec<u8>`,
+  `BoundedList<u8, N>` and `[u8; N]` are. Its **number** N is its place
+  among the bytes nodes the text has, in the order of the text, from 0. (An
+  absent optional has no node and takes no number.)
+* **Reading**, each bytes node asks the source for buffer N and takes it as
+  its value, under the node's bound. In the text the node must be the
+  placeholder; anything else there is refused (`BYTES_IN_TEXT`): the text
+  cannot say one thing and the buffers another. The count returned is how
+  many buffers were asked for, so a caller that was handed more refuses the
+  call. An error of the source is the read's error, in the source's words.
+* **Writing**, each bytes node hands its buffer to the sink with its N and
+  writes the placeholder.
+* **The placeholder** is the empty value of the node's own JSON form: `""`
+  under I-JSON, `[]` under JSON. It is fixed, there is nothing in it to
+  parse or to match, and the text holds no byte content.
+* Not counted, and written as before: a bytes node inside a custom type
+  whose handler has a text or JSON form (the handler writes that text), a
+  map's key, a raw string.
+
+Without a source or a sink nothing changes: the plain entry points are the
+same code as before and every recorded vector is the same bytes and text
+(`rust/psio/tests/json_bytes_beside.rs` holds the new ones; the existing
+suites hold the old). Rust only so far.
+
 ## Read limits
 
 A reader may refuse a value for the work it would take to read. That is a
