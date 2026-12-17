@@ -1,0 +1,146 @@
+scalar UInt64
+
+scalar Int64
+
+scalar Color
+
+scalar AccountNumber
+
+scalar RawString
+
+scalar UInt256
+
+type Query {
+  "One value of every scalar."
+  scalars(
+    """
+    0 the largest of each, 1 the smallest, anything else
+    zero and empty.
+    """
+    which: Int!
+  ): Scalars!
+  "What it was given, as it was given."
+  echo(id: UInt64!, signed: Int64!, bytes: [Int!]!, maybe: UInt64, color: Color, words: [String!]!, ids: [UInt64!]!, account: AccountNumber!, ratio: Float!, small: Int!, on: Boolean!): Echo!
+  """
+  The table, by pages. The cursor of a row is its id: a number, not
+  text.
+  """
+  rows(
+    "how many rows (2 unless said)."
+    first: Int
+    "the cursor of the row before the first one wanted."
+    after: UInt64
+  ): RowConnectionByUInt64!
+  "One row; null when there is none with that id."
+  row(id: UInt64!): Row
+  "A circle, a square, a circle."
+  shapes: [Shape!]!
+  """
+  A field that can fail, and is null when it does: every other field
+  of the query is still answered.
+  """
+  fragile(fail: Boolean!): Int
+  "Rows of which some fail: each is null where it failed."
+  someFail: [Inner]!
+  """
+  A number that cannot be null and, when asked, is not a number: the
+  field fails with nothing nullable above it.
+  """
+  strict(fail: Boolean!): Float!
+}
+
+"One value of every scalar."
+type Scalars {
+  u8Value: Int!
+  u16Value: Int!
+  u32Value: Int!
+  "64 bits: a number cannot hold every value of it."
+  u64Value: UInt64!
+  i8Value: Int!
+  i16Value: Int!
+  i32Value: Int!
+  i64Value: Int64!
+  f32Value: Float!
+  f64Value: Float!
+  flag: Boolean!
+  text: String!
+  "Bytes that need not be text."
+  raw: RawString!
+  wide: UInt256!
+  "Bytes, as a list of them."
+  bytes: [Int!]!
+  color: Color!
+  account: AccountNumber!
+}
+
+"What `echo` was given."
+type Echo {
+  id: UInt64!
+  signed: Int64!
+  bytes: [Int!]!
+  maybe: UInt64
+  color: Color
+  words: [String!]!
+  ids: [UInt64!]!
+  account: AccountNumber!
+  ratio: Float!
+  small: Int!
+  on: Boolean!
+}
+
+type RowConnectionByUInt64 {
+  edges: [RowEdgeByUInt64!]!
+  pageInfo: PageInfoByUInt64!
+  nodes: [Row!]!
+}
+
+type RowEdgeByUInt64 {
+  node: Row!
+  cursor: UInt64!
+}
+
+"A row of the table `rows` pages through."
+type Row {
+  "The row's key, and its cursor: beyond 2^53."
+  id: UInt64!
+  name: String!
+  tags: [String!]!
+  "The row's bytes; empty for the first."
+  payload: [Int!]!
+  "Null for every other row."
+  note: String
+  inner: Inner!
+  maybeInner: Inner
+  amounts: [UInt64!]!
+  maybeList: [Int!]
+  listOfMaybe: [Int]!
+  "No longer filled in."
+  title: String @deprecated(reason: "use `name`")
+}
+
+"A record inside a row."
+type Inner {
+  depth: Int!
+  weights: [Float!]!
+  "Null at the end of a record: a writer leaves it out."
+  label: String
+}
+
+type PageInfoByUInt64 {
+  hasPreviousPage: Boolean!
+  hasNextPage: Boolean!
+  startCursor: UInt64
+  endCursor: UInt64
+}
+
+type Circle {
+  radius: Float!
+}
+
+type Square {
+  side: Int!
+  area: UInt64!
+}
+
+"A circle or a square."
+union Shape = Circle | Square

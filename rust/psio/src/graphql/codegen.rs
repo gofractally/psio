@@ -19,10 +19,13 @@
 //! the service's schema, and a client built against an older schema is
 //! refused by the service (answer `2`) instead of being misread.
 //!
-//! What a type is in Rust: `Int` is the integer type of its wire width,
+//! What a type is in Rust: `Int`, `UInt64` and `Int64` are the integer type
+//! of their wire width (`u8` to `i64`, `u128`, `i128`, `psio::pssz::Uint256`),
 //! `Float` `f32` or `f64`, `Boolean` `bool`, `String` and `ID` `String`, a
 //! bounded string `psio::pssz::BoundedString<N>`, an enum its underlying
-//! integer, a list a `Vec`. Any other scalar (a record, a type with a text
+//! integer, a list a `Vec` (a bounded one `psio::pssz::BoundedList<T, N>`,
+//! an array `[T; N]`), bytes given as an argument `Vec<u8>`. None of these
+//! is named in [`Options::scalars`]: they are psio's own. Any other scalar (a record, a type with a text
 //! form such as an account name) needs the Rust type it is in the
 //! service's code, given in [`Options::scalars`]: its PSSZ is what is on
 //! the wire. A scalar named there is that type wherever it appears.
@@ -154,6 +157,8 @@ impl Generator<'_> {
                 (16, true) => "i16".into(),
                 (32, true) => "i32".into(),
                 (64, true) => "i64".into(),
+                (128, false) => "u128".into(),
+                (128, true) => "i128".into(),
                 (256, false) => format!("{psio}::pssz::Uint256"),
                 _ => return Err(unknown()),
             },
@@ -168,11 +173,20 @@ impl Generator<'_> {
                 ("utf8", AnyValue::BoundedList(list)) => format!("{psio}::pssz::BoundedString<{}>", list.maxCount),
                 ("string", AnyValue::List(_)) => format!("{psio}::pssz::RawString"),
                 ("string", AnyValue::BoundedList(list)) => format!("{psio}::pssz::BoundedRawString<{}>", list.maxCount),
+                // Bytes: what `Vec<u8>`, `BoundedList<u8, N>` and `[u8; N]` are
+                // where a value is given (an argument of `[Int!]`).
+                ("hex", AnyValue::List(_)) => "::std::vec::Vec<u8>".into(),
+                ("hex", AnyValue::BoundedList(list)) => format!("{psio}::pssz::BoundedList<u8, {}>", list.maxCount),
+                ("hex", AnyValue::Array(array)) => format!("[u8; {}]", array.len),
                 _ => return Err(unknown()),
             },
             AnyValue::Enum(named) => self.wire_type(name, &named.r#type, depth + 1)?,
             AnyValue::Option(inner) => format!("::core::option::Option<{}>", self.wire_type(name, &inner.r#type, depth + 1)?),
             AnyValue::List(inner) => format!("::std::vec::Vec<{}>", self.wire_type(name, &inner.r#type, depth + 1)?),
+            AnyValue::BoundedList(inner) => {
+                format!("{psio}::pssz::BoundedList<{}, {}>", self.wire_type(name, &inner.r#type, depth + 1)?, inner.maxCount)
+            }
+            AnyValue::Array(inner) => format!("[{}; {}]", self.wire_type(name, &inner.r#type, depth + 1)?, inner.len),
             _ => return Err(unknown()),
         })
     }
