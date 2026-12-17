@@ -6,7 +6,8 @@
 //! sets, list / object values and list types nest at most [`MAX_DEPTH`] deep,
 //! and anything deeper is a [`ParseError`]. Type-system definitions (`type`,
 //! `schema`, `extend`, ...) are not part of an executable document and are
-//! reported as an error.
+//! reported as an error by [`parse`]; [`parse_schema`] reads a document of
+//! those (the schema definition language) with the same lexer.
 //!
 //! Only the grammar is checked here. Rules that need the whole document or a
 //! schema (unique names, defined fragments, argument types, ...) belong to
@@ -1119,6 +1120,251 @@ impl<'a> Parser<'a> {
             }
             _ => self.unexpected("a value"),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type-system documents (SDL)
+// ---------------------------------------------------------------------------
+
+/// What a definition of a type-system document defines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeKind {
+    /// `schema { query: .. }`: its fields are the operations, named
+    /// `query`, `mutation` and `subscription`, each of its root type.
+    Schema,
+    Scalar,
+    /// `type`.
+    Object,
+    Interface,
+    Union,
+    Enum,
+    /// `input`.
+    Input,
+}
+
+/// An argument of a field, or a field of an input object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputValueDefinition {
+    pub description: Option<String>,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub default: Option<Value>,
+    pub directives: Vec<Directive>,
+    pub pos: Pos,
+}
+
+/// A field of an object or an interface, an operation of a `schema`
+/// block, a field of an input object, or a value of an enum (`ty` is
+/// `None` for that one only).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDefinition {
+    pub description: Option<String>,
+    pub name: String,
+    pub arguments: Vec<InputValueDefinition>,
+    pub ty: Option<TypeExpr>,
+    pub default: Option<Value>,
+    pub directives: Vec<Directive>,
+    pub pos: Pos,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeDefinition {
+    pub kind: TypeKind,
+    pub description: Option<String>,
+    /// Empty for a `schema` block.
+    pub name: String,
+    /// What an object or an interface `implements`.
+    pub interfaces: Vec<String>,
+    pub directives: Vec<Directive>,
+    /// See [`FieldDefinition`].
+    pub fields: Vec<FieldDefinition>,
+    /// The member types of a union.
+    pub members: Vec<String>,
+    pub pos: Pos,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemaDocument {
+    pub definitions: Vec<TypeDefinition>,
+}
+
+/// Parses a type-system document: the schema definition language, as
+/// [`to_sdl`](super::to_sdl) writes it and as the specification has it for
+/// `schema`, `scalar`, `type`, `interface`, `union`, `enum` and `input`
+/// definitions, each with its description and directives. `extend` and
+/// `directive` definitions are not read and are an error, as is an
+/// operation or a fragment.
+///
+/// Like [`parse`], this checks the grammar only, never panics, and is not
+/// recursive beyond the nesting of values and list types, which is bounded.
+pub fn parse_schema(text: &str) -> Result<SchemaDocument, ParseError> {
+    let mut parser = Parser::new(text)?;
+    let mut definitions = Vec::new();
+    while parser.tok != Tok::Eof {
+        definitions.push(parser.type_definition()?);
+    }
+    Ok(SchemaDocument { definitions })
+}
+
+impl<'a> Parser<'a> {
+    /// A description, when the current token is a string.
+    fn description(&mut self) -> Result<Option<String>, ParseError> {
+        if !matches!(self.tok, Tok::Str(_)) {
+            return Ok(None);
+        }
+        match self.bump()? {
+            Tok::Str(text) => Ok(Some(text)),
+            _ => Ok(None),
+        }
+    }
+
+    fn type_definition(&mut self) -> Result<TypeDefinition, ParseError> {
+        let description = self.description()?;
+        let pos = self.pos;
+        let kind = match self.tok {
+            Tok::Name("schema") => TypeKind::Schema,
+            Tok::Name("scalar") => TypeKind::Scalar,
+            Tok::Name("type") => TypeKind::Object,
+            Tok::Name("interface") => TypeKind::Interface,
+            Tok::Name("union") => TypeKind::Union,
+            Tok::Name("enum") => TypeKind::Enum,
+            Tok::Name("input") => TypeKind::Input,
+            Tok::Name("extend" | "directive") => {
+                return Err(error(
+                    format!(
+                        "{} definitions are not supported in a schema document",
+                        self.tok.describe()
+                    ),
+                    pos,
+                ))
+            }
+            _ => {
+                return self.unexpected(
+                    "a type-system definition (schema, scalar, type, interface, union, enum \
+                     or input)",
+                )
+            }
+        };
+        self.bump()?;
+        let name = match kind {
+            TypeKind::Schema => String::new(),
+            _ => self.name("the name of the type")?,
+        };
+        let mut interfaces = Vec::new();
+        if matches!(kind, TypeKind::Object | TypeKind::Interface)
+            && self.eat(Tok::Name("implements"))?
+        {
+            self.eat(Tok::Amp)?;
+            loop {
+                interfaces.push(self.name("the name of an interface")?);
+                if !self.eat(Tok::Amp)? {
+                    break;
+                }
+            }
+        }
+        let directives = self.directives(true)?;
+        let mut fields = Vec::new();
+        let mut members = Vec::new();
+        match kind {
+            TypeKind::Scalar => (),
+            TypeKind::Union => {
+                if self.eat(Tok::Eq)? {
+                    self.eat(Tok::Pipe)?;
+                    loop {
+                        members.push(self.name("the name of a member type")?);
+                        if !self.eat(Tok::Pipe)? {
+                            break;
+                        }
+                    }
+                }
+            }
+            // A `schema` block must have its operations; the fields of any
+            // other definition may be left out with their braces.
+            _ if kind == TypeKind::Schema || self.tok == Tok::LBrace => {
+                self.expect(Tok::LBrace, "'{'")?;
+                loop {
+                    fields.push(self.field_definition(kind)?);
+                    if self.eat(Tok::RBrace)? {
+                        break;
+                    }
+                }
+            }
+            _ => (),
+        }
+        Ok(TypeDefinition {
+            kind,
+            description,
+            name,
+            interfaces,
+            directives,
+            fields,
+            members,
+            pos,
+        })
+    }
+
+    /// One entry between the braces of a definition of kind `kind`.
+    fn field_definition(&mut self, kind: TypeKind) -> Result<FieldDefinition, ParseError> {
+        let description = self.description()?;
+        let pos = self.pos;
+        let name = self.name(match kind {
+            TypeKind::Enum => "the name of an enum value",
+            TypeKind::Schema => "an operation (query, mutation or subscription)",
+            _ => "the name of a field",
+        })?;
+        let mut arguments = Vec::new();
+        if matches!(kind, TypeKind::Object | TypeKind::Interface) && self.eat(Tok::LParen)? {
+            loop {
+                arguments.push(self.input_value_definition()?);
+                if self.eat(Tok::RParen)? {
+                    break;
+                }
+            }
+        }
+        let ty = if kind == TypeKind::Enum {
+            None
+        } else {
+            self.expect(Tok::Colon, "':' and a type")?;
+            Some(self.type_expr()?)
+        };
+        let default = if kind == TypeKind::Input && self.eat(Tok::Eq)? {
+            Some(self.value(true, 1)?)
+        } else {
+            None
+        };
+        let directives = self.directives(true)?;
+        Ok(FieldDefinition {
+            description,
+            name,
+            arguments,
+            ty,
+            default,
+            directives,
+            pos,
+        })
+    }
+
+    fn input_value_definition(&mut self) -> Result<InputValueDefinition, ParseError> {
+        let description = self.description()?;
+        let pos = self.pos;
+        let name = self.name("the name of an argument")?;
+        self.expect(Tok::Colon, "':' and the argument's type")?;
+        let ty = self.type_expr()?;
+        let default = if self.eat(Tok::Eq)? {
+            Some(self.value(true, 1)?)
+        } else {
+            None
+        };
+        let directives = self.directives(true)?;
+        Ok(InputValueDefinition {
+            description,
+            name,
+            ty,
+            default,
+            directives,
+            pos,
+        })
     }
 }
 

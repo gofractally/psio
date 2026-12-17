@@ -1,0 +1,149 @@
+{
+  "queries": [
+    {
+      "bound": "{}",
+      "calls": [
+        {
+          "answer": "004e000000040000000400000008000000080000002e0000000800000017000000090a0000000000000009041e00000009140000000000000009043c0000000301030b0a000000000000001400000000000000",
+          "request": "45eccf241a85b517700100020f00000000300b0000030187001004000100001001000000011003000100020003000000000000000000020000000000",
+          "response": "{\"data\":{\"transfers\":{\"edges\":[{\"cursor\":10,\"node\":{\"amount\":30}},{\"cursor\":20,\"node\":{\"amount\":60}}],\"pageInfo\":{\"hasNextPage\":true,\"startCursor\":10,\"endCursor\":20}}}}",
+          "variables": "{}"
+        },
+        {
+          "answer": "004e000000040000000400000008000000080000002e0000000800000017000000090a0000000000000009041e00000009140000000000000009043c0000000301030b0a000000000000001400000000000000",
+          "request": "45eccf241a85b517700100020f00000000300b000003018700100400010000100100000001100300010002000300000000000000000002000600000002000000",
+          "response": "{\"data\":{\"transfers\":{\"edges\":[{\"cursor\":10,\"node\":{\"amount\":30}},{\"cursor\":20,\"node\":{\"amount\":60}}],\"pageInfo\":{\"hasNextPage\":true,\"startCursor\":10,\"endCursor\":20}}}}",
+          "variables": "{\"first\":2}"
+        },
+        {
+          "answer": "004e000000040000000400000008000000080000002e0000000800000017000000091e0000000000000009045a0000000928000000000000000904780000000301030b1e000000000000002800000000000000",
+          "request": "45eccf241a85b517700100020f00000000300b0000030187001004000100001001000000011003000100020003000000000000000000020006000a00020000001400000000000000",
+          "response": "{\"data\":{\"transfers\":{\"edges\":[{\"cursor\":30,\"node\":{\"amount\":90}},{\"cursor\":40,\"node\":{\"amount\":120}}],\"pageInfo\":{\"hasNextPage\":true,\"startCursor\":30,\"endCursor\":40}}}}",
+          "variables": "{\"first\":2,\"after\":20}"
+        },
+        {
+          "answer": "003b000000040000000400000008000000080000001b000000040000000932000000000000000904960000000300030b32000000000000003200000000000000",
+          "request": "45eccf241a85b517700100020f00000000300b0000030187001004000100001001000000011003000100020003000000000000000000020006000a00020000002800000000000000",
+          "response": "{\"data\":{\"transfers\":{\"edges\":[{\"cursor\":50,\"node\":{\"amount\":150}}],\"pageInfo\":{\"hasNextPage\":false,\"startCursor\":50,\"endCursor\":50}}}}",
+          "variables": "{\"first\":2,\"after\":40}"
+        },
+        {
+          "answer": "001600000004000000040000000800000008000000080000000100",
+          "request": "45eccf241a85b517700100020f00000000300b0000030187001004000100001001000000011003000100020003000000000000000000020006000a00020000003200000000000000",
+          "response": "{\"data\":{\"transfers\":{\"edges\":[],\"pageInfo\":{\"hasNextPage\":false,\"startCursor\":null,\"endCursor\":null}}}}",
+          "variables": "{\"first\":2,\"after\":50}"
+        },
+        {
+          "answer": "003b000000040000000400000008000000080000001b000000040000000928000000000000000904780000000301030b28000000000000002800000000000000",
+          "request": "45eccf241a85b517700100020f00000000300b0000030187001004000100001001000000011003000100020003000000000000000000020006000a00010000002300000000000000",
+          "response": "{\"data\":{\"transfers\":{\"edges\":[{\"cursor\":40,\"node\":{\"amount\":120}}],\"pageInfo\":{\"hasNextPage\":true,\"startCursor\":40,\"endCursor\":40}}}}",
+          "variables": "{\"first\":1,\"after\":35}"
+        },
+        {
+          "answer": "004e000000040000000400000008000000080000002e0000000800000017000000090a0000000000000009041e00000009140000000000000009043c0000000301030b0a000000000000001400000000000000",
+          "request": "45eccf241a85b517700100020f00000000300b0000030187001004000100001001000000011003000100020003000000000000000000020000000100",
+          "response": "{\"data\":{\"transfers\":{\"edges\":[{\"cursor\":10,\"node\":{\"amount\":30}},{\"cursor\":20,\"node\":{\"amount\":60}}],\"pageInfo\":{\"hasNextPage\":true,\"startCursor\":10,\"endCursor\":20}}}}",
+          "variables": "{\"after\":null}"
+        },
+        {
+          "answer": "001600000004000000040000000800000008000000080000000100",
+          "request": "45eccf241a85b517700100020f00000000300b0000030187001004000100001001000000011003000100020003000000000000000000020006000a0005000000ffffffffffffffff",
+          "response": "{\"data\":{\"transfers\":{\"edges\":[],\"pageInfo\":{\"hasNextPage\":false,\"startCursor\":null,\"endCursor\":null}}}}",
+          "variables": "{\"first\":5,\"after\":\"18446744073709551615\"}"
+        }
+      ],
+      "graphql": "query($first: Int, $after: UInt64) {\n  transfers(first: $first, after: $after) {\n    edges {\n      cursor\n      node {\n        amount\n      }\n    }\n    pageInfo {\n      hasNextPage\n      startCursor\n      endCursor\n    }\n  }\n}",
+      "name": "an integer cursor",
+      "parameters": [
+        {
+          "default": false,
+          "name": "first",
+          "nullable": true,
+          "required": false,
+          "type": "Int"
+        },
+        {
+          "default": false,
+          "name": "after",
+          "nullable": true,
+          "required": false,
+          "type": "UInt64"
+        }
+      ],
+      "query": "700100020f00000000300b0000030187001004000100001001000000011003000100020003000000000000000000",
+      "signature": "45eccf241a85b517",
+      "text": "query($first: Int, $after: UInt64) {\n  transfers(first: $first, after: $after) { edges { cursor node { amount } } pageInfo { hasNextPage startCursor endCursor } }\n}"
+    },
+    {
+      "bound": "{}",
+      "calls": [
+        {
+          "answer": "00eb00000004000000040000000800000008000000cb00000014000000370000005a0000007d000000a00000000c000000000000000000000a0c00000004000000040000007472616e736665722031300c00000000000000000000140c00000004000000040000007472616e736665722032300c000000000000000000001e0c00000004000000040000007472616e736665722033300c00000000000000000000280c00000004000000040000007472616e736665722034300c00000000000000000000320c00000004000000040000007472616e736665722035300300030b000000000000000a0000000000000032",
+          "request": "16a2131e623290ae700100010e00000001300b000083001004000100001001000100011003000100020003000000000001000000",
+          "response": "{\"data\":{\"byKey\":{\"edges\":[{\"cursor\":\"000000000000000A\",\"node\":{\"memo\":\"transfer 10\"}},{\"cursor\":\"0000000000000014\",\"node\":{\"memo\":\"transfer 20\"}},{\"cursor\":\"000000000000001E\",\"node\":{\"memo\":\"transfer 30\"}},{\"cursor\":\"0000000000000028\",\"node\":{\"memo\":\"transfer 40\"}},{\"cursor\":\"0000000000000032\",\"node\":{\"memo\":\"transfer 50\"}}],\"pageInfo\":{\"hasNextPage\":false,\"startCursor\":\"000000000000000A\",\"endCursor\":\"0000000000000032\"}}}}",
+          "variables": "{}"
+        },
+        {
+          "answer": "00760000000400000004000000080000000800000056000000080000002b0000000c000000000000000000000a0c00000004000000040000007472616e736665722031300c00000000000000000000140c00000004000000040000007472616e736665722032300301030b000000000000000a0000000000000014",
+          "request": "16a2131e623290ae700100010e00000001300b000083001004000100001001000100011003000100020003000000000001000400000000000000001e",
+          "response": "{\"data\":{\"byKey\":{\"edges\":[{\"cursor\":\"000000000000000A\",\"node\":{\"memo\":\"transfer 10\"}},{\"cursor\":\"0000000000000014\",\"node\":{\"memo\":\"transfer 20\"}}],\"pageInfo\":{\"hasNextPage\":true,\"startCursor\":\"000000000000000A\",\"endCursor\":\"0000000000000014\"}}}}",
+          "variables": "{\"before\":\"000000000000001e\"}"
+        },
+        {
+          "answer": "001600000004000000040000000800000008000000080000000101",
+          "request": "16a2131e623290ae700100010e00000001300b0000830010040001000010010001000110030001000200030000000000010004000000000000000000",
+          "response": "{\"data\":{\"byKey\":{\"edges\":[],\"pageInfo\":{\"hasNextPage\":true,\"startCursor\":null,\"endCursor\":null}}}}",
+          "variables": "{\"before\":\"0000000000000000\"}"
+        }
+      ],
+      "graphql": "query($before: TransferKey) {\n  byKey(before: $before) {\n    edges {\n      cursor\n      node {\n        memo\n      }\n    }\n    pageInfo {\n      hasNextPage\n      startCursor\n      endCursor\n    }\n  }\n}",
+      "name": "a cursor that is a scalar of the service",
+      "parameters": [
+        {
+          "default": false,
+          "name": "before",
+          "nullable": true,
+          "required": false,
+          "type": "TransferKey"
+        }
+      ],
+      "query": "700100010e00000001300b0000830010040001000010010001000110030001000200030000000000",
+      "signature": "16a2131e623290ae",
+      "text": "query($before: TransferKey) { byKey(before: $before) { edges { cursor node { memo } } pageInfo { hasNextPage startCursor endCursor } } }"
+    },
+    {
+      "bound": "{}",
+      "calls": [
+        {
+          "answer": "002f0000000400000004000000080000000800000017000000040000000400000004000000733130040000000400000001733130",
+          "request": "77a2e5f627616ea9700100000800000002100600001001000100011001000300",
+          "response": "{\"data\":{\"named\":{\"edges\":[{\"cursor\":\"s10\"}],\"pageInfo\":{\"endCursor\":\"s10\"}}}}",
+          "variables": "{}"
+        }
+      ],
+      "graphql": "{\n  named {\n    edges {\n      cursor\n    }\n    pageInfo {\n      endCursor\n    }\n  }\n}",
+      "name": "a text cursor beside them",
+      "parameters": [],
+      "query": "700100000800000002100600001001000100011001000300",
+      "signature": "77a2e5f627616ea9",
+      "text": "{ named { edges { cursor } pageInfo { endCursor } } }"
+    },
+    {
+      "bound": "{}",
+      "calls": [
+        {
+          "answer": "001600000004000000040000000800000008000000080000000101",
+          "request": "a06256e8a07c895f700100000c000800003007000100008500000210010000000110020000000300ffffffffffffffff",
+          "response": "{\"data\":{\"transfers\":{\"nodes\":[],\"pageInfo\":{\"hasPreviousPage\":true,\"endCursor\":null}}}}",
+          "variables": "{}"
+        }
+      ],
+      "graphql": "{\n  transfers(first: 1, after: 18446744073709551615) {\n    nodes {\n      amount\n    }\n    pageInfo {\n      hasPreviousPage\n      endCursor\n    }\n  }\n}",
+      "name": "a cursor written in the query",
+      "parameters": [],
+      "query": "700100000c000800003007000100008500000210010000000110020000000300ffffffffffffffff",
+      "signature": "a06256e8a07c895f",
+      "text": "{ transfers(first: 1, after: 18446744073709551615) { nodes { amount } pageInfo { hasPreviousPage endCursor } } }"
+    }
+  ]
+}

@@ -226,6 +226,13 @@ mod graphql_macro;
 
 /// The fields of a struct as a GraphQL object type (`psio::graphql`):
 /// `#[graphql(skip)]`, `#[graphql(name = "..")]`, `#[graphql(complex)]`.
+///
+/// The doc comment of the struct and of each field is its GraphQL
+/// description (the `///` lines joined, their common leading space
+/// removed, Markdown kept as written); `#[graphql(desc = "..")]` gives one
+/// in the comment's place, and `#[graphql(deprecated = "why")]` marks a
+/// field `@deprecated`. Descriptions are in the SDL and in introspection
+/// only: not in the published schema's bytes, not in a field's signature.
 #[proc_macro_derive(GraphqlObject, attributes(graphql, pql))]
 pub fn derive_graphql_object(input: TokenStream) -> TokenStream {
     graphql_macro::derive(syn::parse_macro_input!(input as syn::DeriveInput))
@@ -237,6 +244,42 @@ pub fn derive_graphql_object(input: TokenStream) -> TokenStream {
 /// arguments (`psio::graphql`). `#[psio::graphql_object]`: the block is the
 /// whole object type; `#[psio::graphql_object(complex)]`: it adds methods to
 /// a type that derives `GraphqlObject` with `#[graphql(complex)]`.
+///
+/// # Descriptions
+///
+/// The doc comment of a method is the field's description, and the doc
+/// comment of a block that is a whole object type is the type's.
+/// `#[graphql(desc = "..")]` gives one in the comment's place;
+/// `#[graphql(deprecated = "why")]` marks the field `@deprecated`.
+///
+/// Rust takes no doc comment on a parameter, so an argument is described in
+/// one of two ways:
+///
+/// * an attribute on the parameter: `#[graphql(desc = "..")]`;
+/// * a bullet in the method's doc comment: a line of the form
+///   ``- `name`: text`` (the parameter's Rust name or its GraphQL name),
+///   continued by the indented lines that follow it. The bullet becomes
+///   the argument's description and is taken out of the field's; a bullet
+///   that names no parameter, or is inside a code block, stays. A heading
+///   `# Arguments` (or `Arguments:`) left with nothing under it goes too.
+///
+/// ```ignore
+/// /// The transfers of an account, newest first.
+/// ///
+/// /// - `first`: how many, 100 at most.
+/// /// - `after`: the cursor of the last transfer already seen
+/// ///   (`pageInfo.endCursor`).
+/// fn transfers(
+///     &self,
+///     #[graphql(desc = "Whose transfers.")] account: u64,
+///     first: Option<u32>,
+///     after: Option<u64>,
+/// ) -> Connection<Transfer, u64> { .. }
+/// ```
+///
+/// The attribute wins where an argument has both. None of this is in the
+/// published schema's bytes or in a field's signature: a query prepared
+/// against a schema is the same bytes whatever its comments say.
 #[proc_macro_attribute]
 pub fn graphql_object(args: TokenStream, item: TokenStream) -> TokenStream {
     graphql_macro::object(args.into(), syn::parse_macro_input!(item as syn::ItemImpl))
@@ -245,7 +288,8 @@ pub fn graphql_object(args: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// An enum of object types as a GraphQL union (`psio::graphql`): each
-/// variant holds one object type.
+/// variant holds one object type. The enum's doc comment is the union's
+/// description.
 #[proc_macro_derive(GraphqlUnion, attributes(graphql, pql))]
 pub fn derive_graphql_union(input: TokenStream) -> TokenStream {
     graphql_macro::derive_union(syn::parse_macro_input!(input as syn::DeriveInput))

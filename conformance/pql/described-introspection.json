@@ -1,0 +1,44 @@
+[
+  {
+    "name": "everything said",
+    "response": "{\"data\":{\"__schema\":{\"description\":null,\"types\":[{\"kind\":\"OBJECT\",\"name\":\"Query\",\"description\":\"The queries of the service.\\n\\nRead-only.\",\"specifiedByURL\":null,\"fields\":[{\"name\":\"account\",\"description\":\"The account with the number `id`, if there is one.\",\"args\":[{\"name\":\"id\",\"description\":\"the account's number.\"}],\"isDeprecated\":false,\"deprecationReason\":null},{\"name\":\"accounts\",\"description\":\"Accounts by name.\\n\\nSorted by name.\",\"args\":[{\"name\":\"prefix\",\"description\":\"what the name starts with;\\nmatched as written, `\\\"case\\\"` and all.\"},{\"name\":\"firstFew\",\"description\":\"how many, 10 at most.\"}],\"isDeprecated\":false,\"deprecationReason\":null},{\"name\":\"search\",\"description\":null,\"args\":[{\"name\":\"text\",\"description\":\"but the attribute is what is kept.\"},{\"name\":\"limit\",\"description\":null}],\"isDeprecated\":false,\"deprecationReason\":null},{\"name\":\"notes\",\"description\":\"A list that is not of the arguments stays:\\n\\n- `nothing`: no parameter has this name;\\n- plain bullets stay too.\\n\\n```text\\n- `n`: inside a code block nothing is taken\\n```\",\"args\":[{\"name\":\"n\",\"description\":null},{\"name\":\"firstName\",\"description\":\"by the argument's GraphQL name.\"}],\"isDeprecated\":false,\"deprecationReason\":null},{\"name\":\"block\",\"description\":\"A block comment\\nis a description too.\",\"args\":[],\"isDeprecated\":false,\"deprecationReason\":null},{\"name\":\"attribute\",\"description\":\"Said with the attribute `doc`.\",\"args\":[],\"isDeprecated\":false,\"deprecationReason\":null},{\"name\":\"plain\",\"description\":null,\"args\":[{\"name\":\"a\",\"description\":null}],\"isDeprecated\":false,\"deprecationReason\":null}]},{\"kind\":\"OBJECT\",\"name\":\"Account\",\"description\":\"An account.\",\"specifiedByURL\":null,\"fields\":[{\"name\":\"id\",\"description\":\"The account's number.\",\"args\":[],\"isDeprecated\":false,\"deprecationReason\":null},{\"name\":\"name\",\"description\":\"What it is called.\\n\\nShown as written: **not** unique, may hold \\\"quotes\\\" and a \\\\ backslash.\",\"args\":[],\"isDeprecated\":false,\"deprecationReason\":null},{\"name\":\"balance\",\"description\":null,\"args\":[],\"isDeprecated\":false,\"deprecationReason\":null},{\"name\":\"legacyName\",\"description\":\"The name before it was a handle.\",\"args\":[],\"isDeprecated\":true,\"deprecationReason\":\"use `name`\"},{\"name\":\"old\",\"description\":null,\"args\":[],\"isDeprecated\":true,\"deprecationReason\":\"No longer supported\"},{\"name\":\"flag\",\"description\":\"Said by the attribute.\",\"args\":[],\"isDeprecated\":false,\"deprecationReason\":null}]},{\"kind\":\"OBJECT\",\"name\":\"Token\",\"description\":null,\"specifiedByURL\":null,\"fields\":[{\"name\":\"id\",\"description\":null,\"args\":[],\"isDeprecated\":false,\"deprecationReason\":null}]},{\"kind\":\"UNION\",\"name\":\"Found\",\"description\":\"What a search finds.\",\"specifiedByURL\":null,\"fields\":null},{\"kind\":\"SCALAR\",\"name\":\"Int\",\"description\":null,\"specifiedByURL\":null,\"fields\":null},{\"kind\":\"SCALAR\",\"name\":\"Float\",\"description\":null,\"specifiedByURL\":null,\"fields\":null},{\"kind\":\"SCALAR\",\"name\":\"String\",\"description\":null,\"specifiedByURL\":null,\"fields\":null},{\"kind\":\"SCALAR\",\"name\":\"Boolean\",\"description\":null,\"specifiedByURL\":null,\"fields\":null},{\"kind\":\"SCALAR\",\"name\":\"ID\",\"description\":null,\"specifiedByURL\":null,\"fields\":null},{\"kind\":\"SCALAR\",\"name\":\"Amount\",\"description\":\"An amount, in the token's smallest unit.\",\"specifiedByURL\":\"https://example.org/amount\",\"fields\":null}]}}}",
+    "text": "query IntrospectionQuery {\n  __schema {\n    description\n    types {\n      kind name description specifiedByURL\n      fields(includeDeprecated: true) { name description args { name description } isDeprecated deprecationReason }\n    }\n  }\n}",
+    "variables": "{}"
+  },
+  {
+    "name": "a type and its current fields",
+    "response": "{\"data\":{\"__type\":{\"description\":\"An account.\",\"fields\":[{\"name\":\"id\",\"description\":\"The account's number.\",\"isDeprecated\":false},{\"name\":\"name\",\"description\":\"What it is called.\\n\\nShown as written: **not** unique, may hold \\\"quotes\\\" and a \\\\ backslash.\",\"isDeprecated\":false},{\"name\":\"balance\",\"description\":null,\"isDeprecated\":false},{\"name\":\"flag\",\"description\":\"Said by the attribute.\",\"isDeprecated\":false}]}}}",
+    "text": "{ __type(name: \"Account\") { description fields { name description isDeprecated } } }",
+    "variables": "{}"
+  },
+  {
+    "name": "deprecated fields when asked for",
+    "response": "{\"data\":{\"__type\":{\"all\":[{\"name\":\"id\",\"deprecationReason\":null},{\"name\":\"name\",\"deprecationReason\":null},{\"name\":\"balance\",\"deprecationReason\":null},{\"name\":\"legacyName\",\"deprecationReason\":\"use `name`\"},{\"name\":\"old\",\"deprecationReason\":\"No longer supported\"},{\"name\":\"flag\",\"deprecationReason\":null}],\"current\":[{\"name\":\"id\"},{\"name\":\"name\"},{\"name\":\"balance\"},{\"name\":\"flag\"}]}}}",
+    "text": "{ __type(name: \"Account\") { all: fields(includeDeprecated: true) { name deprecationReason } current: fields(includeDeprecated: false) { name } } }",
+    "variables": "{}"
+  },
+  {
+    "name": "arguments",
+    "response": "{\"data\":{\"__type\":{\"fields\":[{\"name\":\"account\",\"args\":[{\"name\":\"id\",\"description\":\"the account's number.\"}]},{\"name\":\"accounts\",\"args\":[{\"name\":\"prefix\",\"description\":\"what the name starts with;\\nmatched as written, `\\\"case\\\"` and all.\"},{\"name\":\"firstFew\",\"description\":\"how many, 10 at most.\"}]},{\"name\":\"search\",\"args\":[{\"name\":\"text\",\"description\":\"but the attribute is what is kept.\"},{\"name\":\"limit\",\"description\":null}]},{\"name\":\"notes\",\"args\":[{\"name\":\"n\",\"description\":null},{\"name\":\"firstName\",\"description\":\"by the argument's GraphQL name.\"}]},{\"name\":\"block\",\"args\":[]},{\"name\":\"attribute\",\"args\":[]},{\"name\":\"plain\",\"args\":[{\"name\":\"a\",\"description\":null}]}]}}}",
+    "text": "{ __type(name: \"Query\") { fields { name args { name description } } } }",
+    "variables": "{}"
+  },
+  {
+    "name": "a scalar",
+    "response": "{\"data\":{\"__type\":{\"kind\":\"SCALAR\",\"name\":\"Amount\",\"description\":\"An amount, in the token's smallest unit.\",\"specifiedByURL\":\"https://example.org/amount\"}}}",
+    "text": "{ __type(name: \"Amount\") { kind name description specifiedByURL } }",
+    "variables": "{}"
+  },
+  {
+    "name": "a union",
+    "response": "{\"data\":{\"__type\":{\"kind\":\"UNION\",\"description\":\"What a search finds.\",\"possibleTypes\":[{\"name\":\"Account\",\"description\":\"An account.\"},{\"name\":\"Token\",\"description\":null}]}}}",
+    "text": "{ __type(name: \"Found\") { kind description possibleTypes { name description } } }",
+    "variables": "{}"
+  },
+  {
+    "name": "a wrapped type has no description",
+    "response": "{\"data\":{\"__type\":{\"fields\":[{\"type\":{\"description\":\"An account.\",\"specifiedByURL\":null,\"ofType\":null}},{\"type\":{\"description\":null,\"specifiedByURL\":null,\"ofType\":{\"description\":null}}},{\"type\":{\"description\":null,\"specifiedByURL\":null,\"ofType\":{\"description\":null}}},{\"type\":{\"description\":null,\"specifiedByURL\":null,\"ofType\":{\"description\":null}}},{\"type\":{\"description\":null,\"specifiedByURL\":null,\"ofType\":{\"description\":null}}},{\"type\":{\"description\":null,\"specifiedByURL\":null,\"ofType\":{\"description\":null}}},{\"type\":{\"description\":null,\"specifiedByURL\":null,\"ofType\":{\"description\":null}}}]}}}",
+    "text": "{ __type(name: \"Query\") { fields { type { description specifiedByURL ofType { description } } } } }",
+    "variables": "{}"
+  }
+]

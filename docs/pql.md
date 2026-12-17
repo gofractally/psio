@@ -20,7 +20,9 @@ answer, and the rules both sides follow. It covers
 5. [a handle instead of the query](#7-a-handle-instead-of-the-query) (designed, not built);
 6. [the conformance corpus](#8-conformance);
 7. [what a service guarantees](#9-what-a-service-guarantees): the safety
-   rules, in one place.
+   rules, in one place;
+8. [what a schema says about itself](#10-descriptions) (descriptions,
+   which are not on the wire) and [the type of a cursor](#11-the-type-of-a-cursor).
 
 The implementations: Rust `psio::graphql` (service and client), C++
 `psio/graphql/pql.hpp` (service) and `pql_client.hpp` (client), TypeScript
@@ -628,3 +630,104 @@ request, whoever wrote its bytes, and in every implementation.
    of its type, a member the type does not have, a query with parameters
    and no values); what a service will not run, it answers `1` with the
    reason or `2`. Nothing is dropped silently on either side.
+
+## 10. Descriptions
+
+A service's schema can say what its types, fields, arguments and scalars
+are, that a field is deprecated and why, and where a scalar is specified.
+In Rust these are the doc comments of the service's types
+(`#[derive(GraphqlObject)]`, `#[psio::graphql_object]`: see the macros'
+documentation for the convention that describes an argument), and
+`#[graphql(deprecated = "..")]`, `graphql_scalar!(T, doc = "..",
+specified_by = "..")`.
+
+**None of it is on the wire or in the schema a query is compiled against.**
+The published schema (`GqlSchema::to_bytes`) is the same bytes with and
+without descriptions, a field's signature does not see them, and so a
+prepared query, its signature and its requests are the same too. A test
+holds this (`rust/psio/tests/graphql_descriptions.rs`: the same service
+written twice, with and without).
+
+Descriptions travel in two places only:
+
+* **The SDL text.** `to_sdl` writes them as GraphQL has them: a description
+  before the type, field, argument or scalar it describes (`"text"` for one
+  line with no quote or backslash, else a `"""` block string, a `"""`
+  inside it written `\"""`; a text a block string would change, such as
+  one that starts with a blank line, is a string with escapes), then
+  `@deprecated(reason: "..")` after a field and `@specifiedBy(url: "..")`
+  after a scalar. The arguments of a field are one per line when one of
+  them is described. A schema that says nothing is written as before.
+* **Introspection**: `description`, `isDeprecated`, `deprecationReason`
+  (a deprecated field is listed only with `fields(includeDeprecated:
+  true)`), `specifiedByURL`.
+
+A client that loaded a schema from bytes gets the descriptions from the
+service's SDL: `GqlSchema::describe(sdl)` (Rust), `describeSchema(schema,
+sdl)` (TypeScript). Both parse the text with their own SDL parser
+(`parser::parse_schema`, `parseGraphqlSchema`) and match by name; `to_sdl`
+of the result is the text again. The TypeScript type generator then writes
+them as JSDoc comments (`pql-prepare.mjs --sdl schema.graphql`): each member
+of `<Name>Data` has the description of the field it answers, each variable
+that of the argument it is given to. The artifact carries them in an
+optional `descriptions` member (and `description` per parameter) that only
+the generator reads.
+
+The model has enums and input records only as scalars, so an enum's values
+and an input record's members have no description of their own; the scalar
+has one.
+
+| | SDL with descriptions | introspection | reads them from SDL | generated types |
+|---|---|---|---|---|
+| Rust | yes | yes | `GqlSchema::describe` | (Rust doc comments: not yet) |
+| TypeScript | yes | yes | `describeSchema` | JSDoc |
+| C++ `pql_client.hpp` | no: writes none | answers `null` | no | n/a |
+| Python `psio.pql` | no: writes none | answers `null` | no | n/a |
+
+(C++ and Python read the described schema's bytes as any schema: Python is
+tested against `described-schema.bare.graphql`.)
+
+(The C++ GraphQL engine, `docs/graphql.md`, has descriptions of its own
+from `psio::graphql::doc`; what is missing in C++ is carrying them through
+the pql client, and a published schema has none to carry.)
+
+Vectors: `conformance/pql/described-schema.bin` (the bytes, which say
+nothing), `described-schema.bare.graphql` (the SDL of the bytes alone),
+`described-schema.graphql` (the service's SDL) and
+`described-introspection.json` (answers once the schema has that text).
+
+## 11. The type of a cursor
+
+A connection's cursor is a value of the type the schema gives it. It was
+always `String`; with compiled queries and packed answers it need not be
+text, and a service can make it the key of the row: eight bytes for a
+`UInt64` where an encoded string was, a `before` / `after` argument of the
+same type (so a malformed cursor is refused when the query is compiled or
+the request made, not by the service), and a value a client can compute.
+
+Rust: `Connection<T, C>`, `Edge<T, C>`, `PageInfo<C>`, `C` any scalar;
+`String` is the default. The GraphQL names say the cursor, since two
+connections of one node type with different cursors are different types:
+
+```text
+Connection<Balance>            BalanceConnection            BalanceEdge            PageInfo
+Connection<Transfer, u64>      TransferConnectionByUInt64   TransferEdgeByUInt64   PageInfoByUInt64
+Connection<Transfer, Key>      TransferConnectionByKey      TransferEdgeByKey      PageInfoByKey
+```
+
+`By` and the cursor's scalar name, after the name the type has with a text
+cursor; nothing for `String`. A connection with a `String` cursor is byte
+for byte what it was: the same type names, field signatures, schema bytes
+and answers (`rust/psio/tests/graphql_typed_cursors.rs` holds it against
+bytes recorded before the change and against `prepared-schema.bin`).
+
+Nothing on the wire is new: a cursor is a leaf like any other, and a client
+that reads a schema's leaves by their wire types packs and reads it without
+knowing it is a cursor. Vectors: `conformance/pql/cursor-schema.bin`,
+`cursor-schema.graphql` and `cursors.json` (rows as in `prepared.json`): an
+integer cursor paged to the end and past it, a cursor that is a scalar of
+the service's own, and a text cursor beside them. The Rust, TypeScript and
+Python clients are tested against them (the TypeScript generator types a
+`UInt64` cursor `number | string`, as any 64-bit integer); the C++ client
+is not yet (its corpus test reads `prepared.json` only), and the C++
+service's `psio::graphql::connection` builds `String` cursors only.

@@ -9,6 +9,15 @@
 //! An object type is a list of *slots*: its fields in declaration order, then
 //! its methods. A field the type hides (`#[graphql(skip)]`) keeps its slot
 //! and has no entry, so a slot is a stable index into the type's handlers.
+//!
+//! **Descriptions are not part of the published schema.** A type, a field
+//! and an argument may carry a description, a field a deprecation reason, a
+//! scalar a description and the URL of its specification. They are read by
+//! [`to_sdl`](super::to_sdl) and by introspection and by nothing else: they
+//! are not in the bytes of [`GqlSchema::to_bytes`] (the schema a query is
+//! compiled against is as small with them as without), not in a field's
+//! signature, and so not in a prepared query's. A schema read from bytes has
+//! none; [`GqlSchema::describe`] gives it those of the service's SDL text.
 
 use crate::pssz::PsszResult;
 use crate::pssz_schema_ir::{AnyType, Schema, SchemaBuilder};
@@ -39,6 +48,9 @@ pub struct Arg {
     pub type_name: String,
     /// May be left out or null.
     pub optional: bool,
+    /// What the argument is. Not in the schema's bytes.
+    #[psio(skip)]
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, PsszPack, PsszUnpack)]
@@ -51,6 +63,13 @@ pub struct Field {
     /// (`exec::fold`): a constant of the service's code that changes when
     /// the field's name, type or arguments do.
     pub signature: u64,
+    /// What the field is. Not in the schema's bytes, nor in `signature`.
+    #[psio(skip)]
+    pub description: Option<String>,
+    /// Why the field should no longer be used, when it is deprecated. Not
+    /// in the schema's bytes, nor in `signature`.
+    #[psio(skip)]
+    pub deprecation: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, PsszPack, PsszUnpack)]
@@ -59,6 +78,9 @@ pub struct ObjectType {
     pub name: String,
     /// By slot; `None`: a hidden slot.
     pub slots: Vec<Option<Field>>,
+    /// What the type is. Not in the schema's bytes.
+    #[psio(skip)]
+    pub description: Option<String>,
 }
 
 impl ObjectType {
@@ -77,6 +99,20 @@ pub struct UnionType {
     pub name: String,
     /// The member object types, by the index a response carries.
     pub members: Vec<u32>,
+    /// What the union is. Not in the schema's bytes.
+    #[psio(skip)]
+    pub description: Option<String>,
+}
+
+/// What is said about a scalar: the model has scalars only as the names of
+/// leaves, so this is beside them. Not in the schema's bytes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScalarDoc {
+    pub name: String,
+    pub description: Option<String>,
+    /// The URL of the scalar's specification (`@specifiedBy(url: ..)`,
+    /// `specifiedByURL`).
+    pub specified_by: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, PsszPack, PsszUnpack)]
@@ -92,6 +128,10 @@ pub struct GqlSchema {
     pub mutation: Option<u32>,
     /// The wire type of `String` (what `__typename` is).
     pub string: AnyType,
+    /// The scalars something is said about, in order of first use. Not in
+    /// the schema's bytes.
+    #[psio(skip)]
+    pub scalars: Vec<ScalarDoc>,
 }
 
 impl GqlSchema {
@@ -106,6 +146,51 @@ impl GqlSchema {
         let schema = crate::pssz::decode_strict::<crate::pssz::Pssz, Self>(bytes)?;
         schema.check()?;
         Ok(schema)
+    }
+
+    /// What is said about the scalar `name`, if anything is.
+    pub fn scalar_doc(&self, name: &str) -> Option<&ScalarDoc> {
+        self.scalars.iter().find(|scalar| scalar.name == name)
+    }
+
+    /// Takes away everything said about the schema: every description,
+    /// deprecation and specification URL.
+    pub fn undescribe(&mut self) {
+        for object in &mut self.objects {
+            object.description = None;
+            for field in object.slots.iter_mut().flatten() {
+                field.description = None;
+                field.deprecation = None;
+                for arg in &mut field.args {
+                    arg.description = None;
+                }
+            }
+        }
+        for union in &mut self.unions {
+            union.description = None;
+        }
+        self.scalars.clear();
+    }
+
+    /// The schema with nothing said about it: what
+    /// [`GqlSchema::from_bytes`] gives for the bytes of `self`.
+    pub fn undescribed(mut self) -> Self {
+        self.undescribe();
+        self
+    }
+
+    /// Whether anything is said about the schema.
+    pub fn is_described(&self) -> bool {
+        !self.scalars.is_empty()
+            || self.unions.iter().any(|union| union.description.is_some())
+            || self.objects.iter().any(|object| {
+                object.description.is_some()
+                    || object.slots.iter().flatten().any(|field| {
+                        field.description.is_some()
+                            || field.deprecation.is_some()
+                            || field.args.iter().any(|arg| arg.description.is_some())
+                    })
+            })
     }
 
     fn check(&self) -> PsszResult<()> {
@@ -146,6 +231,7 @@ pub struct Registry {
     unions: Vec<UnionType>,
     object_names: HashMap<String, (u32, String)>,
     union_names: HashMap<String, u32>,
+    scalars: Vec<ScalarDoc>,
 }
 
 /// A Rust type's name without the references in it: `Connection<&Row>` and
@@ -172,7 +258,7 @@ impl Registry {
         // Reserve the index first: a type may hold itself through a list.
         let index = self.objects.len() as u32;
         self.object_names.insert(name.clone(), (index, rust_name::<T>()));
-        self.objects.push(ObjectType { name, slots: Vec::new() });
+        self.objects.push(ObjectType { name, slots: Vec::new(), description: T::description() });
         let slots = T::slots(self)?;
         self.objects[index as usize].slots = slots;
         Ok(index)
@@ -185,10 +271,22 @@ impl Registry {
         }
         let index = self.unions.len() as u32;
         self.union_names.insert(name.clone(), index);
-        self.unions.push(UnionType { name, members: Vec::new() });
+        self.unions.push(UnionType { name, members: Vec::new(), description: T::union_description() });
         let members = T::members(self)?;
         self.unions[index as usize].members = members;
         Ok(index)
+    }
+    /// Notes what a scalar's declaration says about it
+    /// (`graphql_scalar!(.., doc = .., specified_by = ..)`). The first to
+    /// say something about a name is kept.
+    pub fn describe_scalar(&mut self, name: &str, description: Option<&str>, specified_by: Option<&str>) {
+        if (description.is_some() || specified_by.is_some()) && !self.scalars.iter().any(|scalar| scalar.name == name) {
+            self.scalars.push(ScalarDoc {
+                name: name.into(),
+                description: description.map(String::from),
+                specified_by: specified_by.map(String::from),
+            });
+        }
     }
 }
 
@@ -199,6 +297,7 @@ fn registry() -> Registry {
         unions: Vec::new(),
         object_names: HashMap::new(),
         union_names: HashMap::new(),
+        scalars: Vec::new(),
     }
 }
 
@@ -211,6 +310,7 @@ fn finish(mut registry: Registry, query: u32, mutation: Option<u32>) -> PsszResu
         query,
         mutation,
         string,
+        scalars: registry.scalars,
     })
 }
 

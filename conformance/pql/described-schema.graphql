@@ -1,0 +1,82 @@
+"An amount, in the token's smallest unit."
+scalar Amount @specifiedBy(url: "https://example.org/amount")
+
+"""
+The queries of the service.
+
+Read-only.
+"""
+type Query {
+  "The account with the number `id`, if there is one."
+  account(
+    "the account's number."
+    id: Int!
+  ): Account
+  """
+  Accounts by name.
+
+  Sorted by name.
+  """
+  accounts(
+    """
+    what the name starts with;
+    matched as written, `"case"` and all.
+    """
+    prefix: String!
+    "how many, 10 at most."
+    firstFew: Int
+  ): [Account!]!
+  search(
+    "but the attribute is what is kept."
+    text: String!
+    limit: Int
+  ): [Found!]!
+  """
+  A list that is not of the arguments stays:
+
+  - `nothing`: no parameter has this name;
+  - plain bullets stay too.
+
+  ```text
+  - `n`: inside a code block nothing is taken
+  ```
+  """
+  notes(
+    n: Int!
+    "by the argument's GraphQL name."
+    firstName: String!
+  ): String!
+  """
+  A block comment
+  is a description too.
+  """
+  block: Boolean!
+  "Said with the attribute `doc`."
+  attribute: Boolean!
+  plain(a: Int!): Int!
+}
+
+"An account."
+type Account {
+  "The account's number."
+  id: Int!
+  """
+  What it is called.
+
+  Shown as written: **not** unique, may hold "quotes" and a \ backslash.
+  """
+  name: String!
+  balance: Amount!
+  "The name before it was a handle."
+  legacyName: String! @deprecated(reason: "use `name`")
+  old: Boolean! @deprecated(reason: "No longer supported")
+  "Said by the attribute."
+  flag: Boolean!
+}
+
+type Token {
+  id: Int!
+}
+
+"What a search finds."
+union Found = Account | Token

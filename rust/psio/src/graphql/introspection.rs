@@ -34,6 +34,13 @@
 //!   selects it. How deep the answer goes is how deep the query goes, which
 //!   the compiler and the executor bound (32 selection sets).
 //!
+//! What is said about the schema is answered from it: `description` of a
+//! type, a field, an argument and a scalar, `isDeprecated` and
+//! `deprecationReason` of a field (a deprecated field is listed only with
+//! `fields(includeDeprecated: true)`, as the specification has it), and
+//! `specifiedByURL` of a scalar. A schema loaded from bytes says nothing
+//! until it is given its SDL ([`GqlSchema::describe`]).
+//!
 //! The schema model has objects, unions and scalars, so those are the kinds
 //! reported; `enumValues`, `inputFields`, `interfaces` and the other fields
 //! of kinds that do not exist answer what the specification says they do for
@@ -197,22 +204,33 @@ impl<'a> TypeNode<'a> {
             Named::Union(index) => union_name(self.schema, index),
         })
     }
-    fn description(&self) -> Option<String> {
-        None
+    fn description(&self) -> Option<&'a str> {
+        if !self.bare() {
+            return None;
+        }
+        match self.named {
+            Named::Scalar(name) => self.schema.scalar_doc(name)?.description.as_deref(),
+            Named::Object(index) => self.schema.objects.get(index as usize)?.description.as_deref(),
+            Named::Union(index) => self.schema.unions.get(index as usize)?.description.as_deref(),
+        }
     }
     #[graphql(name = "specifiedByURL")]
-    fn specified_by_url(&self) -> Option<String> {
-        None
+    fn specified_by_url(&self) -> Option<&'a str> {
+        match self.named {
+            Named::Scalar(name) if self.bare() => self.schema.scalar_doc(name)?.specified_by.as_deref(),
+            _ => None,
+        }
     }
     /// The fields of an object, in slot order; hidden slots are not fields.
-    /// Nothing is deprecated, so `includeDeprecated` changes nothing.
+    /// A deprecated field is among them only when `includeDeprecated` is true.
     fn fields(&self, include_deprecated: Option<bool>) -> Option<Vec<FieldNode<'a>>> {
-        let _ = include_deprecated;
+        let all = include_deprecated == Some(true);
         let schema = self.schema;
         match self.named {
             Named::Object(index) if self.bare() => {
                 let object = schema.objects.get(index as usize)?;
-                Some(object.slots.iter().flatten().map(|field| FieldNode { schema, field }).collect())
+                let fields = object.slots.iter().flatten().filter(|field| all || field.deprecation.is_none());
+                Some(fields.map(|field| FieldNode { schema, field }).collect())
             }
             _ => None,
         }
@@ -262,22 +280,26 @@ impl<'a> FieldNode<'a> {
     fn name(&self) -> &'a str {
         &self.field.name
     }
-    fn description(&self) -> Option<String> {
-        None
+    fn description(&self) -> Option<&'a str> {
+        self.field.description.as_deref()
     }
     fn args(&self, include_deprecated: Option<bool>) -> Vec<InputValueNode<'a>> {
         let _ = include_deprecated;
-        self.field.args.iter().map(|arg| InputValueNode::new(&arg.name, TypeNode::of_arg(self.schema, arg))).collect()
+        self.field
+            .args
+            .iter()
+            .map(|arg| InputValueNode::new(&arg.name, arg.description.as_deref(), TypeNode::of_arg(self.schema, arg)))
+            .collect()
     }
     #[graphql(name = "type")]
     fn ty(&self) -> TypeNode<'a> {
         TypeNode::of_field(self.schema, &self.field.ty)
     }
     fn is_deprecated(&self) -> bool {
-        false
+        self.field.deprecation.is_some()
     }
-    fn deprecation_reason(&self) -> Option<String> {
-        None
+    fn deprecation_reason(&self) -> Option<&'a str> {
+        self.field.deprecation.as_deref()
     }
 }
 
@@ -286,7 +308,7 @@ impl<'a> FieldNode<'a> {
 #[graphql(crate = "crate", name = "__InputValue")]
 struct InputValueNode<'a> {
     name: &'a str,
-    description: Option<String>,
+    description: Option<&'a str>,
     #[graphql(name = "type")]
     ty: TypeNode<'a>,
     /// No argument has a default in the model: an optional argument that is
@@ -297,8 +319,8 @@ struct InputValueNode<'a> {
 }
 
 impl<'a> InputValueNode<'a> {
-    fn new(name: &'a str, ty: TypeNode<'a>) -> Self {
-        Self { name, description: None, ty, default_value: None, is_deprecated: false, deprecation_reason: None }
+    fn new(name: &'a str, description: Option<&'a str>, ty: TypeNode<'a>) -> Self {
+        Self { name, description, ty, default_value: None, is_deprecated: false, deprecation_reason: None }
     }
 }
 
@@ -331,7 +353,7 @@ impl<'a> DirectiveNode<'a> {
     fn args(&self, include_deprecated: Option<bool>) -> Vec<InputValueNode<'a>> {
         let _ = include_deprecated;
         let boolean = TypeNode { schema: self.schema, wrappers: vec![Wrap::NonNull], named: Named::Scalar("Boolean") };
-        vec![InputValueNode::new("if", boolean)]
+        vec![InputValueNode::new("if", None, boolean)]
     }
 }
 

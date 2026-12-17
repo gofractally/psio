@@ -7,7 +7,10 @@
 //!   aliases, and its argument values become literals. Compiling that text
 //!   gives the same pql and the same keys, so a query that was stored or
 //!   sent as bytes can be shown, logged or edited.
-//! * [`to_sdl`] writes the schema in GraphQL's schema definition language.
+//! * [`to_sdl`] writes the schema in GraphQL's schema definition language,
+//!   with what is said about it (descriptions, `@deprecated`,
+//!   `@specifiedBy`); [`GqlSchema::describe`] reads those back from the text
+//!   into a schema that was loaded from bytes, which carry none.
 //!
 //! Neither panics on any input: pql and keys may come from anywhere, so
 //! every unit, heap offset and schema index is checked, and nesting is
@@ -15,7 +18,8 @@
 
 use super::compile::Query;
 use super::exec::{ARGS, ON, PARAM_DEFAULT, PARAM_REQUIRED, SET, TYPENAME};
-use super::schema::{Field, FieldType, GqlSchema};
+use super::parser::{self, ParseError, TypeKind, Value};
+use super::schema::{Field, FieldType, GqlSchema, ScalarDoc};
 use crate::pssz::dynamic::json::{pssz_to_json_within, CustomHandlers};
 use crate::pssz::Pssz;
 use crate::pssz_schema_ir::{AnyType, AnyValue, Member, Object};
@@ -124,6 +128,69 @@ fn sdl_type(schema: &GqlSchema, mut ty: &FieldType, out: &mut String) {
     }
 }
 
+/// What a field is `@deprecated` with when the directive gives no reason.
+const NO_REASON: &str = "No longer supported";
+
+/// `text` as a GraphQL string in quotes, everything that needs it escaped.
+fn sdl_string(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if u32::from(c) < 0x20 || u32::from(c) == 0x7F => out.push_str(&format!("\\u{:04X}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Whether a block string can hold `text` exactly: reading one drops blank
+/// lines at either end and the indentation its lines share, takes `\r` for
+/// a line end, and has no escape for a control character. (A line of
+/// spaces only is written empty, so a text with one does not fit either.)
+fn fits_block_string(text: &str) -> bool {
+    let blank = |line: &str| line.bytes().all(|b| b == b' ' || b == b'\t');
+    let (first, last) = (text.split('\n').next().unwrap_or(""), text.rsplit('\n').next().unwrap_or(""));
+    !blank(first)
+        && !blank(last)
+        && !text.split('\n').any(|line| !line.is_empty() && blank(line))
+        && !text.chars().any(|c| (u32::from(c) < 0x20 && c != '\n' && c != '\t') || u32::from(c) == 0x7F)
+        // Written, every line is indented alike; one that is not blank and
+        // has no indentation of its own keeps the others' from being taken.
+        && text.split('\n').any(|line| !blank(line) && !line.starts_with([' ', '\t']))
+}
+
+/// A description, as GraphQL has it before what it describes: on its own
+/// line(s) at `indent`. One line with no quote or backslash in it is a
+/// string, `"text"`; anything else a block string, `"""` on lines of their
+/// own, with a `"""` inside written `\"""`. A text a block string cannot
+/// hold exactly (it starts or ends with a blank line, all its lines are
+/// indented, it has a control character) is a string with escapes.
+fn sdl_description(text: &str, indent: &str, out: &mut String) {
+    out.push_str(indent);
+    let plain = !text.chars().any(|c| c == '"' || c == '\\' || u32::from(c) < 0x20 || u32::from(c) == 0x7F);
+    if plain || !fits_block_string(text) {
+        sdl_string(text, out);
+        out.push('\n');
+        return;
+    }
+    out.push_str("\"\"\"\n");
+    for line in text.replace("\"\"\"", "\\\"\"\"").split('\n') {
+        // (A blank line is written empty: no trailing space.)
+        if !line.is_empty() {
+            out.push_str(indent);
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out.push_str(indent);
+    out.push_str("\"\"\"\n");
+}
+
 /// The schema in GraphQL's schema definition language.
 ///
 /// In order: a `schema { .. }` block when the roots are not the types named
@@ -131,6 +198,15 @@ fn sdl_type(schema: &GqlSchema, mut ty: &FieldType, out: &mut String) {
 /// define, in order of first use; each object type in schema order with its
 /// fields in slot order (hidden slots are left out); each union. The text
 /// depends on the schema alone, so equal schemas give equal text.
+///
+/// What is said about the schema is written the way GraphQL has it: a
+/// description before the type, field, argument or scalar it describes
+/// (a string for one plain line, else a block string), `@deprecated(reason:
+/// "..")` after a deprecated field, `@specifiedBy(url: "..")` after a scalar
+/// that has a specification. The arguments of a field are written one per
+/// line when one of them has a description, on the field's line otherwise.
+/// A schema with nothing said about it (one read from bytes) is written
+/// exactly as it was before there were descriptions.
 pub fn to_sdl(schema: &GqlSchema) -> String {
     let mut out = String::new();
     let query = object_name(schema, schema.query);
@@ -153,11 +229,23 @@ pub fn to_sdl(schema: &GqlSchema) -> String {
         out.push_str("\n}\n\n");
     }
     for scalar in custom_scalars(schema) {
+        let doc = schema.scalar_doc(scalar);
+        if let Some(description) = doc.and_then(|doc| doc.description.as_deref()) {
+            sdl_description(description, "", &mut out);
+        }
         out.push_str("scalar ");
         out.push_str(scalar);
+        if let Some(url) = doc.and_then(|doc| doc.specified_by.as_deref()) {
+            out.push_str(" @specifiedBy(url: ");
+            sdl_string(url, &mut out);
+            out.push(')');
+        }
         out.push_str("\n\n");
     }
     for object in &schema.objects {
+        if let Some(description) = &object.description {
+            sdl_description(description, "", &mut out);
+        }
         out.push_str("type ");
         out.push_str(&object.name);
         if object.slots.iter().flatten().next().is_none() {
@@ -167,12 +255,23 @@ pub fn to_sdl(schema: &GqlSchema) -> String {
         }
         out.push_str(" {\n");
         for field in object.slots.iter().flatten() {
+            if let Some(description) = &field.description {
+                sdl_description(description, "  ", &mut out);
+            }
             out.push_str("  ");
             out.push_str(&field.name);
             if !field.args.is_empty() {
+                // One per line when one is described, else on the field's line.
+                let described = field.args.iter().any(|arg| arg.description.is_some());
                 out.push('(');
                 for (i, arg) in field.args.iter().enumerate() {
-                    if i > 0 {
+                    if described {
+                        out.push('\n');
+                        if let Some(description) = &arg.description {
+                            sdl_description(description, "    ", &mut out);
+                        }
+                        out.push_str("    ");
+                    } else if i > 0 {
                         out.push_str(", ");
                     }
                     out.push_str(&arg.name);
@@ -182,15 +281,23 @@ pub fn to_sdl(schema: &GqlSchema) -> String {
                         out.push('!');
                     }
                 }
-                out.push(')');
+                out.push_str(if described { "\n  )" } else { ")" });
             }
             out.push_str(": ");
             sdl_type(schema, &field.ty, &mut out);
+            if let Some(reason) = &field.deprecation {
+                out.push_str(" @deprecated(reason: ");
+                sdl_string(reason, &mut out);
+                out.push(')');
+            }
             out.push('\n');
         }
         out.push_str("}\n\n");
     }
     for union in &schema.unions {
+        if let Some(description) = &union.description {
+            sdl_description(description, "", &mut out);
+        }
         out.push_str("union ");
         out.push_str(&union.name);
         for (i, member) in union.members.iter().enumerate() {
@@ -204,6 +311,81 @@ pub fn to_sdl(schema: &GqlSchema) -> String {
         out.pop();
     }
     out
+}
+
+/// The string a directive gives its argument `name`, if it does.
+fn directive_text<'d>(directives: &'d [parser::Directive], directive: &str, name: &str) -> Option<Option<&'d str>> {
+    let found = directives.iter().find(|d| d.name == directive)?;
+    Some(found.arguments.iter().find_map(|(argument, value)| match value {
+        Value::String(text) if argument == name => Some(text.as_str()),
+        _ => None,
+    }))
+}
+
+impl GqlSchema {
+    /// Gives the schema what its SDL text says about it: the descriptions
+    /// of its types, fields, arguments and scalars, `@deprecated` on its
+    /// fields and `@specifiedBy` on its scalars. What was said before is
+    /// replaced.
+    ///
+    /// This is how a client that loaded a schema from its bytes
+    /// ([`GqlSchema::from_bytes`]), which carry no descriptions, gets them:
+    /// from the text [`to_sdl`] wrote for the service's own schema. For a
+    /// schema and that text, `to_sdl` of the result is the text again.
+    ///
+    /// Only what is said is taken: the text is parsed
+    /// ([`parser::parse_schema`]) and matched by name, a definition the
+    /// schema does not have is passed over, and the types written in the
+    /// text are not compared with the schema's. `Err`: the text is not SDL.
+    pub fn describe(&mut self, sdl: &str) -> Result<(), ParseError> {
+        let document = parser::parse_schema(sdl)?;
+        self.undescribe();
+        for definition in &document.definitions {
+            match definition.kind {
+                TypeKind::Object => {
+                    let Some(object) = self.objects.iter_mut().find(|object| object.name == definition.name) else {
+                        continue;
+                    };
+                    object.description.clone_from(&definition.description);
+                    for described in &definition.fields {
+                        let Some(field) = object.slots.iter_mut().flatten().find(|field| field.name == described.name)
+                        else {
+                            continue;
+                        };
+                        field.description.clone_from(&described.description);
+                        field.deprecation = directive_text(&described.directives, "deprecated", "reason")
+                            .map(|reason| reason.unwrap_or(NO_REASON).to_string());
+                        for argument in &described.arguments {
+                            if let Some(arg) = field.args.iter_mut().find(|arg| arg.name == argument.name) {
+                                arg.description.clone_from(&argument.description);
+                            }
+                        }
+                    }
+                }
+                TypeKind::Union => {
+                    if let Some(union) = self.unions.iter_mut().find(|union| union.name == definition.name) {
+                        union.description.clone_from(&definition.description);
+                    }
+                }
+                TypeKind::Scalar => {
+                    let specified_by =
+                        directive_text(&definition.directives, "specifiedBy", "url").flatten().map(String::from);
+                    if (definition.description.is_some() || specified_by.is_some())
+                        && self.scalar_doc(&definition.name).is_none()
+                    {
+                        self.scalars.push(ScalarDoc {
+                            name: definition.name.clone(),
+                            description: definition.description.clone(),
+                            specified_by,
+                        });
+                    }
+                }
+                // The model has none of these.
+                TypeKind::Schema | TypeKind::Interface | TypeKind::Enum | TypeKind::Input => (),
+            }
+        }
+        Ok(())
+    }
 }
 
 // ── pql to GraphQL ──────────────────────────────────────────────────────────

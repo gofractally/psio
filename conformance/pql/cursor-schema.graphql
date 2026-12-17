@@ -1,0 +1,68 @@
+scalar UInt64
+
+scalar TransferKey
+
+type Query {
+  transfers(first: Int, after: UInt64): TransferConnectionByUInt64!
+  byKey(before: TransferKey): TransferConnectionByTransferKey!
+  named: TransferConnection!
+}
+
+type TransferConnectionByUInt64 {
+  edges: [TransferEdgeByUInt64!]!
+  pageInfo: PageInfoByUInt64!
+  nodes: [Transfer!]!
+}
+
+type TransferEdgeByUInt64 {
+  node: Transfer!
+  cursor: UInt64!
+}
+
+type Transfer {
+  amount: Int!
+  memo: String!
+}
+
+type PageInfoByUInt64 {
+  hasPreviousPage: Boolean!
+  hasNextPage: Boolean!
+  startCursor: UInt64
+  endCursor: UInt64
+}
+
+type TransferConnectionByTransferKey {
+  edges: [TransferEdgeByTransferKey!]!
+  pageInfo: PageInfoByTransferKey!
+  nodes: [Transfer!]!
+}
+
+type TransferEdgeByTransferKey {
+  node: Transfer!
+  cursor: TransferKey!
+}
+
+type PageInfoByTransferKey {
+  hasPreviousPage: Boolean!
+  hasNextPage: Boolean!
+  startCursor: TransferKey
+  endCursor: TransferKey
+}
+
+type TransferConnection {
+  edges: [TransferEdge!]!
+  pageInfo: PageInfo!
+  nodes: [Transfer!]!
+}
+
+type TransferEdge {
+  node: Transfer!
+  cursor: String!
+}
+
+type PageInfo {
+  hasPreviousPage: Boolean!
+  hasNextPage: Boolean!
+  startCursor: String
+  endCursor: String
+}

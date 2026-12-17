@@ -1,0 +1,26 @@
+scalar Amount
+
+type Query {
+  account(id: Int!): Account
+  accounts(prefix: String!, firstFew: Int): [Account!]!
+  search(text: String!, limit: Int): [Found!]!
+  notes(n: Int!, firstName: String!): String!
+  block: Boolean!
+  attribute: Boolean!
+  plain(a: Int!): Int!
+}
+
+type Account {
+  id: Int!
+  name: String!
+  balance: Amount!
+  legacyName: String!
+  old: Boolean!
+  flag: Boolean!
+}
+
+type Token {
+  id: Int!
+}
+
+union Found = Account | Token

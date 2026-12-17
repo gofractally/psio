@@ -130,7 +130,10 @@ impl Root {
             Ok(item(7))
         }
     }
-    /// A page of at most [`PAGE_CAP`] rows after the cursor `after`.
+    // A page of at most `PAGE_CAP` rows after the cursor `after`. (Not a
+    // doc comment: that would be the field's description, and the corpus's
+    // SDL is what every client writes from the schema's bytes, which carry
+    // none.)
     fn page(&self, first: Option<u32>, after: Option<String>) -> Connection<Item> {
         let start = after.and_then(|c| c.strip_prefix('c').and_then(|n| n.parse::<u32>().ok())).map_or(0, |n| n.saturating_add(1));
         let count = first.unwrap_or(2).min(PAGE_CAP);
@@ -139,8 +142,8 @@ impl Root {
     fn count(&self) -> u32 {
         self.counter.get()
     }
-    /// At most [`ROWS_CAP`] rows. Its page sizes are 16 and 8 bits wide: a
-    /// cost limit reads each at its own width.
+    // At most `ROWS_CAP` rows. Its page sizes are 16 and 8 bits wide: a
+    // cost limit reads each at its own width.
     fn rows(&self, first: Option<u16>, last: Option<u8>) -> Vec<Item> {
         let count = first.map(u32::from).or(last.map(u32::from)).unwrap_or(2).min(ROWS_CAP);
         (0..count).map(item).collect()

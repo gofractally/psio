@@ -454,6 +454,13 @@ impl<'q> Context<'q> {
     }
 }
 
+/// Whether `key` is that of `String` or `str`: a connection whose cursor is
+/// text has the names and the key it had before cursors were typed
+/// (`connection`).
+pub const fn is_text_key(key: u64) -> bool {
+    key == <String as Output>::KEY || key == <str as Output>::KEY
+}
+
 /// What a request gives a parameter.
 enum Given {
     /// A value, at this offset of the heap and the values after it.
@@ -525,6 +532,11 @@ pub trait Fields: Sized {
 /// An object type.
 pub trait Object: Fields {
     fn type_name() -> Cow<'static, str>;
+    /// What the type is, for its SDL and introspection (the derive gives
+    /// the type's doc comment). Not in the published schema's bytes.
+    fn description() -> Option<String> {
+        None
+    }
 }
 
 /// The methods an `impl` block adds to an object type
@@ -570,6 +582,10 @@ impl<T: Fields> Fields for &T {
 pub trait Union: Sized {
     const MEMBERS: usize;
     fn union_name() -> Cow<'static, str>;
+    /// What the union is, for its SDL and introspection.
+    fn union_description() -> Option<String> {
+        None
+    }
     /// The member object types, in variant order.
     fn members(registry: &mut Registry) -> PsszResult<Vec<u32>>;
     fn scan_member(index: usize, cx: &mut Context<'_>, begin: u32, end: u32, depth: u32) -> Res<Option<u64>>;
@@ -1130,9 +1146,15 @@ pub fn leaf_scan<T: PsszPack<Pssz> + ?Sized>(has_set: bool) -> Res<Option<u64>> 
 /// encoded as its PSSZ. The type needs `PsszPack`, `PsszUnpack` and
 /// `ToPsszSchema`. `graphql_scalar!(Money)` names the scalar `Money`;
 /// `graphql_scalar!(Money as "Decimal")` names it `Decimal`.
+///
+/// After either form, `doc = ".."` describes the scalar and
+/// `specified_by = ".."` gives the URL of its specification, in that order:
+/// `graphql_scalar!(Money as "Decimal", doc = "An amount.", specified_by = "https://..")`.
+/// Both are for the SDL (`@specifiedBy`) and introspection
+/// (`specifiedByURL`) only: neither is in the published schema's bytes.
 #[macro_export]
 macro_rules! graphql_scalar {
-    ($ty:ty as $name:expr) => {
+    (@impl $ty:ty, $name:expr, $doc:expr, $url:expr) => {
         impl $crate::graphql::Output for $ty {
             const FIXED: ::core::option::Option<usize> =
                 if <$ty as $crate::pssz::PsszPack<$crate::Pssz>>::IS_FIXED_SIZE {
@@ -1153,6 +1175,7 @@ macro_rules! graphql_scalar {
             fn field_type(
                 registry: &mut $crate::graphql::Registry,
             ) -> $crate::pssz::PsszResult<$crate::graphql::FieldType> {
+                registry.describe_scalar($name, $doc, $url);
                 ::core::result::Result::Ok($crate::graphql::FieldType::Leaf {
                     name: ::std::string::String::from($name),
                     wire: <$ty as $crate::pssz::schema_ir::ToPsszSchema>::schema(&mut registry.ir)?,
@@ -1182,6 +1205,7 @@ macro_rules! graphql_scalar {
             fn arg(
                 registry: &mut $crate::graphql::Registry,
             ) -> $crate::pssz::PsszResult<($crate::pssz::schema_ir::AnyType, bool)> {
+                registry.describe_scalar($name, $doc, $url);
                 ::core::result::Result::Ok((
                     <$ty as $crate::pssz::schema_ir::ToPsszSchema>::schema(&mut registry.ir)?,
                     false,
@@ -1196,8 +1220,23 @@ macro_rules! graphql_scalar {
             }
         }
     };
+    ($ty:ty as $name:expr) => {
+        $crate::graphql_scalar!(@impl $ty, $name, ::core::option::Option::None, ::core::option::Option::None);
+    };
+    ($ty:ty as $name:expr, doc = $doc:expr) => {
+        $crate::graphql_scalar!(@impl $ty, $name, ::core::option::Option::Some($doc), ::core::option::Option::None);
+    };
+    ($ty:ty as $name:expr, specified_by = $url:expr) => {
+        $crate::graphql_scalar!(@impl $ty, $name, ::core::option::Option::None, ::core::option::Option::Some($url));
+    };
+    ($ty:ty as $name:expr, doc = $doc:expr, specified_by = $url:expr) => {
+        $crate::graphql_scalar!(@impl $ty, $name, ::core::option::Option::Some($doc), ::core::option::Option::Some($url));
+    };
     ($ty:ident) => {
         $crate::graphql_scalar!($ty as ::core::stringify!($ty));
+    };
+    ($ty:ident, $($more:tt)+) => {
+        $crate::graphql_scalar!($ty as ::core::stringify!($ty), $($more)+);
     };
 }
 
@@ -1668,6 +1707,8 @@ fn tuple_field<T: Output>(index: u64, registry: &mut Registry) -> PsszResult<Opt
         ty: T::field_type(registry)?,
         args: Vec::new(),
         signature: tuple_signature::<T>(index),
+        description: None,
+        deprecation: None,
     }))
 }
 
@@ -2105,7 +2146,14 @@ pub fn check_args(cx: &mut Context<'_>, unit: u16, at: u32, read: impl FnOnce(&C
 /// The schema entry of one argument.
 pub fn arg_of<P: Input>(name: &str, registry: &mut Registry) -> PsszResult<Arg> {
     let (ty, optional) = P::arg(registry)?;
-    Ok(Arg { name: name.into(), ty, type_name: P::gql_type(), optional })
+    Ok(Arg { name: name.into(), ty, type_name: P::gql_type(), optional, description: None })
+}
+
+/// The schema entry of one argument that has a description.
+pub fn arg_described<P: Input>(name: &str, description: &str, registry: &mut Registry) -> PsszResult<Arg> {
+    let mut arg = arg_of::<P>(name, registry)?;
+    arg.description = Some(description.into());
+    Ok(arg)
 }
 
 /// The refusal of an answer larger than [`Limits::max_response_bytes`].

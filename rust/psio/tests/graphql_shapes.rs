@@ -270,8 +270,11 @@ fn the_types_the_schema_publishes() {
         };
         assert_eq!(*leaf, FieldType::Leaf { name: "ID".into(), wire: schema.string.clone() }, "slot {slot}");
     }
-    // The schema is a value like any other: it survives its own bytes.
-    assert_eq!(GqlSchema::from_bytes(&schema.to_bytes().unwrap()).unwrap(), schema);
+    // The schema is a value like any other: it survives its own bytes, but
+    // for what is said about it (the doc comments above are descriptions),
+    // which is not in them.
+    assert!(schema.is_described());
+    assert_eq!(GqlSchema::from_bytes(&schema.to_bytes().unwrap()).unwrap(), schema.undescribed());
 }
 
 #[test]

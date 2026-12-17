@@ -30,6 +30,59 @@
 //! * A generic type is named after its type parameters:
 //!   `Connection<Balance>` is `BalanceConnection`.
 //!
+//! # Descriptions
+//!
+//! The doc comment of a derived type, of a field, of a method and of the
+//! `impl` block that is a whole object type is its GraphQL description: the
+//! `///` lines joined, their common leading space removed, Markdown kept as
+//! written. `#[graphql(desc = "..")]` gives one in the comment's place.
+//!
+//! Rust takes no doc comment on a parameter, so an argument is described in
+//! one of two ways:
+//!
+//! * an attribute on the parameter, `#[graphql(desc = "..")]`;
+//! * a bullet in the method's comment, a line of the form
+//!   ``- `name`: text`` (the parameter's Rust name or its GraphQL name),
+//!   continued by the indented lines that follow it. The bullet is the
+//!   argument's description and is taken out of the method's; a bullet that
+//!   names no parameter stays where it is. A heading `# Arguments` (or
+//!   `Arguments:`) that is left with nothing under it goes too.
+//!
+//! ```ignore
+//! /// The transfers of an account, newest first.
+//! ///
+//! /// - `first`: how many, 100 at most.
+//! /// - `after`: the cursor of the last transfer already seen
+//! ///   (`pageInfo.endCursor`).
+//! fn transfers(&self, #[graphql(desc = "Whose.")] account: u64, first: Option<u32>, after: Option<u64>) -> ..
+//! ```
+//!
+//! The attribute wins where an argument has both.
+//!
+//! `#[graphql(deprecated = "why")]` (or `deprecated` alone; `deprecation`
+//! is read as well, as async-graphql spells it) on a field or a method marks
+//! it `@deprecated`.
+//!
+//! None of this is in a field's signature or in the schema's published
+//! bytes: a description is in the SDL text and in introspection only.
+//!
+//! # A parameter that must not show
+//!
+//! Two options exist for `psio::graphql::connection`, whose types gained a
+//! cursor parameter and must be, with a `String` cursor, what they were
+//! without it:
+//!
+//! * `#[graphql(cursor = "C")]` on a type: `C` is not one of the parameters
+//!   the type is named after and keyed by. While it is `String` (or `str`)
+//!   the name and the key are those of the type without the parameter;
+//!   any other cursor adds `By<its scalar name>` to the name and its key
+//!   to the key.
+//! * `#[graphql(signature_as = "..")]` on a field: the type text the
+//!   field's signature is made of, in place of the text of its type as
+//!   written (`cursor: C` is signed as `String` was). The wire facts of the
+//!   real type are folded in as for any field, so two cursor types still
+//!   give two signatures.
+//!
 //! Options this file does not know are ignored, so a type can derive
 //! async-graphql's `SimpleObject` beside `GraphqlObject` while a service
 //! moves from one to the other; the two agree on `skip`, `flatten`,
@@ -51,7 +104,24 @@ struct Opts {
     cost: Option<u32>,
     name: Option<String>,
     krate: Option<syn::Path>,
+    /// `desc = ".."`: the description, in place of the doc comment.
+    desc: Option<String>,
+    /// `deprecated` / `deprecated = ".."`: the reason.
+    deprecated: Option<String>,
+    /// `signature_as = ".."` on a field: the type text its signature is
+    /// made of, in place of the text of its type. For a field whose type
+    /// gained a parameter and whose signature must stay what it was.
+    signature_as: Option<String>,
+    /// `cursor = "C"` on a type: the type parameter that is a connection's
+    /// cursor. While it is `String` the type's name and key are those of
+    /// the type without the parameter; otherwise the name ends in
+    /// `By<the cursor's scalar>`.
+    cursor: Option<syn::Ident>,
 }
+
+/// What a field is `@deprecated` with when no reason is given (the
+/// specification's default).
+const NO_REASON: &str = "No longer supported";
 
 fn read_nested(nested: impl IntoIterator<Item = NestedMeta>, opts: &mut Opts) -> syn::Result<()> {
     for item in nested {
@@ -65,6 +135,28 @@ fn read_nested(nested: impl IntoIterator<Item = NestedMeta>, opts: &mut Opts) ->
             NestedMeta::Meta(Meta::Path(p)) if p.is_ident("id") => opts.id = true,
             NestedMeta::Meta(Meta::NameValue(nv)) if nv.path.is_ident("name") => match &nv.lit {
                 Lit::Str(s) => opts.name = Some(s.value()),
+                other => return Err(syn::Error::new(other.span(), "expected a string")),
+            },
+            NestedMeta::Meta(Meta::NameValue(nv)) if nv.path.is_ident("desc") => match &nv.lit {
+                Lit::Str(s) => opts.desc = Some(s.value()),
+                other => return Err(syn::Error::new(other.span(), "expected a string")),
+            },
+            NestedMeta::Meta(Meta::Path(p)) if p.is_ident("deprecated") => opts.deprecated = Some(NO_REASON.into()),
+            NestedMeta::Meta(Meta::NameValue(nv)) if nv.path.is_ident("deprecated") || nv.path.is_ident("deprecation") => {
+                match &nv.lit {
+                    Lit::Str(s) => opts.deprecated = Some(s.value()),
+                    // async-graphql's `deprecation = true`.
+                    Lit::Bool(b) if b.value => opts.deprecated = Some(NO_REASON.into()),
+                    Lit::Bool(_) => (),
+                    other => return Err(syn::Error::new(other.span(), "expected a string")),
+                }
+            }
+            NestedMeta::Meta(Meta::NameValue(nv)) if nv.path.is_ident("signature_as") => match &nv.lit {
+                Lit::Str(s) => opts.signature_as = Some(s.value().split_whitespace().collect()),
+                other => return Err(syn::Error::new(other.span(), "expected a string")),
+            },
+            NestedMeta::Meta(Meta::NameValue(nv)) if nv.path.is_ident("cursor") => match &nv.lit {
+                Lit::Str(s) => opts.cursor = Some(s.parse()?),
                 other => return Err(syn::Error::new(other.span(), "expected a string")),
             },
             NestedMeta::Meta(Meta::NameValue(nv)) if nv.path.is_ident("cost") => match &nv.lit {
@@ -95,6 +187,129 @@ fn read_attrs(attrs: &[syn::Attribute]) -> syn::Result<Opts> {
         }
     }
     Ok(opts)
+}
+
+/// The lines of a doc comment as one text: blank lines at either end
+/// dropped, the leading space every other line shares removed, and trailing
+/// space with it. `None` when nothing is left.
+fn trim_doc(lines: &[&str]) -> Option<String> {
+    let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    let common = lines.iter().filter(|line| !line.trim().is_empty()).map(|line| indent(line)).min()?;
+    let mut text: Vec<&str> =
+        lines.iter().map(|line| if line.trim().is_empty() { "" } else { line[common..].trim_end() }).collect();
+    while text.last() == Some(&"") {
+        text.pop();
+    }
+    let first = text.iter().position(|line| !line.is_empty())?;
+    Some(text[first..].join("\n"))
+}
+
+/// The doc comment on an item (`#[doc = ".."]` per `///` line), as a
+/// description.
+fn doc_of(attrs: &[syn::Attribute]) -> Option<String> {
+    let mut text = Vec::new();
+    for attr in attrs.iter().filter(|a| a.path.is_ident("doc")) {
+        // `#[doc(hidden)]` and the like are not text.
+        if let Ok(Meta::NameValue(syn::MetaNameValue { lit: Lit::Str(line), .. })) = attr.parse_meta() {
+            text.push(line.value());
+        }
+    }
+    // A `/** .. */` comment is one attribute of several lines, each of
+    // which may start with the ` * ` such comments are drawn with: when
+    // every line after the first does, that is not text.
+    let mut lines: Vec<&str> = Vec::new();
+    for part in &text {
+        let mut rows = part.split('\n');
+        lines.extend(rows.next());
+        let rest: Vec<&str> = rows.collect();
+        let starred = |row: &&str| row.trim().is_empty() || row.trim_start().starts_with('*');
+        if rest.iter().any(|row| !row.trim().is_empty()) && rest.iter().all(starred) {
+            lines.extend(rest.iter().map(|row| row.trim_start().strip_prefix('*').unwrap_or("")));
+        } else {
+            lines.extend(rest);
+        }
+    }
+    trim_doc(&lines)
+}
+
+/// The description of an item: `desc = ".."`, else its doc comment.
+fn description_of(opts: &Opts, attrs: &[syn::Attribute]) -> Option<String> {
+    opts.desc.clone().or_else(|| doc_of(attrs))
+}
+
+/// `Option<String>` as the tokens of that value.
+fn option_tokens(text: &Option<String>) -> TokenStream {
+    match text {
+        Some(text) => quote!(::core::option::Option::Some(::std::string::String::from(#text))),
+        None => quote!(::core::option::Option::None),
+    }
+}
+
+/// ``- `name`: text`` (or with `*`): the name and the text.
+fn bullet_of(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "))?;
+    let (name, rest) = rest.trim_start().strip_prefix('`')?.split_once('`')?;
+    Some((name, rest.strip_prefix(':')?.trim()))
+}
+
+fn is_arguments_heading(line: &str) -> bool {
+    let line = line.trim().trim_start_matches('#').trim().trim_end_matches(':');
+    line.eq_ignore_ascii_case("arguments")
+}
+
+/// Takes the argument bullets out of a method's description (the
+/// convention in this file's documentation). `names` are the parameters,
+/// each by its Rust name and its GraphQL name. Returns what is left of the
+/// description and, per parameter, the text of its bullet.
+fn lift_args(doc: &str, names: &[(String, String)]) -> (Option<String>, Vec<Option<String>>) {
+    let mut found: Vec<Option<String>> = vec![None; names.len()];
+    let lines: Vec<&str> = doc.split('\n').collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut fenced = false;
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at];
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        let index = (!fenced)
+            .then(|| bullet_of(line))
+            .flatten()
+            .and_then(|(name, _)| names.iter().position(|(rust, graphql)| rust == name || graphql == name))
+            .filter(|index| found[*index].is_none());
+        let Some(index) = index else {
+            kept.push(line);
+            at += 1;
+            continue;
+        };
+        let first = bullet_of(line).map_or("", |(_, text)| text);
+        at += 1;
+        let begin = at;
+        while at < lines.len() && lines[at].starts_with([' ', '\t']) && !lines[at].trim().is_empty() {
+            at += 1;
+        }
+        let more = trim_doc(&lines[begin..at]);
+        found[index] = Some(match (first.is_empty(), more) {
+            (false, Some(more)) => format!("{first}\n{more}"),
+            (false, None) => first.to_string(),
+            (true, more) => more.unwrap_or_default(),
+        });
+    }
+    if found.iter().any(Option::is_some) {
+        // A heading the bullets were under, with none left under it.
+        let mut index = 0;
+        while index < kept.len() {
+            let next = kept[index + 1..].iter().find(|line| !line.trim().is_empty());
+            if is_arguments_heading(kept[index]) && !next.is_some_and(|line| line.starts_with("- ") || line.starts_with("* ")) {
+                kept.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        // One blank line where the bullets stood between two paragraphs.
+        kept.dedup_by(|next, line| next.is_empty() && line.is_empty());
+    }
+    (trim_doc(&kept), found)
 }
 
 fn camel(name: &str) -> String {
@@ -149,15 +364,22 @@ fn bounded(generics: &syn::Generics, g: &TokenStream) -> syn::Generics {
 
 /// The GraphQL name of a type: the `name` option, else the identifier, after
 /// the names of its type parameters (`Connection<Balance>`: `BalanceConnection`).
+///
+/// A cursor parameter (`cursor = "C"`) is not among them: it adds
+/// `By<its scalar>` after the identifier unless it is `String`
+/// (`Connection<Transfer, u64>`: `TransferConnectionByUInt64`).
 fn name_expr(opts: &Opts, ident: &str, generics: &syn::Generics, g: &TokenStream) -> TokenStream {
-    let params: Vec<_> = generics.type_params().map(|p| &p.ident).collect();
-    match (&opts.name, params.is_empty()) {
+    let cursor = opts.cursor.as_ref();
+    let params: Vec<_> = generics.type_params().map(|p| &p.ident).filter(|p| Some(*p) != cursor).collect();
+    let suffix = cursor.map(|c| quote!(name.push_str(&#g::connection::cursor_suffix::<#c>());));
+    match (&opts.name, params.is_empty() && cursor.is_none()) {
         (Some(name), _) => quote!(::std::borrow::Cow::Borrowed(#name)),
         (None, true) => quote!(::std::borrow::Cow::Borrowed(#ident)),
         (None, false) => quote! {{
             let mut name = ::std::string::String::new();
             #(name.push_str(&<#params as #g::Output>::type_name());)*
             name.push_str(#ident);
+            #suffix
             ::std::borrow::Cow::Owned(name)
         }},
     }
@@ -170,21 +392,41 @@ enum Kind {
 
 /// `Output::KEY` of a type declared here: its path, then the keys of its
 /// type parameters. (Not known for a type with a const parameter.)
-fn key_expr(g: &TokenStream, generics: &syn::Generics, path: &str) -> TokenStream {
+///
+/// A cursor parameter (`cursor = "C"`) that is `String` adds nothing: the
+/// key is the one the type had without the parameter.
+fn key_expr(g: &TokenStream, generics: &syn::Generics, path: &str, cursor: Option<&syn::Ident>) -> TokenStream {
     if generics.const_params().next().is_some() {
         return quote!(0u64);
     }
-    let params = generics.type_params().map(|p| &p.ident);
-    quote! {
-        #g::exec::join_keys(&[
-            #g::exec::type_key(::core::concat!(::core::module_path!(), "::", #path))
-            #(, <#params as #g::Output>::KEY)*
-        ])
+    let key = |params: &[&syn::Ident]| {
+        quote! {
+            #g::exec::join_keys(&[
+                #g::exec::type_key(::core::concat!(::core::module_path!(), "::", #path))
+                #(, <#params as #g::Output>::KEY)*
+            ])
+        }
+    };
+    let all: Vec<&syn::Ident> = generics.type_params().map(|p| &p.ident).collect();
+    match cursor {
+        None => key(&all),
+        Some(cursor) => {
+            let others: Vec<&syn::Ident> = all.iter().copied().filter(|p| *p != cursor).collect();
+            let (text, typed) = (key(&others), key(&all));
+            quote!(if #g::exec::is_text_key(<#cursor as #g::Output>::KEY) { #text } else { #typed })
+        }
     }
 }
 
-fn output_impl(g: &TokenStream, generics: &syn::Generics, ty: &TokenStream, path: &str, kind: Kind) -> TokenStream {
-    let key = key_expr(g, generics, path);
+fn output_impl(
+    g: &TokenStream,
+    generics: &syn::Generics,
+    ty: &TokenStream,
+    path: &str,
+    kind: Kind,
+    cursor: Option<&syn::Ident>,
+) -> TokenStream {
+    let key = key_expr(g, generics, path, cursor);
     let (impl_generics, _, where_clause) = generics.split_for_impl();
     let (name, field_type, scan, emit) = match kind {
         Kind::Object => (
@@ -262,6 +504,12 @@ pub fn derive(input: DeriveInput) -> syn::Result<TokenStream> {
     }
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let type_name = name_expr(&opts, &name.to_string(), &input.generics, &g);
+    if let Some(cursor) = &opts.cursor {
+        if !input.generics.type_params().any(|p| p.ident == *cursor) {
+            return Err(syn::Error::new(cursor.span(), "`cursor` names a type parameter of the type"));
+        }
+    }
+    let type_description = option_tokens(&description_of(&opts, &input.attrs));
 
     // Each field: how many slots it takes, its schema entries, and its
     // handlers. A plain field is one slot; a flattened one, its type's slots.
@@ -312,20 +560,24 @@ pub fn derive(input: DeriveInput) -> syn::Result<TokenStream> {
         }
         let field_cost = field_opts.cost.unwrap_or(1);
         let cost = quote!(#g::FieldCost { cost: #field_cost, first: #g::exec::PageArg::NONE, last: #g::exec::PageArg::NONE });
+        let description = option_tokens(&description_of(&field_opts, &field.attrs));
+        let deprecation = option_tokens(&field_opts.deprecated);
+        // What the field's signature has for its type: the type as written.
+        let signed_type = field_opts.signature_as.clone().unwrap_or_else(|| type_text(ty));
         let field_name = field_opts.name.unwrap_or_else(|| camel(&ident.to_string()));
         // An id is a string in the response whatever the field holds: the
         // field's type, as the handlers see it, is `Id` of it.
         let (text, out_ty, value, view_emit) = if field_opts.id {
             all_plain = false;
             (
-                text_signature(&[field_name.clone(), String::from("ID"), type_text(ty)]),
+                text_signature(&[field_name.clone(), String::from("ID"), signed_type]),
                 quote!(#g::exec::Id<'_, #ty>),
                 quote!(&#g::exec::Id(&self.#ident)),
                 quote!(#g::exec::emit_view_id::<#ty>),
             )
         } else {
             (
-                text_signature(&[field_name.clone(), type_text(ty)]),
+                text_signature(&[field_name.clone(), signed_type]),
                 quote!(#ty),
                 quote!(&self.#ident),
                 quote!(#g::exec::emit_view_member::<#ty>),
@@ -339,6 +591,8 @@ pub fn derive(input: DeriveInput) -> syn::Result<TokenStream> {
                 ty: <#out_ty as #g::Output>::field_type(registry)?,
                 args: ::std::vec::Vec::new(),
                 signature: #signature,
+                description: #description,
+                deprecation: #deprecation,
             }));
         });
         scan_steps.push(quote! {
@@ -401,7 +655,8 @@ pub fn derive(input: DeriveInput) -> syn::Result<TokenStream> {
         )
     };
     let (slots_sig, scan_sig, emit_sig) = fields_signatures(&g);
-    let output = output_impl(&g, &generics, &quote!(#name #ty_generics), &name.to_string(), Kind::Object);
+    let output =
+        output_impl(&g, &generics, &quote!(#name #ty_generics), &name.to_string(), Kind::Object, opts.cursor.as_ref());
     // `#[graphql(view)]`: the type is also a field's value through a view
     // of its stored row (it needs `PsszView` derived, and no cap).
     if opts.view && flattened {
@@ -486,6 +741,9 @@ pub fn derive(input: DeriveInput) -> syn::Result<TokenStream> {
             fn type_name() -> ::std::borrow::Cow<'static, str> {
                 #type_name
             }
+            fn description() -> ::core::option::Option<::std::string::String> {
+                #type_description
+            }
         }
         #output
     })
@@ -526,12 +784,16 @@ pub fn derive_union(input: DeriveInput) -> syn::Result<TokenStream> {
     if count == 0 || count > 255 {
         return Err(syn::Error::new(input.span(), "a GraphqlUnion has 1 to 255 variants"));
     }
-    let output = output_impl(&g, &generics, &quote!(#name #ty_generics), &name.to_string(), Kind::Union);
+    let output = output_impl(&g, &generics, &quote!(#name #ty_generics), &name.to_string(), Kind::Union, None);
+    let type_description = option_tokens(&description_of(&opts, &input.attrs));
     Ok(quote! {
         impl #impl_generics #g::Union for #name #ty_generics #where_clause {
             const MEMBERS: usize = #count;
             fn union_name() -> ::std::borrow::Cow<'static, str> {
                 #type_name
+            }
+            fn union_description() -> ::core::option::Option<::std::string::String> {
+                #type_description
             }
             fn members(registry: &mut #g::Registry)
                 -> ::core::result::Result<::std::vec::Vec<u32>, #g::exec::PsszError>
@@ -602,6 +864,15 @@ pub fn object(args: TokenStream, mut block: ItemImpl) -> syn::Result<TokenStream
         // `#[pql(..)]` is ours alone. `#[graphql(..)]` stays when another
         // macro on the block reads it too (async-graphql's `#[Object]`).
         method.attrs.retain(|a| !a.path.is_ident("pql") && (shared || !a.path.is_ident("graphql")));
+        // The same for the attributes of its parameters (`desc = ".."`),
+        // which nothing else would take off.
+        let mut arg_attr_descriptions = Vec::new();
+        for input in method.sig.inputs.iter_mut() {
+            if let FnArg::Typed(typed) = input {
+                arg_attr_descriptions.push(read_attrs(&typed.attrs)?.desc);
+                typed.attrs.retain(|a| !a.path.is_ident("pql") && (shared || !a.path.is_ident("graphql")));
+            }
+        }
         if method_opts.skip {
             continue;
         }
@@ -635,6 +906,35 @@ pub fn object(args: TokenStream, mut block: ItemImpl) -> syn::Result<TokenStream
         let mut signature = quote!(<#out_ty as #g::Output>::WIRE);
         let (mut first_arg, mut last_arg) = (quote!(#g::exec::PageArg::NONE), quote!(#g::exec::PageArg::NONE));
         let method_cost = method_opts.cost.unwrap_or(1);
+        // The method's description, and the arguments' from its bullets.
+        let arg_names: Vec<(String, String)> = sig
+            .inputs
+            .iter()
+            .skip(1)
+            .filter_map(|input| match input {
+                FnArg::Typed(typed) => match &*typed.pat {
+                    Pat::Ident(pat) => {
+                        let name = pat.ident.to_string();
+                        let name = name.trim_start_matches("r#").to_string();
+                        Some((name.clone(), camel(&name)))
+                    }
+                    _ => None,
+                },
+                FnArg::Receiver(_) => None,
+            })
+            .collect();
+        let (description, mut arg_descriptions) = match (&method_opts.desc, doc_of(&method.attrs)) {
+            (Some(desc), _) => (Some(desc.clone()), vec![None; arg_names.len()]),
+            (None, Some(doc)) => lift_args(&doc, &arg_names),
+            (None, None) => (None, vec![None; arg_names.len()]),
+        };
+        for (index, described) in arg_attr_descriptions.iter().enumerate() {
+            if let (Some(described), Some(slot)) = (described, arg_descriptions.get_mut(index)) {
+                *slot = Some(described.clone());
+            }
+        }
+        let description = option_tokens(&description);
+        let deprecation = option_tokens(&method_opts.deprecated);
         for (index, input) in sig.inputs.iter().skip(1).enumerate() {
             let FnArg::Typed(typed) = input else { unreachable!() };
             let Pat::Ident(pat) = &*typed.pat else {
@@ -659,7 +959,10 @@ pub fn object(args: TokenStream, mut block: ItemImpl) -> syn::Result<TokenStream
             text_parts.push(arg_name.clone());
             text_parts.push(type_text(ty));
             signature = quote!(#g::exec::fold(#signature, <#ty as #g::Input>::WIRE));
-            arg_entries.push(quote!(#g::exec::arg_of::<#ty>(#arg_name, registry)?));
+            arg_entries.push(match arg_descriptions.get(index).cloned().flatten() {
+                Some(text) => quote!(#g::exec::arg_described::<#ty>(#arg_name, #text, registry)?),
+                None => quote!(#g::exec::arg_of::<#ty>(#arg_name, registry)?),
+            });
             arg_reads.push(quote!(let #local: #ty = args.get(cx, #index)?;));
             arg_checks.push(quote!(let _: #ty = args.get(cx, #index)?;));
             arg_idents.push(local);
@@ -697,6 +1000,8 @@ pub fn object(args: TokenStream, mut block: ItemImpl) -> syn::Result<TokenStream
                 ty: <#out_ty as #g::Output>::field_type(registry)?,
                 args: ::std::vec![#(#arg_entries),*],
                 signature: #signature,
+                description: #description,
+                deprecation: #deprecation,
             }));
         });
         let cost = quote!(#g::FieldCost { cost: #method_cost, first: #first_arg, last: #last_arg });
@@ -752,12 +1057,17 @@ pub fn object(args: TokenStream, mut block: ItemImpl) -> syn::Result<TokenStream
         quote!(impl #impl_generics #g::Methods for #self_ty #where_clause { #body })
     } else {
         let type_name = name_expr(&opts, &ident, &syn::Generics::default(), &g);
-        let output = output_impl(&g, &generics, &quote!(#self_ty), &ident, Kind::Object);
+        let output = output_impl(&g, &generics, &quote!(#self_ty), &ident, Kind::Object, None);
+        // The block is the type: its doc comment is the type's description.
+        let type_description = option_tokens(&description_of(&opts, &block.attrs));
         quote! {
             impl #impl_generics #g::Fields for #self_ty #where_clause { #body }
             impl #impl_generics #g::Object for #self_ty #where_clause {
                 fn type_name() -> ::std::borrow::Cow<'static, str> {
                     #type_name
+                }
+                fn description() -> ::core::option::Option<::std::string::String> {
+                    #type_description
                 }
             }
             #output
