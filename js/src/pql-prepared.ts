@@ -29,7 +29,11 @@ import {
   type PqlArgCodec, type PqlParameterInfo, type PqlVariables,
 } from './pql-wire.js';
 
+import { PqlArtifactError } from './pql-errors.js';
+
 export { PqlError, PqlAnswerError, PqlRequestError, type PqlVariables } from './pql-wire.js';
+/** An artifact that is not one. */
+export { PqlArtifactError };
 
 /** What `PqlArtifact.format` is. */
 export const PQL_ARTIFACT_FORMAT = 'pql-prepared';
@@ -98,14 +102,6 @@ export interface PqlArtifact {
    * artifact prepared against a schema that says nothing is what it was.
    */
   descriptions?: { [key: string]: PqlArtifactDescription };
-}
-
-/** An artifact that is not one. */
-export class PqlArtifactError extends PqlError {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.name = 'PqlArtifactError';
-  }
 }
 
 /** A GraphQL response as an object. */

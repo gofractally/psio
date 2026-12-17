@@ -12,6 +12,7 @@
 
 import { PsszSchema, type IrAnyType, type IrMember, type PsszType, type PsszTypeInput } from './pssz.js';
 import type { GraphqlArgument, GraphqlPos, GraphqlValue } from './graphql-parser.js';
+import { PqlAnswerError, PqlError, PqlRequestError } from './pql-errors.js';
 
 // ── Constants (exec.rs) ─────────────────────────────────────────────────────
 
@@ -32,29 +33,9 @@ const NOT_AN_ANSWER = 'the answer is not a pql response';
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 
-/** The base of every error the pql modules throw (besides `GraphqlParseError` from `parseGraphql`). */
-export class PqlError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.name = 'PqlError';
-  }
-}
-
-/** An answer that cannot be read. */
-export class PqlAnswerError extends PqlError {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.name = 'PqlAnswerError';
-  }
-}
-
-/** Values a prepared query cannot be sent with: one is missing, null, or not a value of its parameter's type. */
-export class PqlRequestError extends PqlError {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.name = 'PqlRequestError';
-  }
-}
+// The errors are those of pql-errors.ts: one class each, whichever part of
+// pql threw it (pql-runtime.ts, the typed run time, throws them too).
+export { PqlAnswerError, PqlError, PqlRequestError };
 
 /** @internal */
 export const describeError = (e: unknown): string => (e instanceof Error ? e.message : String(e));

@@ -22,7 +22,10 @@ answer, and the rules both sides follow. It covers
 7. [what a service guarantees](#9-what-a-service-guarantees): the safety
    rules, in one place;
 8. [what a schema says about itself](#10-descriptions) (descriptions,
-   which are not on the wire) and [the type of a cursor](#11-the-type-of-a-cursor).
+   which are not on the wire) and [the type of a cursor](#11-the-type-of-a-cursor);
+9. [a page](#12-a-page-prepare-send-read): a query prepared when the page is
+   built, sent as bytes and read as typed values, start to finish, and
+   [what a field that fails does to an answer](#126-a-field-that-can-fail).
 
 The implementations: Rust `psio::graphql` (service and client), C++
 `psio/graphql/pql.hpp` (service) and `pql_client.hpp` (client), TypeScript
@@ -367,7 +370,7 @@ not have*).
 |---|---|---|---|
 | Rust | `Query::prepare(&schema, text, op, &bound, handlers)` → `Query` with `.parameters` | `query.request(&schema, &values, handlers)`; typed: `prepared::Values` + `prepared::request(signature, pql, &values)`; without parameters: `service::request(&query)` → `Result` | `query.response_json(..)`; typed: `prepared::read::<T>(answer)` |
 | C++ | `pql::prepare(schema, text, {.variables = bound})` → `compiled_query` with `.parameters` | `pql::request(schema, query, values_json)` (`pql::parameter_values` for the values alone); without parameters: `query.request()` → `std::expected` | `pql::read_answer(..)` |
-| TypeScript | `prepareQuery(schema, text, { bound })` → `PqlQuery` with `.parameters` | `preparedRequest(schema, query, values)`; ahead of time: `loadPrepared(artifact).request(values)` | `readAnswer(schema, query, answer)`; ahead of time: `.readAnswer(answer)` / `.read(answer)` |
+| TypeScript | `prepareQuery(schema, text, { bound })` → `PqlQuery` with `.parameters` | `preparedRequest(schema, query, values)`; ahead of time: `loadPrepared(artifact).request(values)`; typed: `pqlQuery(artifact).request(variables)` | `readAnswer(schema, query, answer)`; ahead of time: `.readAnswer(answer)` / `.read(answer)`; typed: `pqlQuery(artifact).read(answer)` (section 12) |
 | Python | `pql.prepare(schema, text, bound)` → `PqlQuery` with `.parameters` | `pql.prepared_request(schema, query, values)` | `pql.read_answer(schema, query, answer)` |
 
 
@@ -485,8 +488,13 @@ const { data, errors } = holdings.read(await post(body));
 using the PSSZ codec only: it imports neither the GraphQL parser nor the
 compiler, nor the introspection or text modules (a test walks the import
 graph of the built module). Summed over the modules each needs, unminified,
-a client with one prepared query is 362 KB (83 KB gzipped) against 453 KB
-(104 KB) for one that compiles at run time; the PSSZ codec is most of both.
+a client with one prepared query is 368 KB (85 KB gzipped) against 437 KB
+(100 KB) for one that compiles at run time; the PSSZ codec is most of both.
+
+This reader goes through JSON text: a list of bytes is a list of numbers, a
+64-bit integer a number or a string. A page that wants the values
+themselves, and a run time small enough to state, uses the typed one:
+[section 12](#12-a-page-prepare-send-read).
 
 When the service's schema changes: the build fails if the text no longer
 compiles against the new schema file; a client built against the old file
@@ -578,6 +586,38 @@ request has today.
   The corpus holds a query for every kind of value written in the text and
   one for every kind as a default: each is written back as the literal
   GraphQL has for it, and that text prepares to the same bytes.
+
+* `typed-schema.bin` (`typed-schema.graphql` is the service's SDL, with its
+  descriptions) and `typed.json`: what the Rust client READS, recorded by
+  `rust/psio-pql-macros/tests/typed_read.rs` from queries prepared by
+  `pql_query!` (`PSIO_WRITE_FIXTURES=1` rewrites them; the schema files
+  first, by `tests/typed_schema.rs`, since the queries are compiled against
+  them):
+
+  ```text
+  queries[]   name, text, query (hex), signature (hex, as sent),
+              calls[] { variables, request (hex), answer (hex), read }
+  requests[]  name, query, request (hex), answer (hex), read — requests no
+              client writes: one cut short, one for other definitions
+  read        { kind: "data", data, errors: [{ message, path }] }
+              { kind: "refused", reason }  |  { kind: "otherDefinitions" }
+  a value     an integer of 32 bits or fewer: a JSON number;
+              of 64 bits or more: { "$big": "its decimal digits" } ("0x…" for 256 bits);
+              a float: { "$float": "the 16 hex digits of its bits as an f64" };
+              bytes: { "$bytes": "hex" }; an enum: its name;
+              null, true, false, text, a list, a record: as JSON has them
+  ```
+
+  The corpus holds every scalar at its largest and smallest value, 64-bit
+  integers on both sides of 2^53, bytes that are not text, lists, optionals
+  present and absent (also as the last member of a record, where a writer
+  leaves them out), records in records, a union, a connection whose cursor
+  is a `UInt64` beyond 2^53 paged to its end, fields that fail (one that can
+  be null, one in a list, one that cannot), a refusal and an answer for
+  other definitions. A typed client makes each request from `variables` and
+  must read each answer to exactly these values, with these types: the
+  TypeScript one does (`js/src/test/pql-typed.test.ts`); the Python and C++
+  clients are not held to it yet.
 
 * **Two services, one answer.** The C++ test
   `cpp/tests/graphql_pql_differential_tests.cpp` has the corpus's service
@@ -680,7 +720,7 @@ has one.
 | | SDL with descriptions | introspection | reads them from SDL | generated types |
 |---|---|---|---|---|
 | Rust | yes | yes | `GqlSchema::describe` | (Rust doc comments: not yet) |
-| TypeScript | yes | yes | `describeSchema` | JSDoc |
+| TypeScript | yes | yes | `describeSchema` | JSDoc (both generators: `artifactTypes` and, for the typed reader, `typedTypes`) |
 | C++ `pql_client.hpp` | no: writes none | answers `null` | no | n/a |
 | Python `psio.pql` | no: writes none | answers `null` | no | n/a |
 
@@ -727,7 +767,363 @@ knowing it is a cursor. Vectors: `conformance/pql/cursor-schema.bin`,
 `cursor-schema.graphql` and `cursors.json` (rows as in `prepared.json`): an
 integer cursor paged to the end and past it, a cursor that is a scalar of
 the service's own, and a text cursor beside them. The Rust, TypeScript and
-Python clients are tested against them (the TypeScript generator types a
-`UInt64` cursor `number | string`, as any 64-bit integer); the C++ client
+Python clients are tested against them (the TypeScript generator of the
+reader through JSON types a `UInt64` cursor `number | string`, as any
+64-bit integer; the typed reader of section 12 reads it as the `bigint` it
+is, and takes it back as one); the C++ client
 is not yet (its corpus test reads `prepared.json` only), and the C++
 service's `psio::graphql::connection` builds `String` cursors only.
+
+## 12. A page: prepare, send, read
+
+A page that shows a service's data has three moments: it is BUILT (the
+query is prepared against the schema the service publishes), it SENDS (the
+prepared bytes and this request's values) and it READS (the answer's packed
+bytes, as typed values). Nothing is parsed or compiled in the page, no
+answer passes through JSON text, and no type is written by hand.
+
+The parts, all in `js/`:
+
+| | | ships in the page |
+|---|---|---|
+| `psio/pql-runtime` (`src/pql-runtime.ts`) | `pqlQuery(artifact)` → `PqlTypedQuery`: `.request(variables)`, `.read(answer)`, `.readJson(answer)` | yes: all of it |
+| `psio/pql-prepare` (`src/pql-prepare.ts`), and the command `pql-prepare` (`tools/pql-prepare.mjs`) | a schema and a query text → the artifact, its types, a module | no: build time |
+
+The run-time entry imports its four error classes and nothing else: no
+GraphQL parser, no compiler, no PSSZ codec, no schema. Minified as one
+module (`dist/pql-runtime.min.js`, which `npm run build` makes with esbuild)
+it is **11,418 bytes minified (4,765 gzipped)**; a test holds the build to that
+number within a tenth (`src/test/pql-runtime-size.test.ts`,
+`tools/pql-runtime-size.json`). The reader through JSON (section 6) needs
+the PSSZ codec: 368 KB before minifying.
+
+### 12.1 What a value is
+
+`read` builds the data straight from the packed answer, by a plan made when
+the query was prepared (every offset width and fixed size is decided then:
+the run time computes none).
+
+| in the schema | in the page | |
+|---|---|---|
+| `Int` (8, 16, 32 bits) | `number` | |
+| `UInt64`, `Int64`, `UInt256`, any integer of 64 bits or more | `bigint` | exact, whatever its value; a typed cursor (section 11) is its scalar's, so a `UInt64` cursor is a `bigint` |
+| `Float` | `number` | a 32-bit one is the double nearest to it |
+| `Boolean`, `String` | `boolean`, `string` | |
+| bytes: a list of unsigned bytes (`[Int!]!` of a Rust `Vec<u8>`), a raw string | `Uint8Array` | a **view** into the answer, not a copy: it shares the answer's memory, so the answer must stay as it is while the bytes are used, and it keeps the whole answer alive. `read(answer, { copy: true })` makes each its own |
+| an enum | the name of its value: `"RED" \| "GREEN" \| number` | a value the schema does not name (a service newer than the page) is its number |
+| a nullable position | `T \| null` | an optional of an optional is null when either is absent |
+| a list | a plain array | built when the answer is read (not a lazy view) |
+| a selection set | an object | its members in the order the query selects them |
+| a union | what is selected on the member type it is | `__typename`, when selected there, is typed as that member's name, which tells the alternatives apart |
+| a scalar of the service's own | what it is on the wire (an account number: `bigint`) | or what the page's own function makes of it: `pqlQuery(artifact, { scalars: { AccountNumber: { read, write } } })`, typed by `--scalar AccountNumber=string` |
+
+A bit list, a map and a set have no value here (the reader would have to
+check a map's order, and has no codec to do it with): a query that selects
+or takes one is refused when it is prepared, in so many words, and is read
+with the reader of section 6.
+
+What `read` returns is the three cases of Rust's `Answer`:
+
+```ts
+type PqlAnswer<Data> =
+  | { kind: 'data'; data: Data | null; errors: PqlFieldError[] }   // it ran (12.6)
+  | { kind: 'refused'; reason: string }                            // nothing ran: why
+  | { kind: 'otherDefinitions' };                                  // build the page again
+
+interface PqlFieldError { message: string; path: (string | number)[]; locations?: { line: number; column: number }[] }
+```
+
+A field that failed is null in `data`, and its reason is in `errors` beside
+it, its `path` in response keys and list indices (`['rows', 'edges', 2,
+'node']`). An answer that is not a value of the type the query selects
+throws a `PqlAnswerError`: every check the PSSZ reader makes is made. Two
+tests hold the plan-driven reader to the codec it does not link: every type
+and frame of the shared PSSZ fixture, the malformed ones included, is read
+and written back as the codec does (`js/src/test/pql-typed-pssz.test.ts`),
+and both readers are given 22,600 damaged answers and agree on each
+(`pql-typed.test.ts`).
+
+**A caller that wants JSON** has `readJson(answer)`: the GraphQL response
+(`{ data, errors }`) as an object, built from the typed values, in which
+**every integer of 64 bits or more is its decimal digits in a string**,
+whatever its value, and bytes are a list of numbers. The older reader
+(`loadPrepared(..).read`, `.readAnswer`) is unchanged, and so is its
+default: I-JSON, where a 64-bit integer is a number while a double holds it
+exactly and a string beyond. Neither ever writes a number that lost digits;
+the corpus's recorded responses are in the older form, which is why that
+default stays.
+
+Variables are typed the same way, and checked when the request is made: a
+64-bit variable takes a `bigint` (or a `number`, when it is an integer a
+double holds exactly: one past 2^53 is refused, not rounded), bytes a
+`Uint8Array`, an enum its name. A variable that is `undefined` or left out
+is *not given* (its default, or no argument); `null` is null. A member an
+input object's type does not have is refused, as everywhere (section 4).
+
+### 12.2 The service
+
+The corpus's service (`rust/psio-pql-macros/tests/typed_service`), as far
+as this example uses it: a table read by pages, whose cursor is the row's
+key.
+
+```rust
+/// A row of the table `rows` pages through.
+#[derive(Clone, Debug, PartialEq, GraphqlObject)]
+pub struct Row {
+    /// The row's key, and its cursor: beyond 2^53.
+    pub id: u64,
+    pub name: String,
+    /// The row's bytes; empty for the first.
+    pub payload: Vec<u8>,
+    /// Null for every other row.
+    pub note: Option<String>,
+    // …
+}
+
+pub struct Query;
+
+#[psio::graphql_object]
+impl Query {
+    /// The table, by pages. The cursor of a row is its id: a number, not
+    /// text.
+    ///
+    /// - `first`: how many rows (2 unless said).
+    /// - `after`: the cursor of the row before the first one wanted.
+    pub fn rows(&self, first: Option<i32>, after: Option<u64>) -> Connection<Row, u64> { /* … */ }
+}
+```
+
+It publishes its schema as bytes, and as SDL for what it says about itself
+(a test of its crate keeps both files its own: `tests/typed_schema.rs`):
+
+```rust
+let (bytes, _hash) = psio::graphql::service::published_schema::<Query>()?;   // typed-schema.bin
+let sdl = psio::graphql::to_sdl(&psio::graphql::schema_of::<Query>()?);      // typed-schema.graphql
+```
+
+```graphql
+type Query {
+  rows(first: Int, after: UInt64): RowConnectionByUInt64!
+  # …
+}
+type RowEdgeByUInt64 { node: Row!  cursor: UInt64! }
+type Row { id: UInt64!  name: String!  payload: [Int!]!  note: String  # …
+}
+```
+
+### 12.3 Preparing: when the page is built
+
+The query, in a file of the page (`page.graphql`):
+
+```graphql
+query($first: Int = 2, $after: UInt64) {
+  rows(first: $first, after: $after) {
+    edges { cursor node { id name payload note } }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+```
+
+```sh
+pql-prepare typed-schema.bin page.graphql --sdl typed-schema.graphql --out-dir src/generated
+#   src/generated/page.pql.ts   the types, and the query (base64 inside)
+#   src/generated/page.pql      the same query as a binary file
+```
+
+(`pql-prepare` is the package's command, `node js/tools/pql-prepare.mjs` in
+this repository; several query files may be given at once. `--module`,
+`--binary` and `--typed-types` name single outputs; `--name` the types;
+`--runtime` what the module imports, `psio/pql-runtime` unless said. A build
+script calls `prepareTyped(schema, text, options)` of `psio/pql-prepare`
+instead, which returns the same four things.) A text that does not fit the
+schema stops the build with the compiler's words.
+
+`page.pql.ts` begins with the types, which say exactly what `request` takes
+and what `read` gives. The comments are the service's own descriptions:
+
+```ts
+/** The variables of the query: what `request` takes. */
+export interface PageVariables {
+  /**
+   * how many rows (2 unless said).
+   *
+   * `$first: Int` (has a default)
+   */
+  first?: number | null;
+  /**
+   * the cursor of the row before the first one wanted.
+   *
+   * `$after: UInt64`
+   */
+  after?: bigint | number | null;
+}
+
+/** The data of the answer: what `read` gives as `data`. */
+export interface PageData {
+  /**
+   * The table, by pages. The cursor of a row is its id: a number, not
+   * text.
+   */
+  rows: {
+    edges: {
+      cursor: bigint;
+      node: {
+        /** The row's key, and its cursor: beyond 2^53. */
+        id: bigint;
+        name: string;
+        /** The row's bytes; empty for the first. */
+        payload: Uint8Array;
+        /** Null for every other row. */
+        note: string | null;
+      };
+    }[];
+    pageInfo: {
+      hasNextPage: boolean;
+      endCursor: bigint | null;
+    };
+  };
+}
+
+```
+
+and ends with the query:
+
+```ts
+export const pageArtifact =
+  "cHFsYQE2AAAAcAEAAhEABAACMA0AAAMBhwAQBwABAAAQBAAAAAEAAwAEAAEQAgABAAMAAgAAAAAAAAACAAAAFp3xY6tDGkLb…";
+
+export const pageQuery: PqlTypedQuery<PageVariables, PageData> = /* @__PURE__ */ pqlQuery(pageArtifact);
+```
+
+**The artifact is bytes.** Its layout (all integers little-endian):
+
+```text
+'p' 'q' 'l' 'a', 1                   what it is, and its version
+query length: u32, the query         the bytes a service executes (section 1)
+signature: u64                       as a request begins with it
+plan length: u32, the plan           the response keys, the parameters and the
+                                     types selected and taken, as UTF-8 JSON
+```
+
+`page.pql` is exactly that. The module holds the same bytes as base64,
+which `pqlQuery` turns into a `Uint8Array` once, when the module is loaded:
+no page decodes hex, and a request is one `Uint8Array.set` of the query and
+the packing of its values. A bundler that imports binary files can use the
+file instead, with the types from `--typed-types`:
+
+```ts
+import bytes from './generated/page.pql?arraybuffer';     // however the bundler spells it
+const pageQuery = pqlQuery<PageVariables, PageData>(new Uint8Array(bytes));
+```
+
+The plan is the one part that is text. It is read once per query, holds no
+schema (only the widths, sizes and names of what this query uses), and is
+what keeps the run time free of a codec for it. For this query the artifact
+is 806 bytes, 54 of them the query.
+
+### 12.4 Sending and reading: the page
+
+```ts
+import { pageQuery, type PageData } from './generated/page.pql.js';
+
+/** Sends a request body to the service, and gives its answer's bytes. */
+type Post = (body: Uint8Array) => Promise<Uint8Array>;
+
+/** Every row of the table, a page at a time. */
+async function allRows(post: Post): Promise<PageData['rows']['edges']> {
+  const rows: PageData['rows']['edges'] = [];
+  // A cursor is the number the service gave: a bigint, sent back as it came.
+  let after: bigint | undefined;
+  for (;;) {
+    const answer = pageQuery.read(await post(pageQuery.request({ after })));
+    if (answer.kind === 'refused') throw new Error(answer.reason);
+    if (answer.kind === 'otherDefinitions') throw new Error('the service changed: build the page again');
+    // A field that failed is null in the data; why is beside it.
+    for (const { message, path } of answer.errors) console.warn(`${path.join('.')}: ${message}`);
+    if (answer.data === null) throw new Error('a field that cannot be null failed');
+    const { edges, pageInfo } = answer.data.rows;
+    rows.push(...edges);
+    if (!pageInfo.hasNextPage || pageInfo.endCursor === null) return rows;
+    after = pageInfo.endCursor;
+  }
+}
+```
+
+`post` is the page's own transport (a `fetch` with the body as it is, a
+call into a client plugin). The code above is compiled and run against the
+recorded service by `js/src/test/pql-typed-types.test.ts`, which also holds
+this document to it and to the generated types, to the letter; the same
+file is the compile-time test that the generated types and the reader
+agree: `edge.cursor` passed where a `number` is wanted, a member the query
+did not select, `data` used without looking whether it is null, each is a
+line marked `@ts-expect-error` that must fail to compile.
+
+### 12.5 The same query in Rust
+
+```rust
+psio_pql_macros::pql_query! {
+    mod page,
+    schema = "../../conformance/pql/typed-schema.bin",
+    query = "query($first: Int = 2, $after: UInt64) {
+      rows(first: $first, after: $after) {
+        edges { cursor node { id name payload note } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }",
+}
+
+let mut after: Option<u64> = None;
+loop {
+    let body = page::Variables { first: None, after }.request()?;
+    let page::Answer::Data { data: Some(data), errors } = page::read(&post(&body))? else { /* refused, or other definitions */ };
+    for edge in &data.rows.edges {
+        let (id, payload, note): (u64, &Vec<u8>, &Option<String>) = (edge.node.id, &edge.node.payload, &edge.node.note);
+    }
+    if !data.rows.page_info.has_next_page { break; }
+    after = data.rows.page_info.end_cursor;      // a u64, as it came
+}
+```
+
+No `scalars(..)`: the scalars psio has built in need no declaration. `Int`
+is the integer of its width, `UInt64` and `Int64` are `u64` and `i64`,
+`UInt256` is `psio::pssz::Uint256`, bytes given as an argument are
+`Vec<u8>`, a bounded list is `psio::pssz::BoundedList<T, N>`. (Until
+gofractally/psio#32 the generator did not know the last two and asked for a
+declaration: a `Vec<u8>` argument could not be prepared without
+`scalars(Int = ..)`. `scalars(UInt64 = u64)`, which some clients wrote, is
+not needed and still compiles, to the same types.) `scalars(..)` names the service's own scalars only: a type with a
+text form, a record, an enum the client wants as its Rust enum.
+
+`rust/psio-pql-macros/tests/typed_read.rs` is this client, for every query
+of the corpus: what it reads is what `conformance/pql/typed.json` records,
+and what the TypeScript reader is held to.
+
+### 12.6 A field that can fail
+
+A field whose resolver fails is null in the data, with its reason in
+`errors`, **when its position can be null**. When it cannot, GraphQL's rule
+applies (the Rust and the C++ service follow it): the failure rises to
+the nearest position above that can be null, and that whole value is null
+instead. When nothing above can be null, there is no data at all: the
+answer has no data bytes, `data` is null (`Answer::Data { data: None, errors
+}`, `{ kind: 'data', data: null, errors }`), and what every other root
+field answered is lost with it, although each of them ran (and, in a
+mutation, took effect).
+
+For a root field that is one field's failure costing the page everything it
+asked for in that request. So: **a root field that can fail should be
+nullable**, and so should whatever a page asks for beside other things.
+
+In a Rust service that is how a fallible field is written anyway: a
+resolver that can fail returns `Result<T, E>`, and a `Result` is a nullable
+position (`fragile(fail: Boolean!): Int`, not `Int!`), in a list too
+(`[Inner]!` for `Vec<Result<Inner, String>>`: the element that failed is
+null). What cannot be null and can still fail is a value that has no
+representation: a `Float!` that is not a number (`strict` in the corpus:
+one such field as a root, and the answer has no data).
+
+So the macros do not warn. `#[psio::graphql_object]` cannot see a failure
+that is not in a resolver's return type, and one that is in it has already
+made the field nullable; `pql_query!` shows a root field that cannot be
+null as a member that is not an `Option`, which is the note there is to
+give.

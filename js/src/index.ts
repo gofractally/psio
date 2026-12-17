@@ -246,3 +246,33 @@ export {
   type PqlPreparedOptions,
   type PqlResponse,
 } from './pql-prepared.js';
+
+// The typed run time: a prepared query's request from typed variables, and its
+// answer's packed bytes read as typed values (bigint, Uint8Array, null), with
+// no JSON in between. It imports nothing (also `psio/pql-runtime`).
+export {
+  pqlQuery,
+  pqlJson,
+  PqlTypedQuery,
+  PQL_TYPED_MAGIC,
+  type PqlAnswer,
+  type PqlFieldError,
+  type PqlJsonResponse,
+  type PqlPlan,
+  type PqlPlanNode,
+  type PqlScalar,
+  type PqlTypedOptions,
+} from './pql-runtime.js';
+
+// Its build-time half: the binary artifact, the types and the module of a
+// prepared query (also `psio/pql-prepare`).
+export {
+  prepareTyped,
+  typedArtifact,
+  typedModule,
+  typedPlan,
+  typedTypes,
+  type PqlTypedModuleOptions,
+  type PqlTypedPrepared,
+  type PqlTypedTypesOptions,
+} from './pql-typed.js';

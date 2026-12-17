@@ -182,13 +182,16 @@ export interface PqlArtifactTypesOptions {
   scalars?: { readonly [id: string]: string };
 }
 
-const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-const property = (name: string): string => (IDENTIFIER.test(name) ? name : JSON.stringify(name));
+/** @internal */
+export const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+/** @internal */
+export const property = (name: string): string => (IDENTIFIER.test(name) ? name : JSON.stringify(name));
 
 type Descriptions = { readonly [key: string]: PqlArtifactDescription } | undefined;
 
 /** What `said` has for the response key `name` (an artifact is JSON from anywhere: only an object counts). */
-function saidOf(said: Descriptions, name: string): PqlArtifactDescription | undefined {
+/** @internal */
+export function saidOf(said: Descriptions, name: string): PqlArtifactDescription | undefined {
   if (typeof said !== 'object' || said === null || !Object.prototype.hasOwnProperty.call(said, name)) return undefined;
   const found = said[name];
   return typeof found === 'object' && found !== null ? found : undefined;
@@ -199,7 +202,8 @@ function saidOf(said: Descriptions, name: string): PqlArtifactDescription | unde
  * its reason. Markdown is kept as written, which is what JSDoc takes; a
  * comment end inside the text is broken up. Nothing when there is neither.
  */
-function jsdoc(indent: string, text: string | undefined, deprecated?: string, last?: string): string {
+/** @internal */
+export function jsdoc(indent: string, text: string | undefined, deprecated?: string, last?: string): string {
   const lines: string[] = [];
   if (typeof text === 'string') lines.push(...text.split(/\r\n|\r|\n/));
   if (typeof deprecated === 'string') {
@@ -217,7 +221,8 @@ function jsdoc(indent: string, text: string | undefined, deprecated?: string, la
 }
 
 /** Whether type text is a union at its top level (`a | b`, not `{ x: a | b }`). */
-function isUnion(text: string): boolean {
+/** @internal */
+export function isUnion(text: string): boolean {
   let depth = 0;
   for (let i = 0; i < text.length; ++i) {
     const c = text[i];

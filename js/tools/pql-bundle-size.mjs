@@ -6,10 +6,16 @@
 // both, by the same measure).
 //
 //   npm run build && node tools/pql-bundle-size.mjs
+//
+// The typed run time (pql-runtime.js) imports its error classes and nothing
+// else, so it has a size a page can be told: dist/pql-runtime.min.js, which the build
+// makes with esbuild. `--record` writes that size to tools/pql-runtime-size.json,
+// the number src/test/pql-runtime-size.test.ts holds the build to (and
+// docs/pql.md states: change it there too).
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
-import { loadSchema, prepareArtifact } from '../dist/index.js';
+import { loadSchema, prepareArtifact, typedArtifact } from '../dist/index.js';
 
 const dist = new URL('../dist/', import.meta.url);
 
@@ -38,14 +44,28 @@ const text =
   'query($first: Int = 2, $after: String) {\n  page(first: $first, after: $after) {\n    edges { cursor node { id name } }\n    pageInfo { hasNextPage endCursor }\n  }\n}';
 const artifact = Buffer.from(JSON.stringify(prepareArtifact(schema, text)));
 
+const runtime = reachable('pql-runtime.js');
+if (runtime.join() !== 'pql-errors.js,pql-runtime.js') {
+  console.error(`pql-runtime.js reaches ${runtime.join(', ')}`);
+  process.exit(1);
+}
+const minified = readFileSync(new URL('pql-runtime.min.js', dist));
+const measured = { minified: minified.length, gzip: gzipSync(minified, { level: 9 }).length };
+console.log(`the typed run time, minified (dist/pql-runtime.min.js): ${measured.minified} bytes, ${measured.gzip} gzipped`);
+const recordFile = new URL('./pql-runtime-size.json', import.meta.url);
+if (process.argv.includes('--record')) writeFileSync(recordFile, `${JSON.stringify(measured, null, 2)}\n`);
+else console.log(`recorded (tools/pql-runtime-size.json): ${readFileSync(recordFile, 'utf8').replace(/\s+/g, ' ').trim()}`);
+
 const prepared = reachable('pql-prepared.js');
 const compiling = reachable('pql.js');
 const rows = [
+  { client: 'one prepared query, typed (pql-runtime.js)', ...sizes(runtime) },
   { client: 'one prepared query (pql-prepared.js)', ...sizes(prepared) },
   { client: 'compiling at run time (pql.js)', ...sizes(compiling) },
 ];
-rows[0]['+ artifact'] = artifact.length;
-rows[1]['+ artifact'] = text.length;
+rows[0]['+ artifact'] = typedArtifact(prepareArtifact(schema, text)).length;
+rows[1]['+ artifact'] = artifact.length;
+rows[2]['+ artifact'] = text.length;
 console.table(rows);
 const only = compiling.filter((file) => !prepared.includes(file));
 console.log('modules only the compiling client links:');

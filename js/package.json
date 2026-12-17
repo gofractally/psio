@@ -19,20 +19,32 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./pql-runtime": {
+      "types": "./dist/pql-runtime.d.ts",
+      "import": "./dist/pql-runtime.js"
+    },
+    "./pql-prepare": {
+      "types": "./dist/pql-prepare.d.ts",
+      "import": "./dist/pql-prepare.js"
+    },
     "./pql-prepared": {
       "types": "./dist/pql-prepared.d.ts",
       "import": "./dist/pql-prepared.js"
     }
+  },
+  "bin": {
+    "pql-prepare": "tools/pql-prepare.mjs"
   },
   "files": [
     "dist/*.js",
     "dist/*.d.ts",
     "dist/*.js.map",
     "dist/*.d.ts.map",
+    "tools/pql-prepare.mjs",
     "README.md"
   ],
   "scripts": {
-    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc",
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc && node tools/minify-runtime.mjs",
     "test": "npm run build && node --test dist/test/*.js",
     "prepublishOnly": "npm run build",
     "prepack": "npm run build"
@@ -42,6 +54,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "esbuild": "0.28.2",
     "hash-wasm": "4.12.0",
     "typescript": "^5.7.0"
   },
