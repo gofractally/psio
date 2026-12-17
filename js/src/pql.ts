@@ -144,6 +144,8 @@ export interface PqlArg {
   type_name: string;
   /** May be left out or null. */
   optional: boolean;
+  /** What the argument is (`describeSchema`). Not in the schema's bytes. */
+  description?: string | null;
 }
 
 export interface PqlField {
@@ -152,18 +154,34 @@ export interface PqlField {
   args: PqlArg[];
   /** What a query that uses the field folds into its signature. */
   signature: bigint;
+  /** What the field is (`describeSchema`). Not in the schema's bytes, nor in `signature`. */
+  description?: string | null;
+  /** Why the field should no longer be used, when it is deprecated. Not in the schema's bytes. */
+  deprecation?: string | null;
 }
 
 export interface PqlObjectType {
   name: string;
   /** By slot; `null`: a hidden slot. */
   slots: (PqlField | null)[];
+  /** What the type is (`describeSchema`). Not in the schema's bytes. */
+  description?: string | null;
 }
 
 export interface PqlUnionType {
   name: string;
   /** The member object types, by the index a response carries. */
   members: number[];
+  /** What the union is (`describeSchema`). Not in the schema's bytes. */
+  description?: string | null;
+}
+
+/** What is said about a scalar: the model has scalars only as the names of leaves, so this is beside them. */
+export interface PqlScalarDoc {
+  name: string;
+  description: string | null;
+  /** The URL of the scalar's specification (`@specifiedBy(url: ..)`, `specifiedByURL`). */
+  specifiedBy: string | null;
 }
 
 /** The record a service publishes (Rust `GqlSchema`, C++ `published_schema`), as the PSSZ codec decodes it. */
@@ -250,6 +268,12 @@ export class PqlSchema implements PqlSchemaValue {
   readonly hash: number;
   /** The wire types as a `PsszSchema` (no custom handlers). */
   readonly pssz: PsszSchema;
+  /**
+   * The scalars something is said about. Like every description, this is
+   * not in the schema's bytes: a schema that was loaded says nothing until
+   * `describeSchema` gives it the service's SDL.
+   */
+  scalars: PqlScalarDoc[] = [];
 
   /** @internal Use `loadSchema`. */
   constructor(value: PqlSchemaValue, hash: number) {
@@ -297,11 +321,19 @@ export class PqlSchema implements PqlSchemaValue {
     }
   }
 
-  /** The schema as the bytes a service publishes. */
+  /** The schema as the bytes a service publishes: without what is said about it, which is not in them. */
   encode(): Uint8Array {
+    const objects = this.objects.map(({ name, slots }) => ({
+      name,
+      slots: slots.map((field) =>
+        field === null ? null : {
+          name: field.name, ty: field.ty, signature: field.signature,
+          args: field.args.map(({ name, ty, type_name, optional }) => ({ name, ty, type_name, optional })),
+        }),
+    }));
     return gqlSchemaType().encode({
-      ir: this.ir, objects: this.objects, unions: this.unions, query: this.query, mutation: this.mutation,
-      string: this.string,
+      ir: this.ir, objects, unions: this.unions.map(({ name, members }) => ({ name, members })), query: this.query,
+      mutation: this.mutation, string: this.string,
     });
   }
 }

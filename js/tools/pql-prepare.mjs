@@ -15,16 +15,19 @@
 //     --operation <name>      the operation, when the text has several
 //     --scalar <Id>=<type>    the TypeScript type of a custom scalar read with a handler
 //                             (repeatable), e.g. --scalar AccountNumber=string
+//     --sdl <schema.graphql>  the service's SDL: its descriptions become the comments of
+//                             the generated types (the schema's bytes carry none). The
+//                             query's bytes and signature are the same with and without.
 //
 // The client that ships the artifact needs neither this tool nor the compiler:
 // it is answered `2` when the service's fields change, and must be built again.
 
 import { readFileSync, writeFileSync } from 'node:fs';
-import { artifactTypes, loadSchema, prepareArtifact } from '../dist/index.js';
+import { artifactTypes, describeSchema, loadSchema, prepareArtifact } from '../dist/index.js';
 
 const USAGE =
   "usage: pql-prepare.mjs <schema.bin> <query.graphql> [--bound '{\"x\":1}'] [-o out.json] [--types out.d.ts]\n" +
-  '                      [--name Name] [--operation name] [--scalar Id=type]...';
+  '                      [--name Name] [--operation name] [--scalar Id=type]... [--sdl schema.graphql]';
 
 function fail(message) {
   process.stderr.write(`pql-prepare: ${message}\n`);
@@ -45,6 +48,7 @@ for (let i = 0; i < argv.length; ++i) {
   else if (arg === '--name') options.name = value();
   else if (arg === '--bound') options.bound = value();
   else if (arg === '--operation') options.operation = value();
+  else if (arg === '--sdl') options.sdl = value();
   else if (arg === '--scalar') {
     const pair = value();
     const at = pair.indexOf('=');
@@ -62,6 +66,13 @@ let artifact;
 let types;
 try {
   const schema = loadSchema(new Uint8Array(readFileSync(positional[0])));
+  if (options.sdl !== undefined) {
+    try {
+      describeSchema(schema, readFileSync(options.sdl, 'utf8'));
+    } catch (e) {
+      fail(`${options.sdl}: ${String(e?.toString?.() ?? e)}`);
+    }
+  }
   const text = readFileSync(positional[1], 'utf8');
   artifact = prepareArtifact(schema, text, { bound: options.bound, operationName: options.operation });
   if (options.types !== undefined) types = artifactTypes(artifact, { name: options.name, scalars: options.scalars });

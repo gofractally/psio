@@ -10,10 +10,10 @@
 import { PsszSchema, type IrAnyType, type IrMember, type IrSchema } from './pssz.js';
 import type { MemberInfo, Node } from './pssz-core.js';
 import { toHex } from './hex.js';
-import { prepareQuery, type PqlPrepareOptions, type PqlQuery, type PqlSchema } from './pql.js';
+import { prepareQuery, type PqlFieldType, type PqlPrepareOptions, type PqlQuery, type PqlSchema } from './pql.js';
 import { PqlError, describeError } from './pql-wire.js';
 import {
-  PQL_ARTIFACT_FORMAT, PQL_ARTIFACT_VERSION, PqlArtifactError, type PqlArtifact,
+  PQL_ARTIFACT_FORMAT, PQL_ARTIFACT_VERSION, PqlArtifactError, type PqlArtifact, type PqlArtifactDescription,
 } from './pql-prepared.js';
 
 // The names of the named types `type` refers to, added to `names`.
@@ -59,6 +59,68 @@ function signatureBytes(signature: bigint): Uint8Array {
   return out;
 }
 
+type Described = Map<string, PqlArtifactDescription>;
+
+/**
+ * What `schema` says about the fields `query` selects, by response key, and
+ * about the argument each parameter is given to (the first that uses it).
+ * The units are walked as `deriveResponseType` walks them, which made
+ * `query.responseType` from this `query.pql`: one key per field unit.
+ */
+function describedSelection(schema: PqlSchema, query: PqlQuery): { fields: Described; parameters: (string | undefined)[] } {
+  const pql = query.pql;
+  const unit = (at: number): number => pql[8 + 2 * at] | (pql[9 + 2 * at] << 8);
+  const parameters: (string | undefined)[] = [];
+  let key = 0;
+  const under = (ty: PqlFieldType, begin: number, end: number): Described | undefined => {
+    while (ty.type === 'Option' || ty.type === 'List') ty = ty.value;
+    if (ty.type === 'Object') return set(ty.value, begin, end);
+    if (ty.type !== 'Union') return undefined;
+    // What is selected on any member, by key: a reader of the answer sees
+    // one of them. The first to describe a key is kept.
+    const merged: Described = new Map();
+    for (let at = begin; at < end; ) {
+      const member = schema.unions[ty.value].members[unit(at) & 0x0fff];
+      const length = unit(at + 1);
+      at += 2;
+      for (const [name, described] of set(member, at, at + length)) if (!merged.has(name)) merged.set(name, described);
+      at += length;
+    }
+    return merged;
+  };
+  const set = (index: number, begin: number, end: number): Described => {
+    const object = schema.objects[index];
+    const out: Described = new Map();
+    for (let at = begin; at < end; ) {
+      const u = unit(at++);
+      const name = query.keys[key++];
+      if ((u & 0x0fff) === 0x0fff) continue;
+      const field = object.slots[u & 0x0fff]!;
+      const length = u & 0x1000 ? unit(at++) : 0;
+      if (u & 0x2000)
+        for (;;) {
+          const arg = unit(at);
+          const src = (arg >> 8) & 3;
+          at += src === 1 ? 2 : 1;
+          const said = field.args[(arg >> 10) & 31]?.description;
+          if (src === 3 && typeof said === 'string') parameters[arg & 0xff] ??= said;
+          if (arg & 0x8000) break;
+        }
+      const fields = under(field.ty, at, at + length);
+      at += length;
+      const described: PqlArtifactDescription = {};
+      if (typeof field.description === 'string') described.description = field.description;
+      if (typeof field.deprecation === 'string') described.deprecated = field.deprecation;
+      // (`fromEntries` defines each key, `__proto__` included.)
+      if (fields && fields.size > 0) described.fields = Object.fromEntries(fields);
+      if (Object.keys(described).length > 0) out.set(name, described);
+    }
+    return out;
+  };
+  const root = pql[2] === 0 ? schema.query : schema.mutation!;
+  return { fields: set(root, 0, pql[4] | (pql[5] << 8)), parameters };
+}
+
 /**
  * The artifact of a query `prepareQuery` made against `schema`: plain JSON
  * that `loadPrepared` (pql-prepared.ts) makes requests from and reads
@@ -71,6 +133,9 @@ export function queryArtifact(schema: PqlSchema, query: PqlQuery): PqlArtifact {
     const anyType = PsszSchema.meta().type<IrAnyType>('AnyType');
     const json = (type: IrAnyType): unknown => JSON.parse(anyType.valueToJson(type, 'ijson'));
     const pruned = prune(schema.ir, [query.responseType, ...query.parameters.map((parameter) => parameter.wire)]);
+    // What the schema says, for the generated types: nothing is added to an
+    // artifact of a schema that says nothing.
+    const said = describedSelection(schema, query);
     return {
       format: PQL_ARTIFACT_FORMAT,
       version: PQL_ARTIFACT_VERSION,
@@ -79,12 +144,14 @@ export function queryArtifact(schema: PqlSchema, query: PqlQuery): PqlArtifact {
       keys: [...query.keys],
       units: [...query.units],
       positions: query.positions.map(({ line, column }) => ({ line, column })),
-      parameters: query.parameters.map(({ name, type, wire, required, nullable, hasDefault }) => ({
+      parameters: query.parameters.map(({ name, type, wire, required, nullable, hasDefault }, index) => ({
         name, type, required, nullable, hasDefault, wire: json(wire),
+        ...(said.parameters[index] === undefined ? {} : { description: said.parameters[index] }),
       })),
       responseType: json(query.responseType),
       schema: JSON.parse(new PsszSchema(pruned).toJson('ijson')),
       schemaHash: schema.hash,
+      ...(said.fields.size === 0 ? {} : { descriptions: Object.fromEntries(said.fields) }),
     };
   } catch (e) {
     if (e instanceof PqlError) throw e;
@@ -118,6 +185,37 @@ export interface PqlArtifactTypesOptions {
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const property = (name: string): string => (IDENTIFIER.test(name) ? name : JSON.stringify(name));
 
+type Descriptions = { readonly [key: string]: PqlArtifactDescription } | undefined;
+
+/** What `said` has for the response key `name` (an artifact is JSON from anywhere: only an object counts). */
+function saidOf(said: Descriptions, name: string): PqlArtifactDescription | undefined {
+  if (typeof said !== 'object' || said === null || !Object.prototype.hasOwnProperty.call(said, name)) return undefined;
+  const found = said[name];
+  return typeof found === 'object' && found !== null ? found : undefined;
+}
+
+/**
+ * A JSDoc comment at `indent`: the lines of `text`, then `@deprecated` with
+ * its reason. Markdown is kept as written, which is what JSDoc takes; a
+ * comment end inside the text is broken up. Nothing when there is neither.
+ */
+function jsdoc(indent: string, text: string | undefined, deprecated?: string, last?: string): string {
+  const lines: string[] = [];
+  if (typeof text === 'string') lines.push(...text.split(/\r\n|\r|\n/));
+  if (typeof deprecated === 'string') {
+    if (lines.length > 0) lines.push('');
+    lines.push(...`@deprecated ${deprecated}`.split(/\r\n|\r|\n/));
+  }
+  if (typeof last === 'string') {
+    if (lines.length > 0) lines.push('');
+    lines.push(last);
+  }
+  if (lines.length === 0) return '';
+  const safe = lines.map((line) => line.replace(/\*\//g, '* /').trimEnd());
+  if (safe.length === 1) return `${indent}/** ${safe[0]} */\n`;
+  return `${indent}/**\n${safe.map((line) => (line === '' ? `${indent} *\n` : `${indent} * ${line}\n`)).join('')}${indent} */\n`;
+}
+
 /** Whether type text is a union at its top level (`a | b`, not `{ x: a | b }`). */
 function isUnion(text: string): boolean {
   let depth = 0;
@@ -150,20 +248,27 @@ class TypeWriter {
     return this.input && bits >= 64 ? 'number | bigint' : 'number';
   }
 
-  private members(members: MemberInfo[], indent: string, depth: number): string {
+  private members(members: MemberInfo[], indent: string, depth: number, said?: Descriptions): string {
     if (members.length === 0) return '{}';
     const inner = `${indent}  `;
     const lines = members.map((member) => {
-      const type = this.type(member.text, inner, depth + 1, member.ijsonInt);
+      // What the schema says of the field this member is the answer of.
+      const described = saidOf(said, member.name);
+      const type = this.type(member.text, inner, depth + 1, member.ijsonInt, described?.fields);
       // A member that may be null may be left out of a value given.
       const optional = this.input && member.node.kind === 'option';
-      return `${inner}${property(member.name)}${optional ? '?' : ''}: ${type};\n`;
+      const comment = jsdoc(inner, described?.description, described?.deprecated);
+      return `${comment}${inner}${property(member.name)}${optional ? '?' : ''}: ${type};\n`;
     });
     return `{\n${lines.join('')}${indent}}`;
   }
 
-  /** The type of the JSON value of `node` (what `read` gives, or what `request` takes). */
-  type(node: Node, indent: string, depth: number, form: MemberInfo['ijsonInt'] = 'natural'): string {
+  /**
+   * The type of the JSON value of `node` (what `read` gives, or what
+   * `request` takes). `said`: what the schema says about the fields selected
+   * at `node`, when it is (a list or an optional of) a selection set.
+   */
+  type(node: Node, indent: string, depth: number, form: MemberInfo['ijsonInt'] = 'natural', said?: Descriptions): string {
     // (A wire type that refers to itself has no finite type text.)
     if (depth > 48) return 'unknown';
     switch (node.kind) {
@@ -187,7 +292,7 @@ class TypeWriter {
         // (Bit types have no JSON form.)
         return 'never';
       case 'option':
-        return `${this.term(this.type(node.textChild, indent, depth + 1, form))} | null`;
+        return `${this.term(this.type(node.textChild, indent, depth + 1, form, said))} | null`;
       case 'list':
       case 'array': {
         if (node.assoc === 'map') {
@@ -196,22 +301,24 @@ class TypeWriter {
           // An object when the key is text, else the entries.
           return `{ [key: string]: ${value} } | [${key}, ${value}][]`;
         }
-        return `${this.term(this.type(node.textChild, indent, depth + 1, form))}[]`;
+        return `${this.term(this.type(node.textChild, indent, depth + 1, form, said))}[]`;
       }
       case 'nested':
-        return this.type(node.textChild, indent, depth + 1);
+        return this.type(node.textChild, indent, depth + 1, 'natural', said);
       case 'tuple':
         return `[${node.members.map((member) => this.type(member.text, indent, depth + 1)).join(', ')}]`;
       case 'record':
         if (node.tuple === 'positional')
           return `[${node.members.map((member) => this.type(member.text, indent, depth + 1, member.ijsonInt)).join(', ')}]`;
-        return this.members(node.members, indent, depth);
+        return this.members(node.members, indent, depth, said);
       case 'variant': {
         if (node.members.length === 0) return 'never';
         const seen = new Set<string>();
         const alternatives: string[] = [];
         for (const member of node.members) {
-          const inner = this.type(member.text, indent, depth + 1);
+          // (A union of the schema is untagged: each alternative is the
+          // selection on one member type, described by its response keys.)
+          const inner = this.type(member.text, indent, depth + 1, 'natural', node.untagged ? said : undefined);
           const text = node.untagged ? this.term(inner) : `{ ${property(member.name)}: ${inner} }`;
           if (!seen.has(text)) alternatives.push(text);
           seen.add(text);
@@ -237,6 +344,12 @@ class TypeWriter {
  * a `bigint`), a wider one `string`. A variable that need not be given (it
  * was not declared non-null, or has a default) is optional. A custom scalar
  * has the type of what it wraps unless `options.scalars` names another.
+ *
+ * When the artifact was prepared against a schema with descriptions
+ * (`describeSchema`), each member of `<name>Data` that is the answer of a
+ * described field has that description as its JSDoc comment (`@deprecated`
+ * with its reason for a deprecated one), and each variable the description
+ * of the argument it is given to.
  * Throws a `PqlArtifactError` for an artifact that is not one.
  */
 export function artifactTypes(artifact: PqlArtifact, options?: PqlArtifactTypesOptions): string {
@@ -268,13 +381,14 @@ export function artifactTypes(artifact: PqlArtifact, options?: PqlArtifactTypesO
         let type = given.type(node(parameter.wire), '  ', 0);
         if (parameter.nullable) type += ' | null';
         const declared = `${String(parameter.type)}${parameter.required ? '!' : ''}`.replace(/\*\//g, '* /');
-        out.push(`  /** \`$${parameter.name}: ${declared}\`${parameter.hasDefault ? ' (has a default)' : ''} */\n`);
+        const signature = `\`$${parameter.name}: ${declared}\`${parameter.hasDefault ? ' (has a default)' : ''}`;
+        out.push(jsdoc('  ', typeof parameter.description === 'string' ? parameter.description : undefined, undefined, signature));
         out.push(`  ${property(parameter.name)}${optional ? '?' : ''}: ${type};\n`);
       }
       out.push('}\n\n');
     }
     out.push(`/** The data of the answer: what \`read\` gives as \`data\`. */\n`);
-    const data = read.type(node(artifact.responseType), '', 0);
+    const data = read.type(node(artifact.responseType), '', 0, 'natural', artifact.descriptions);
     out.push(data.startsWith('{') && !isUnion(data) ? `export interface ${name}Data ${data}\n` : `export type ${name}Data = ${data};\n`);
     return out.join('');
   } catch (e) {

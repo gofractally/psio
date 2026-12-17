@@ -131,6 +131,74 @@ export type GraphqlValue =
   | { kind: 'List'; items: GraphqlValue[] }
   | { kind: 'Object'; fields: GraphqlArgument[] };
 
+/** What a definition of a type-system document defines. */
+export type GraphqlTypeKind = 'schema' | 'scalar' | 'type' | 'interface' | 'union' | 'enum' | 'input';
+
+/** An argument of a field, or a field of an input object. */
+export interface GraphqlInputValueDefinition {
+  description: string | null;
+  name: string;
+  type: GraphqlTypeExpr;
+  default: GraphqlValue | null;
+  directives: GraphqlDirective[];
+  pos: GraphqlPos;
+}
+
+/**
+ * A field of an object or an interface, an operation of a `schema` block, a
+ * field of an input object, or a value of an enum (`type` is `null` for that
+ * one only).
+ */
+export interface GraphqlFieldDefinition {
+  description: string | null;
+  name: string;
+  arguments: GraphqlInputValueDefinition[];
+  type: GraphqlTypeExpr | null;
+  default: GraphqlValue | null;
+  directives: GraphqlDirective[];
+  pos: GraphqlPos;
+}
+
+export interface GraphqlTypeDefinition {
+  kind: GraphqlTypeKind;
+  description: string | null;
+  /** Empty for a `schema` block. */
+  name: string;
+  /** What an object or an interface `implements`. */
+  interfaces: string[];
+  directives: GraphqlDirective[];
+  fields: GraphqlFieldDefinition[];
+  /** The member types of a union. */
+  members: string[];
+  pos: GraphqlPos;
+}
+
+export interface GraphqlSchemaDocument {
+  definitions: GraphqlTypeDefinition[];
+}
+
+/**
+ * Parses a type-system document: the schema definition language, as `toSdl`
+ * writes it and as the specification has it for `schema`, `scalar`, `type`,
+ * `interface`, `union`, `enum` and `input` definitions, each with its
+ * description and directives. `extend` and `directive` definitions are not
+ * read and are an error, as is an operation or a fragment. (Rust
+ * `parser::parse_schema`.)
+ */
+export function parseGraphqlSchema(text: string): GraphqlSchemaDocument {
+  try {
+    if (typeof text !== 'string') throw new GraphqlParseError('the document must be a string', { line: 1, column: 1 });
+    const parser = new Parser(text);
+    const definitions: GraphqlTypeDefinition[] = [];
+    while (parser.tok.t !== 'eof') definitions.push(parser.typeDefinition());
+    return { definitions };
+  } catch (e) {
+    if (e instanceof GraphqlParseError) throw e;
+    // Unreachable by construction; kept so that nothing else ever escapes.
+    throw new GraphqlParseError(e instanceof Error ? `internal: ${e.message}` : 'internal error', { line: 1, column: 1 });
+  }
+}
+
 /** Parses an executable document: one or more operations and fragment definitions. */
 export function parseGraphql(text: string): GraphqlDocument {
   try {
@@ -543,6 +611,7 @@ class Lexer {
 
 // ── Parser ──────────────────────────────────────────────────────────────────
 
+const TYPE_KINDS = new Set(['schema', 'scalar', 'type', 'interface', 'union', 'enum', 'input']);
 const TYPE_SYSTEM = new Set(['schema', 'scalar', 'type', 'interface', 'union', 'enum', 'input', 'directive', 'extend']);
 
 class Parser {
@@ -597,6 +666,83 @@ class Parser {
 
   private tooDeep(what: string): never {
     throw new GraphqlParseError(`${what} are nested more than ${MAX_DEPTH} deep`, this.pos);
+  }
+
+  /** A description, when the current token is a string. */
+  private description(): string | null {
+    return this.tok.t === 'str' ? this.bump().text : null;
+  }
+
+  typeDefinition(): GraphqlTypeDefinition {
+    const description = this.description();
+    const pos = this.pos;
+    const tok = this.tok;
+    if (tok.t === 'name' && (tok.text === 'extend' || tok.text === 'directive'))
+      throw new GraphqlParseError(`${describe(tok)} definitions are not supported in a schema document`, pos);
+    if (tok.t !== 'name' || !TYPE_KINDS.has(tok.text))
+      this.unexpected('a type-system definition (schema, scalar, type, interface, union, enum or input)');
+    const kind = tok.text as GraphqlTypeKind;
+    this.bump();
+    const name = kind === 'schema' ? '' : this.name('the name of the type');
+    const interfaces: string[] = [];
+    if ((kind === 'type' || kind === 'interface') && this.isName('implements')) {
+      this.bump();
+      this.eat('&');
+      do interfaces.push(this.name('the name of an interface'));
+      while (this.eat('&'));
+    }
+    const directives = this.directives(true);
+    const fields: GraphqlFieldDefinition[] = [];
+    const members: string[] = [];
+    if (kind === 'union') {
+      if (this.eat('=')) {
+        this.eat('|');
+        do members.push(this.name('the name of a member type'));
+        while (this.eat('|'));
+      }
+    } else if (kind !== 'scalar' && (kind === 'schema' || this.kind() === '{')) {
+      // A `schema` block must have its operations; the fields of any other
+      // definition may be left out with their braces.
+      this.expect('{', "'{'");
+      do fields.push(this.fieldDefinition(kind));
+      while (!this.eat('}'));
+    }
+    return { kind, description, name, interfaces, directives, fields, members, pos };
+  }
+
+  /** One entry between the braces of a definition of kind `kind`. */
+  private fieldDefinition(kind: GraphqlTypeKind): GraphqlFieldDefinition {
+    const description = this.description();
+    const pos = this.pos;
+    const name = this.name(
+      kind === 'enum' ? 'the name of an enum value'
+      : kind === 'schema' ? 'an operation (query, mutation or subscription)'
+      : 'the name of a field',
+    );
+    const args: GraphqlInputValueDefinition[] = [];
+    if ((kind === 'type' || kind === 'interface') && this.eat('(')) {
+      do args.push(this.inputValueDefinition());
+      while (!this.eat(')'));
+    }
+    let type: GraphqlTypeExpr | null = null;
+    if (kind !== 'enum') {
+      this.expect(':', "':' and a type");
+      type = this.typeExpr();
+    }
+    const def = kind === 'input' && this.eat('=') ? this.value(true, 1) : null;
+    const directives = this.directives(true);
+    return { description, name, arguments: args, type, default: def, directives, pos };
+  }
+
+  private inputValueDefinition(): GraphqlInputValueDefinition {
+    const description = this.description();
+    const pos = this.pos;
+    const name = this.name('the name of an argument');
+    this.expect(':', "':' and the argument's type");
+    const type = this.typeExpr();
+    const def = this.eat('=') ? this.value(true, 1) : null;
+    const directives = this.directives(true);
+    return { description, name, type, default: def, directives, pos };
   }
 
   definition(doc: GraphqlDocument): void {

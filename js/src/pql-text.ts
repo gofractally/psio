@@ -9,7 +9,10 @@
 //   and the same keys, so a query that was stored or sent as bytes can be
 //   shown, logged or edited. The parameters of a prepared query are written
 //   as its variables again.
-// * `toSdl` writes the schema in GraphQL's schema definition language.
+// * `toSdl` writes the schema in GraphQL's schema definition language, with
+//   what is said about it (descriptions, `@deprecated`, `@specifiedBy`);
+//   `describeSchema` reads those back from the text into a schema that was
+//   loaded from bytes, which carry none.
 //
 // pql and keys may come from anywhere, so every unit, heap offset and schema
 // index is checked, and nesting is bounded: `toGraphql` throws a
@@ -18,6 +21,7 @@
 import { PqlError, pqlArgCodec, type PqlArg, type PqlField, type PqlFieldType, type PqlQuery, type PqlSchema } from './pql.js';
 import { PQL_PARAM_DEFAULT, PQL_PARAM_REQUIRED, resolveWire, sameWire } from './pql-wire.js';
 import { customScalars } from './pql-introspection.js';
+import { parseGraphqlSchema, type GraphqlDirective } from './graphql-parser.js';
 import { defaultReadLimits, type IrAnyType, type IrMember, type PsszCustomHandlers, type PsszReadLimits } from './pssz.js';
 
 const SET = 0x1000;
@@ -78,6 +82,65 @@ function sdlType(schema: PqlSchema, ty: PqlFieldType): string {
   return out + closers.reverse().join('');
 }
 
+/** What a field is `@deprecated` with when the directive gives no reason. */
+const NO_REASON = 'No longer supported';
+
+const CONTROL = /[\u0000-\u001f\u007f]/;
+const NOT_PLAIN = /["\\\u0000-\u001f\u007f]/;
+const BLANK = /^[ \t]*$/;
+
+/** `text` as a GraphQL string in quotes, everything that needs it escaped. */
+function sdlString(text: string): string {
+  let out = '"';
+  for (const c of text) {
+    const code = c.codePointAt(0)!;
+    if (c === '"') out += '\\"';
+    else if (c === '\\') out += '\\\\';
+    else if (c === '\n') out += '\\n';
+    else if (c === '\r') out += '\\r';
+    else if (c === '\t') out += '\\t';
+    else if (code < 0x20 || code === 0x7f) out += `\\u${code.toString(16).toUpperCase().padStart(4, '0')}`;
+    else out += c;
+  }
+  return `${out}"`;
+}
+
+/**
+ * Whether a block string can hold `text` exactly: reading one drops blank
+ * lines at either end and the indentation its lines share, takes `\r` for a
+ * line end, and has no escape for a control character. (A line of spaces
+ * only is written empty, so a text with one does not fit either.)
+ */
+function fitsBlockString(text: string): boolean {
+  const lines = text.split('\n');
+  return (
+    !BLANK.test(lines[0]) &&
+    !BLANK.test(lines[lines.length - 1]) &&
+    !lines.some((line) => line !== '' && BLANK.test(line)) &&
+    !CONTROL.test(text.replace(/[\n\t]/g, '')) &&
+    // Written, every line is indented alike; one that is not blank and has
+    // no indentation of its own keeps the others' from being taken.
+    lines.some((line) => !BLANK.test(line) && line[0] !== ' ' && line[0] !== '\t')
+  );
+}
+
+/**
+ * A description, as GraphQL has it before what it describes: on its own
+ * line(s) at `indent`. One line with no quote or backslash in it is a
+ * string; anything else a block string, with a `"""` inside written
+ * `\"""`. A text a block string cannot hold exactly is a string with
+ * escapes. (Rust `text::sdl_description`: the same text, byte for byte.)
+ */
+function sdlDescription(text: string, indent: string, out: string[]): void {
+  if (!NOT_PLAIN.test(text) || !fitsBlockString(text)) {
+    out.push(indent, sdlString(text), '\n');
+    return;
+  }
+  out.push(indent, '"""\n');
+  for (const line of text.replaceAll('"""', '\\"""').split('\n')) out.push(line === '' ? '' : indent + line, '\n');
+  out.push(indent, '"""\n');
+}
+
 /**
  * The schema in GraphQL's schema definition language.
  *
@@ -86,6 +149,14 @@ function sdlType(schema: PqlSchema, ty: PqlFieldType): string {
  * define, in order of first use; each object type in schema order with its
  * fields in slot order (hidden slots are left out); each union. The text
  * depends on the schema alone, so equal schemas give equal text.
+ *
+ * What is said about the schema (`describeSchema`) is written the way
+ * GraphQL has it: a description before the type, field, argument or scalar
+ * it describes, `@deprecated(reason: "..")` after a deprecated field,
+ * `@specifiedBy(url: "..")` after a scalar that has a specification. The
+ * arguments of a field are written one per line when one of them has a
+ * description. A schema with nothing said about it (one just loaded) is
+ * written exactly as it was before there were descriptions.
  */
 export function toSdl(schema: PqlSchema): string {
   const out: string[] = [];
@@ -102,8 +173,15 @@ export function toSdl(schema: PqlSchema): string {
     if (mutation !== null) out.push('\n  mutation: ', mutation);
     out.push('\n}\n\n');
   }
-  for (const scalar of customScalars(schema)) out.push('scalar ', scalar, '\n\n');
+  for (const scalar of customScalars(schema)) {
+    const doc = schema.scalars.find((said) => said.name === scalar);
+    if (typeof doc?.description === 'string') sdlDescription(doc.description, '', out);
+    out.push('scalar ', scalar);
+    if (typeof doc?.specifiedBy === 'string') out.push(' @specifiedBy(url: ', sdlString(doc.specifiedBy), ')');
+    out.push('\n\n');
+  }
   for (const object of schema.objects) {
+    if (typeof object.description === 'string') sdlDescription(object.description, '', out);
     out.push('type ', object.name);
     const fields = object.slots.filter((f): f is PqlField => f !== null);
     if (fields.length === 0) {
@@ -113,14 +191,27 @@ export function toSdl(schema: PqlSchema): string {
     }
     out.push(' {\n');
     for (const field of fields) {
+      if (typeof field.description === 'string') sdlDescription(field.description, '  ', out);
       out.push('  ', field.name);
-      if (field.args.length > 0)
-        out.push('(', field.args.map((arg) => `${arg.name}: ${arg.type_name}${arg.optional ? '' : '!'}`).join(', '), ')');
-      out.push(': ', sdlType(schema, field.ty), '\n');
+      const written = (arg: PqlArg) => `${arg.name}: ${arg.type_name}${arg.optional ? '' : '!'}`;
+      if (field.args.some((arg) => typeof arg.description === 'string')) {
+        // One per line when one is described, else on the field's line.
+        out.push('(');
+        for (const arg of field.args) {
+          out.push('\n');
+          if (typeof arg.description === 'string') sdlDescription(arg.description, '    ', out);
+          out.push('    ', written(arg));
+        }
+        out.push('\n  )');
+      } else if (field.args.length > 0) out.push('(', field.args.map(written).join(', '), ')');
+      out.push(': ', sdlType(schema, field.ty));
+      if (typeof field.deprecation === 'string') out.push(' @deprecated(reason: ', sdlString(field.deprecation), ')');
+      out.push('\n');
     }
     out.push('}\n\n');
   }
   for (const union of schema.unions) {
+    if (typeof union.description === 'string') sdlDescription(union.description, '', out);
     out.push('union ', union.name);
     union.members.forEach((member, i) => out.push(i === 0 ? ' = ' : ' | ', objectName(schema, member)));
     out.push('\n\n');
@@ -129,6 +220,78 @@ export function toSdl(schema: PqlSchema): string {
   let text = out.join('');
   while (text.endsWith('\n\n')) text = text.slice(0, -1);
   return text;
+}
+
+/** The string a directive gives its argument `name`: `undefined` without the directive, `null` without the argument. */
+function directiveText(directives: GraphqlDirective[], directive: string, name: string): string | null | undefined {
+  const found = directives.find((d) => d.name === directive);
+  if (!found) return undefined;
+  for (const argument of found.arguments)
+    if (argument.name === name && argument.value.kind === 'String') return argument.value.value;
+  return null;
+}
+
+/** Takes away everything said about `schema`: every description, deprecation and specification URL. */
+export function undescribeSchema(schema: PqlSchema): void {
+  for (const object of schema.objects) {
+    delete object.description;
+    for (const field of object.slots) {
+      if (!field) continue;
+      delete field.description;
+      delete field.deprecation;
+      for (const arg of field.args) delete arg.description;
+    }
+  }
+  for (const union of schema.unions) delete union.description;
+  schema.scalars = [];
+}
+
+/**
+ * Gives `schema` what its SDL text says about it: the descriptions of its
+ * types, fields, arguments and scalars, `@deprecated` on its fields and
+ * `@specifiedBy` on its scalars. What was said before is replaced.
+ *
+ * This is how a schema loaded from its bytes (`loadSchema`), which carry no
+ * descriptions, gets them: from the text the service's own `to_sdl` wrote.
+ * For a schema and that text, `toSdl` of the result is the text again.
+ * `toSdl`, introspection and the types `artifactTypes` writes then have
+ * them; nothing a query is compiled from or checked with changes.
+ *
+ * Only what is said is taken: the text is matched by name, a definition
+ * the schema does not have is passed over, and the types written in the
+ * text are not compared with the schema's. Throws a `GraphqlParseError`
+ * for text that is not SDL, and then says nothing new. (Rust
+ * `GqlSchema::describe`.)
+ */
+export function describeSchema(schema: PqlSchema, sdl: string): void {
+  const document = parseGraphqlSchema(sdl);
+  undescribeSchema(schema);
+  for (const definition of document.definitions) {
+    if (definition.kind === 'type') {
+      const object = schema.objects.find((o) => o.name === definition.name);
+      if (!object) continue;
+      if (definition.description !== null) object.description = definition.description;
+      for (const described of definition.fields) {
+        const field = object.slots.find((f) => f !== null && f.name === described.name);
+        if (!field) continue;
+        if (described.description !== null) field.description = described.description;
+        const reason = directiveText(described.directives, 'deprecated', 'reason');
+        if (reason !== undefined) field.deprecation = reason ?? NO_REASON;
+        for (const argument of described.arguments) {
+          const arg = field.args.find((a) => a.name === argument.name);
+          if (arg && argument.description !== null) arg.description = argument.description;
+        }
+      }
+    } else if (definition.kind === 'union') {
+      const union = schema.unions.find((u) => u.name === definition.name);
+      if (union && definition.description !== null) union.description = definition.description;
+    } else if (definition.kind === 'scalar') {
+      const specifiedBy = directiveText(definition.directives, 'specifiedBy', 'url') ?? null;
+      if ((definition.description !== null || specifiedBy !== null) && !schema.scalars.some((s) => s.name === definition.name))
+        schema.scalars.push({ name: definition.name, description: definition.description, specifiedBy });
+    }
+    // (The model has no interfaces, enums or input objects.)
+  }
 }
 
 // ── pql to GraphQL ──────────────────────────────────────────────────────────

@@ -173,6 +173,12 @@ export {
   type GraphqlArgument,
   type GraphqlDirective,
   type GraphqlValue,
+  parseGraphqlSchema,
+  type GraphqlSchemaDocument,
+  type GraphqlTypeDefinition,
+  type GraphqlTypeKind,
+  type GraphqlFieldDefinition,
+  type GraphqlInputValueDefinition,
 } from './graphql-parser.js';
 
 export {
@@ -198,6 +204,7 @@ export {
   PqlAnswerError,
   PqlRequestError,
   type PqlSchemaValue,
+  type PqlScalarDoc,
   type PqlObjectType,
   type PqlUnionType,
   type PqlField,
@@ -219,7 +226,7 @@ export {
 export { isIntrospection, introspect } from './pql-introspection.js';
 
 // A schema as SDL, and a compiled query back as GraphQL text.
-export { toSdl, toGraphql, PqlTextError } from './pql-text.js';
+export { toSdl, toGraphql, describeSchema, undescribeSchema, PqlTextError } from './pql-text.js';
 
 // A query prepared ahead of time. The build-time half (it compiles): a schema
 // and a text to a JSON artifact, and TypeScript types for it.
@@ -234,6 +241,7 @@ export {
   PQL_ARTIFACT_FORMAT,
   PQL_ARTIFACT_VERSION,
   type PqlArtifact,
+  type PqlArtifactDescription,
   type PqlArtifactParameter,
   type PqlPreparedOptions,
   type PqlResponse,

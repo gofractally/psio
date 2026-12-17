@@ -172,6 +172,7 @@ interface TypeNode {
 }
 interface InputValueNode {
   name: string;
+  description: string | null;
   type: TypeNode;
 }
 interface DirectiveNode {
@@ -327,14 +328,24 @@ function resolve(schema: PqlSchema, object: number, name: string, node: unknown,
           if (!bare) return null;
           return n.kind === 'SCALAR' ? n.name : n.kind === 'OBJECT' ? objectName(schema, n.index) : unionName(schema, n.index);
         case 'description':
+          // What `describeSchema` gave the schema; a schema just loaded says nothing.
+          if (!bare) return null;
+          if (n.kind === 'SCALAR') return schema.scalars.find((said) => said.name === n.name)?.description ?? null;
+          return (n.kind === 'OBJECT' ? schema.objects[n.index] : schema.unions[n.index])?.description ?? null;
         case 'specifiedByURL':
+          return bare && n.kind === 'SCALAR' ? (schema.scalars.find((said) => said.name === n.name)?.specifiedBy ?? null) : null;
         case 'enumValues':
         case 'inputFields':
           return null;
         case 'fields': {
-          // The fields of an object, in slot order; hidden slots are not fields.
+          // The fields of an object, in slot order; hidden slots are not
+          // fields. A deprecated one is among them only when
+          // `includeDeprecated` is true.
           const described = bare && n.kind === 'OBJECT' ? schema.objects[n.index] : undefined;
-          return described ? described.slots.filter((f): f is PqlField => f !== null).map(composite) : null;
+          const all = args.get('includeDeprecated') === true;
+          return described
+            ? described.slots.filter((f): f is PqlField => f !== null && (all || typeof f.deprecation !== 'string')).map(composite)
+            : null;
         }
         case 'interfaces':
           // An object implements no interfaces (the model has none): an empty list.
@@ -355,14 +366,16 @@ function resolve(schema: PqlSchema, object: number, name: string, node: unknown,
         case 'name':
           return field.name;
         case 'description':
+          return field.description ?? null;
         case 'deprecationReason':
-          return null;
+          return field.deprecation ?? null;
         case 'args':
-          return field.args.map((arg) => composite({ name: arg.name, type: typeOfArg(arg) } satisfies InputValueNode));
+          return field.args.map((arg) =>
+            composite({ name: arg.name, description: arg.description ?? null, type: typeOfArg(arg) } satisfies InputValueNode));
         case 'type':
           return composite(typeOfField(field.ty));
         case 'isDeprecated':
-          return false;
+          return typeof field.deprecation === 'string';
       }
       break;
     }
@@ -376,6 +389,7 @@ function resolve(schema: PqlSchema, object: number, name: string, node: unknown,
         case 'isDeprecated':
           return false;
         case 'description':
+          return input.description;
         case 'defaultValue':
         case 'deprecationReason':
           return null;
@@ -396,7 +410,7 @@ function resolve(schema: PqlSchema, object: number, name: string, node: unknown,
         case 'args':
           // `@skip` and `@include` each take `if: Boolean!`.
           return [composite({
-            name: 'if', type: { wrappers: ['NON_NULL'], named: { kind: 'SCALAR', name: 'Boolean' } },
+            name: 'if', description: null, type: { wrappers: ['NON_NULL'], named: { kind: 'SCALAR', name: 'Boolean' } },
           } satisfies InputValueNode)];
       }
       break;
@@ -472,11 +486,12 @@ function run(schema: PqlSchema, query: PqlQuery): string {
           else if (src === 2) args.set(name, null);
           else {
             const offset = heapAt + unit(at++);
-            // Only `name: String` is read: a byte count, then the text.
+            // `name: String` is read: a byte count, then the text. And
+            // `includeDeprecated: Boolean`: one byte.
             if (name === 'name') {
               const n = pql[offset] | (pql[offset + 1] << 8);
               args.set(name, decoder.decode(pql.subarray(offset + 2, offset + 2 + n)));
-            }
+            } else if (name === 'includeDeprecated') args.set(name, pql[offset] === 1);
           }
           if (arg & 0x8000) break;
         }

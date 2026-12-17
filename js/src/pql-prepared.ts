@@ -42,6 +42,24 @@ export interface PqlArtifactParameter extends PqlParameterInfo {
   type: string;
   /** The wire type of its value: a Schema IR `AnyType` as I-JSON, over `PqlArtifact.schema`. */
   wire: unknown;
+  /**
+   * What the schema says the argument it is given to is, when the schema
+   * the query was prepared against had descriptions (`describeSchema`).
+   * For the comments of the generated types; nothing reads it at run time.
+   */
+  description?: string;
+}
+
+/**
+ * What the schema says about one field a query selects, and about the
+ * fields selected under it by response key. For the comments of the
+ * generated types (`artifactTypes`); nothing reads it at run time.
+ */
+export interface PqlArtifactDescription {
+  description?: string;
+  /** Why the field should no longer be used, when it is deprecated. */
+  deprecated?: string;
+  fields?: { [key: string]: PqlArtifactDescription };
 }
 
 /**
@@ -73,6 +91,13 @@ export interface PqlArtifact {
   schema: unknown;
   /** `pqlSchemaHash` of the published schema the query was prepared against. */
   schemaHash: number;
+  /**
+   * What the schema says about the fields at the root of the query, by
+   * response key. There only when the schema the query was prepared against
+   * had descriptions and one of them is of a field the query selects: an
+   * artifact prepared against a schema that says nothing is what it was.
+   */
+  descriptions?: { [key: string]: PqlArtifactDescription };
 }
 
 /** An artifact that is not one. */
