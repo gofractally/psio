@@ -37,7 +37,7 @@ def base32_text(number: int) -> str:
 class Names(unittest.TestCase):
     def test_every_row(self) -> None:
         fx = fixture("name-vectors.json")
-        self.assertEqual(fx["version"], 2)
+        self.assertEqual(fx["version"], 3)
         hashed = compressed = named = 0
         for text, method_number, method_text, name_number, name_text in fx["names"]:
             n = psio.method_to_number(text)
@@ -66,8 +66,44 @@ class Names(unittest.TestCase):
             self.assertEqual(psio.number_to_name(int(number)), name_text, number)
         print(f"name-vectors.json: names={len(fx['names'])} numbers={len(fx['numbers'])} "
               f"(method numbers: compressed={compressed} hash={hashed}; identifier names with a number={named})")
-        self.assertEqual((len(fx["names"]), len(fx["numbers"])), (1570, 685))
+        self.assertEqual((len(fx["names"]), len(fx["numbers"])), (1577, 685))
         self.assertGreater(min(hashed, compressed, named), 100)
+
+    def test_xxh64(self) -> None:
+        # XXH64 with seed 0, from the reference ``xxhsum -H1`` (xxHash 0.8.4): the hash of a method
+        # name that does not compress. Below 32 bytes, and the striped path from 32 bytes.
+        from psio._names import _xxh64
+        for text, value in (
+            ("", 0xEF46DB3751D8E999),
+            ("a", 0xD24EC4F1A98C6E5B),
+            ("abc", 0x44BC2CF5AD770999),
+            ("Nobody inspects the spammish repetition", 0xFBCEA83C8A378BF1),
+            ("0ff1ciai", 0xC9FD27333AB124EC),
+            ("abcdefghijklmnopqrstuvwx", 0x0BEC95E34669983B),
+            ("abcdefghijk", 0x814E257441CF78E0),
+            ("0123456789abcdefghijklmn", 0xC511307085F8FABD),
+        ):
+            self.assertEqual(_xxh64(text.encode()), value, text)
+        for size, value in (
+            (4, 0xDE0327B0D25D92CC),
+            (7, 0x1860940E2902822D),
+            (8, 0x3AD351775B4634B7),
+            (9, 0x27F1A34FDBB95E13),
+            (16, 0x71CE8137CA2DD53D),
+            (31, 0xF7D421C242541AC9),
+            (32, 0x4DA6CBE536CF55C7),
+            (33, 0x9AC581034B031F72),
+            (63, 0xA12B47D9D143A6BC),
+            (64, 0x14696B774542D718),
+            (65, 0xD7CEBCC4DA5D749E),
+            (255, 0xB3A5B705E25E98A2),
+            (256, 0x02A3D5C84778F9D1),
+        ):
+            self.assertEqual(_xxh64((b"abcdefghijklmnopqrstuvwxyz" * 10)[:size]), value, size)
+        hashed = psio.method_to_number("someVeryLongMethodNameThatHashes")
+        self.assertEqual(hashed, _xxh64(b"someverylongmethodnamethathashes") | 1 << 63)
+        self.assertEqual(hashed, 0xAA2477DF01860B76)
+        self.assertEqual(psio.method_to_number("x" * 256), 0x826C8B9BC5AF4750)
 
     def test_the_rules(self) -> None:
         # (cpp/tests/consistency_tests.cpp "method_to_number", "name_to_number")
@@ -75,13 +111,13 @@ class Names(unittest.TestCase):
         self.assertEqual(psio.number_to_method(psio.method_to_number("Close_P2P")), "close_p2p")
         n = psio.method_to_number("someVeryLongMethodNameThatHashes")
         self.assertTrue(psio.is_hash_name(n))
-        self.assertEqual(psio.number_to_method(n), "#ndisaksuyntjs")
-        self.assertEqual(psio.method_to_number("#ndisaksuyntjs"), n)
-        self.assertEqual(psio.method_to_number("#d1a24054a986cd32"), 0)        # the hex form of version 1
+        self.assertEqual(psio.number_to_method(n), "#kujdx34aymc3w")
+        self.assertEqual(psio.method_to_number("#kujdx34aymc3w"), n)
+        self.assertEqual(psio.method_to_number("#aa2477df01860b76"), 0)        # sixteen hex digits are not read
         self.assertEqual(psio.method_to_number("someverylongmethodnamethathashes"), n)
         self.assertTrue(psio.is_hash_name(psio.method_to_number("a" * 256)))
         self.assertEqual(psio.method_to_number("a" * 257), 0)
-        self.assertEqual(psio.method_to_number("#NDISAKSUYNTJS"), 0)
+        self.assertEqual(psio.method_to_number("#KUJDX34AYMC3W"), 0)
         short = psio.method_to_number("transfer")
         self.assertFalse(psio.is_hash_name(short))
         self.assertEqual(psio.number_to_method(short), "transfer")
@@ -116,8 +152,8 @@ class Names(unittest.TestCase):
         self.assertEqual(psio.method_to_number("#hpyaaaaaaaaaa"), 0)
         self.assertEqual(psio.method_to_number("#eqhwqehm2aaaa"), 0)  # getsymboltype
         self.assertEqual(psio.number_to_method(transfer), "transfer")
-        self.assertEqual([base32_text(n) for n in (1, top, 0xD1A24054A986CD32)],
-                         ["#aaaaaaaaaaaab", "#p777777777777", "#ndisaksuyntjs"])
+        self.assertEqual([base32_text(n) for n in (1, top, 0xAA2477DF01860B76)],
+                         ["#aaaaaaaaaaaab", "#p777777777777", "#kujdx34aymc3w"])
         # Refused: zero, upper case, a first digit past "p" (more than 64 bits), a character outside
         # a-z and 2-7, twelve or fourteen digits, and the sixteen hex digits of version 1.
         for refused in ("#aaaaaaaaaaaaa", "#H777777777777", "#aaaaaaaaaaaaB", "#q777777777777", "#7aaaaaaaaaaaa",

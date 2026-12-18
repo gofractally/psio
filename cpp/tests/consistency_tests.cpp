@@ -31,6 +31,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
@@ -195,6 +196,60 @@ TEST_CASE("name_to_number: a number is given only to a name it decodes to", "[co
    CHECK(accepted > 1000);
 }
 
+// XXH64 with seed 0, from the reference `xxhsum -H1` (xxHash 0.8.4): the hash
+// of a method name that does not compress. Below 32 bytes, and the striped
+// path from 32 bytes.
+TEST_CASE("xxh64: the reference values", "[consistency][name]")
+{
+   using psio::detail::xxh64;
+   static_assert(xxh64("") == 0xef46db3751d8e999ull);
+   static_assert(xxh64("a") == 0xd24ec4f1a98c6e5bull);
+   static_assert(xxh64("abc") == 0x44bc2cf5ad770999ull);
+   static_assert(xxh64("Nobody inspects the spammish repetition") == 0xfbcea83c8a378bf1ull);
+   static_assert(xxh64("0ff1ciai") == 0xc9fd27333ab124ecull);
+   static_assert(xxh64("abcdefghijklmnopqrstuvwx") == 0x0bec95e34669983bull);
+   static_assert(xxh64("abcdefghijk") == 0x814e257441cf78e0ull);
+   static_assert(xxh64("0123456789abcdefghijklmn") == 0xc511307085f8fabdull);
+   constexpr std::string_view alphabet =
+       "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+       "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+       "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+   static_assert(xxh64(alphabet.substr(0, 4)) == 0xde0327b0d25d92ccull);
+   static_assert(xxh64(alphabet.substr(0, 7)) == 0x1860940e2902822dull);
+   static_assert(xxh64(alphabet.substr(0, 8)) == 0x3ad351775b4634b7ull);
+   static_assert(xxh64(alphabet.substr(0, 9)) == 0x27f1a34fdbb95e13ull);
+   static_assert(xxh64(alphabet.substr(0, 16)) == 0x71ce8137ca2dd53dull);
+   static_assert(xxh64(alphabet.substr(0, 31)) == 0xf7d421c242541ac9ull);
+   static_assert(xxh64(alphabet.substr(0, 32)) == 0x4da6cbe536cf55c7ull);
+   static_assert(xxh64(alphabet.substr(0, 33)) == 0x9ac581034b031f72ull);
+   static_assert(xxh64(alphabet.substr(0, 63)) == 0xa12b47d9d143a6bcull);
+   static_assert(xxh64(alphabet.substr(0, 64)) == 0x14696b774542d718ull);
+   static_assert(xxh64(alphabet.substr(0, 65)) == 0xd7cebcc4da5d749eull);
+   static_assert(xxh64(alphabet.substr(0, 255)) == 0xb3a5b705e25e98a2ull);
+   static_assert(xxh64(alphabet.substr(0, 256)) == 0x02a3d5c84778f9d1ull);
+   constexpr auto hashed = psio::detail::method_to_number("someVeryLongMethodNameThatHashes");
+   static_assert(hashed == (xxh64("someverylongmethodnamethathashes") | (std::uint64_t{1} << 63)));
+   CHECK(psio::detail::method_to_number(std::string(256, 'x')) == 0x826c8b9bc5af4750ull);
+   // The same values when the hash runs at run time.
+   const std::string text{alphabet};
+   for (auto [size, value] : {std::pair<std::size_t, std::uint64_t>{0, 0xef46db3751d8e999ull},
+        {1, 0xd24ec4f1a98c6e5bull},
+        {4, 0xde0327b0d25d92ccull},
+        {7, 0x1860940e2902822dull},
+        {8, 0x3ad351775b4634b7ull},
+        {9, 0x27f1a34fdbb95e13ull},
+        {16, 0x71ce8137ca2dd53dull},
+        {31, 0xf7d421c242541ac9ull},
+        {32, 0x4da6cbe536cf55c7ull},
+        {33, 0x9ac581034b031f72ull},
+        {63, 0xa12b47d9d143a6bcull},
+        {64, 0x14696b774542d718ull},
+        {65, 0xd7cebcc4da5d749eull},
+        {255, 0xb3a5b705e25e98a2ull},
+        {256, 0x02a3d5c84778f9d1ull},        })
+      CHECK(xxh64(std::string_view{text}.substr(0, size)) == value);
+}
+
 TEST_CASE("method_to_number: compressed only when the number decodes to the name",
           "[consistency][name]")
 {
@@ -208,13 +263,13 @@ TEST_CASE("method_to_number: compressed only when the number decodes to the name
    CHECK(number_to_method(method_to_number("getSymbolType")) == "getsymboltype");
    CHECK(number_to_method(method_to_number("closeP2P")) == "closep2p");
    constexpr auto fallback = method_to_number("someVeryLongMethodNameThatHashes");
-   static_assert(is_hash_name(fallback) && fallback == 0xd1a24054a986cd32ull);
+   static_assert(is_hash_name(fallback) && fallback == 0xaa2477df01860b76ull);
    static_assert(method_to_number("someverylongmethodnamethathashes") == fallback);
-   CHECK(number_to_method(fallback) == "#ndisaksuyntjs");
-   static_assert(method_to_number("#ndisaksuyntjs") == fallback);
+   CHECK(number_to_method(fallback) == "#kujdx34aymc3w");
+   static_assert(method_to_number("#kujdx34aymc3w") == fallback);
    static_assert(method_to_number("#") == 0 && method_to_number("#abc") == 0 &&
-                 method_to_number("#NDISAKSUYNTJS") == 0 &&
-                 method_to_number("#d1a24054a986cd32") == 0);
+                 method_to_number("#KUJDX34AYMC3W") == 0 &&
+                 method_to_number("#aa2477df01860b76") == 0);
    static_assert(method_to_number("") == 0 && method_to_number("a-b") == 0);
    CHECK(is_hash_name(method_to_number(std::string(256, 'z'))));
    CHECK(method_to_number(std::string(257, 'z')) == 0);

@@ -8,12 +8,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { isCompressedName, isHashName, methodToNumber, nameToNumber, numberToMethod, numberToName } from '../index.js';
+import { xxh64 } from '../compress-name.js';
 
 const fixture: { version: number; generator: string; names: [string, string, string, string, string][]; numbers: [string, string, string][] } =
   JSON.parse(readFileSync(new URL('../../../conformance/name-vectors.json', import.meta.url), 'utf8'));
 
 test('name-vectors.json: every name row, the method coder and the name coder', () => {
-  assert.equal(fixture.version, 2);
+  assert.equal(fixture.version, 3);
   const count = { names: 0, methodCompressed: 0, methodHashed: 0, methodNone: 0, nameNumbered: 0, nameNone: 0 };
   for (const [text, methodNumber, methodText, nameNumber, nameText] of fixture.names) {
     const label = JSON.stringify(text);
@@ -41,9 +42,9 @@ test('name-vectors.json: every name row, the method coder and the name coder', (
   }
   console.log('name-vectors.json names:', JSON.stringify(count));
   // The file as checked in.
-  assert.equal(count.names, 1570);
-  assert.equal(count.methodCompressed + count.methodHashed + count.methodNone, 1570);
-  assert.equal(count.nameNumbered + count.nameNone, 1570);
+  assert.equal(count.names, 1577);
+  assert.equal(count.methodCompressed + count.methodHashed + count.methodNone, 1577);
+  assert.equal(count.nameNumbered + count.nameNone, 1577);
   assert.ok(count.methodCompressed > 0 && count.methodHashed > 0 && count.methodNone > 0 && count.nameNumbered > 0 && count.nameNone > 0);
 });
 
@@ -82,11 +83,11 @@ test('names: the rules the fixture pins (cpp/tests/consistency_tests.cpp)', () =
   assert.equal(numberToMethod(padded), '#eqhwqehm2aaab');
   // Both arithmetic and hash paths use the complete lowercase spelling.
   const text = '7Xy2_Qq9abcDef00'.repeat(16);
-  const id = 0xae70f2b8c0859888n;
+  const id = 0xfa3b7ed31acd6c71n;
   assert.equal(text.length, 256);
   assert.equal(methodToNumber(text), id);
   assert.equal(methodToNumber(text.toLowerCase()), id);
-  assert.equal(numberToMethod(id), '#k44hsxdailgei');
+  assert.equal(numberToMethod(id), '#puo362mnm23dr');
   assert.ok(isHashName(id));
   assert.equal(methodToNumber(text + 'a'), 0n);
   assert.equal(methodToNumber(text.slice(1) + '!'), 0n);
@@ -94,10 +95,10 @@ test('names: the rules the fixture pins (cpp/tests/consistency_tests.cpp)', () =
     assert.equal(methodToNumber(numberToMethod(number)), number);
   for (const invalid of [
     '#', '#abc', '#aaaaaaaaaaaaa', '#aaaaaaaaaaab', '#aaaaaaaaaaaaab', '#Aaaaaaaaaaaab',
-    '#aaaaaaaaaaaaB', '#K44HSXDAILGEI', '#k44hsxdailgei\n', '#qaaaaaaaaaaaa', '#7aaaaaaaaaaaa',
+    '#aaaaaaaaaaaaB', '#PUO362MNM23DR', '#puo362mnm23dr\n', '#qaaaaaaaaaaaa', '#7aaaaaaaaaaaa',
     '#aaaaaaaaaaaa1', '#aaaaaaaaaaaa0', '#aaaaaaaaaaaa8', '#aaaaaaaaaaaa_', '#aaaaaaaaaaaa\u00e9',
     // The sixteen hex digits of the first version.
-    '#ae70f2b8c0859888', '#0000000000000001', '#ffffffffffffffff', 'a b', 'a-b', 'é', 'K', 'a.b', '\u0000', 'a\n',
+    '#fa3b7ed31acd6c71', '#0000000000000001', '#ffffffffffffffff', 'a b', 'a-b', 'é', 'K', 'a.b', '\u0000', 'a\n',
   ]) assert.equal(methodToNumber(invalid), 0n, JSON.stringify(invalid));
 
   // The name coder: a bijection between names and their numbers.
@@ -133,7 +134,7 @@ test('every method number has one text that reads back', () => {
     for (let shift = 60n; shift >= 0n; shift -= 5n) text += 'abcdefghijklmnopqrstuvwxyz234567'[Number((n >> shift) & 31n)];
     return '#' + text;
   };
-  assert.equal(base32(0xd1a24054a986cd32n), '#ndisaksuyntjs');
+  assert.equal(base32(0xaa2477df01860b76n), '#kujdx34aymc3w');
   assert.equal(base32(max), '#p777777777777');
   assert.equal(base32(1n), '#aaaaaaaaaaaab');
   // Accepted: numbers that are no name's, with bit 63 clear or set.
@@ -178,4 +179,42 @@ test('every method number has one text that reads back', () => {
     check(state >> BigInt(i % 64));
     check(state & (max >> 1n));
   }
+});
+
+// XXH64 with seed 0, from the reference `xxhsum -H1` (xxHash 0.8.4): the hash
+// of a method name that does not compress. Below 32 bytes, and the striped
+// path from 32 bytes.
+test('xxh64 matches the reference', () => {
+  const texts: [string, bigint][] = [
+    ['', 0xef46db3751d8e999n],
+    ['a', 0xd24ec4f1a98c6e5bn],
+    ['abc', 0x44bc2cf5ad770999n],
+    ['Nobody inspects the spammish repetition', 0xfbcea83c8a378bf1n],
+    ['0ff1ciai', 0xc9fd27333ab124ecn],
+    ['abcdefghijklmnopqrstuvwx', 0x0bec95e34669983bn],
+    ['abcdefghijk', 0x814e257441cf78e0n],
+    ['0123456789abcdefghijklmn', 0xc511307085f8fabdn],
+  ];
+  for (const [text, value] of texts) assert.equal(xxh64(text), value, text);
+  const sizes: [number, bigint][] = [
+    [4, 0xde0327b0d25d92ccn],
+    [7, 0x1860940e2902822dn],
+    [8, 0x3ad351775b4634b7n],
+    [9, 0x27f1a34fdbb95e13n],
+    [16, 0x71ce8137ca2dd53dn],
+    [31, 0xf7d421c242541ac9n],
+    [32, 0x4da6cbe536cf55c7n],
+    [33, 0x9ac581034b031f72n],
+    [63, 0xa12b47d9d143a6bcn],
+    [64, 0x14696b774542d718n],
+    [65, 0xd7cebcc4da5d749en],
+    [255, 0xb3a5b705e25e98a2n],
+    [256, 0x02a3d5c84778f9d1n],
+  ];
+  for (const [size, value] of sizes)
+    assert.equal(xxh64('abcdefghijklmnopqrstuvwxyz'.repeat(10).slice(0, size)), value, `${size} bytes`);
+  const hashed = methodToNumber('someVeryLongMethodNameThatHashes');
+  assert.equal(hashed, xxh64('someverylongmethodnamethathashes') | (1n << 63n));
+  assert.equal(hashed, 0xaa2477df01860b76n);
+  assert.equal(methodToNumber('x'.repeat(256)), 0x826c8b9bc5af4750n);
 });

@@ -1484,7 +1484,7 @@ pjsonDecode(bytes);      // PjsonObject { entries: [['id', 42n], ['name', 'Alice
   `psio::detail::method_to_number` / `number_to_method`) accept 1 through
   256 ASCII letters, digits and underscores. They preserve digits and
   underscores and fold letters to lowercase. When the complete code exceeds
-  63 bits, the ID uses SeaHash of the lowercase spelling with bit 63 set.
+  63 bits, the ID uses XXH64 (seed 0) of the lowercase spelling with bit 63 set.
   `isHashName` and `isCompressedName` test only that bit. Empty or invalid
   text gives `0n`.
   `numberToMethod` gives every number one text that reads back as the
@@ -1504,7 +1504,7 @@ numberToMethod(methodToNumber('transfer'));      // 'transfer'
 numberToMethod(methodToNumber('List_V2'));       // 'list_v2'
 const longName = '7Xy2_Qq9abcDef00'.repeat(16);
 isHashName(methodToNumber(longName));             // true
-numberToMethod(methodToNumber(longName));         // '#k44hsxdailgei'
+numberToMethod(methodToNumber(longName));         // '#puo362mnm23dr'
 ```
 
 **Hex.** `toHex(bytes)` (lowercase) and `fromHex(text)` (either case).

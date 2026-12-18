@@ -42,30 +42,54 @@ change based on the prior element.
 
 namespace psio::detail
 {
-   inline constexpr std::uint64_t seahash(std::string_view input)
+   // XXH64 with seed 0: the hash behind a method name that does not compress.
+   inline constexpr std::uint64_t xxh64(std::string_view input)
    {
-      auto g = [](std::uint64_t x)
+      constexpr std::uint64_t p1 = 0x9E3779B185EBCA87u;
+      constexpr std::uint64_t p2 = 0xC2B2AE3D27D4EB4Fu;
+      constexpr std::uint64_t p3 = 0x165667B19E3779F9u;
+      constexpr std::uint64_t p4 = 0x85EBCA77C2B2AE63u;
+      constexpr std::uint64_t p5 = 0x27D4EB2F165667C5u;
+      auto rotl = [](std::uint64_t x, unsigned r) { return (x << r) | (x >> (64 - r)); };
+      auto read = [&](std::size_t at, std::size_t bytes)
       {
-         std::uint64_t p = 0x6eed0e9da4d94a4fu;
-         x *= p;
-         x = x ^ ((x >> 32) >> (x >> 60));
-         x *= p;
-         return x;
-      };
-      std::uint64_t state[4] = {0x16f11fe89b0d677cu, 0xb480a793d8e6c86cu, 0x6fe2e5aaf078ebc9u,
-                                0x14f994a4c5259381u};
-      for (std::size_t i = 0; i < input.size(); i += 8)
-      {
-         std::uint64_t n     = 0;
-         auto          bytes = std::min(input.size() - i, std::size_t{8});
+         std::uint64_t n = 0;
          for (std::size_t j = 0; j < bytes; ++j)
-         {
-            n += static_cast<std::uint64_t>(static_cast<std::uint8_t>(input[i + j])) << (j * 8);
-         }
-         auto& item = state[(i / 8) % 4];
-         item       = g(item ^ n);
+            n |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(input[at + j])) << (j * 8);
+         return n;
+      };
+      auto round = [&](std::uint64_t acc, std::uint64_t lane)
+      { return rotl(acc + lane * p2, 31) * p1; };
+
+      const std::size_t size = input.size();
+      std::size_t       at   = 0;
+      std::uint64_t     hash = p5;
+      if (size >= 32)
+      {
+         std::uint64_t v[4] = {p1 + p2, p2, 0, std::uint64_t{0} - p1};
+         for (; at + 32 <= size; at += 32)
+            for (std::size_t i = 0; i < 4; ++i)
+               v[i] = round(v[i], read(at + 8 * i, 8));
+         hash = rotl(v[0], 1) + rotl(v[1], 7) + rotl(v[2], 12) + rotl(v[3], 18);
+         for (std::size_t i = 0; i < 4; ++i)
+            hash = (hash ^ round(0, v[i])) * p1 + p4;
       }
-      return g(state[0] ^ state[1] ^ state[2] ^ state[3] ^ input.size());
+      hash += size;
+      for (; at + 8 <= size; at += 8)
+         hash = rotl(hash ^ round(0, read(at, 8)), 27) * p1 + p4;
+      if (at + 4 <= size)
+      {
+         hash = rotl(hash ^ (read(at, 4) * p1), 23) * p2 + p3;
+         at += 4;
+      }
+      for (; at < size; ++at)
+         hash = rotl(hash ^ (read(at, 1) * p5), 11) * p1;
+      hash ^= hash >> 33;
+      hash *= p2;
+      hash ^= hash >> 29;
+      hash *= p3;
+      hash ^= hash >> 32;
+      return hash;
    }
 
    namespace methods
@@ -336,7 +360,7 @@ namespace psio::detail
       std::string_view canonical{buf, input.size()};
       if (auto direct = methods::encode(canonical))
          return direct;
-      return seahash(canonical) | methods::tag;
+      return xxh64(canonical) | methods::tag;
    }
 
    inline std::string number_to_method(std::uint64_t number)

@@ -6,7 +6,7 @@
 //   psio_name_conformance_emit --check <ref.json>  fail unless <ref.json> is
 //                                                  what this build generates
 //
-// { "version": 2,
+// { "version": 3,
 //   "generator": "...",
 //   "names":   [ [text, method_number, method_text, name_number, name_text], ... ],
 //   "numbers": [ [number, method_text, name_text], ... ] }
@@ -99,7 +99,7 @@ namespace
           // no name, with bit 63 or without: 1, 2^63 - 1, 2^56, 196,
           // "transfer" + 1, 2^63, 2^64 - 1, a hash, 0x0123456789abcdef.
           "#aaaaaaaaaaaab", "#h777777777777", "#acaaaaaaaaaaa", "#aaaaaaaaaaage",
-          "#hpyaaaaaaaaab", "#iaaaaaaaaaaaa", "#p777777777777", "#ndisaksuyntjs",
+          "#hpyaaaaaaaaab", "#iaaaaaaaaaaaa", "#p777777777777", "#kujdx34aymc3w",
           "#aci2fm6e2xtpp",
           // Refused: a number that has a name ("transfer", "getsymboltype"),
           // zero, upper case, a first digit past 'p' (more than 64 bits), a
@@ -109,12 +109,14 @@ namespace
           "#aaaaaaaaaaaa1", "#aaaaaaaaaaaa0", "#aaaaaaaaaaaa8", "#aaaaaaaaaaaa_",
           "#aaaaaaaaaaab", "#aaaaaaaaaaaaab",
           // The sixteen hex digits of the first version are refused as well.
-          "#0000000000000001", "#7fffffffffffffff", "#d1a24054a986cd32", "#0000000000000000"};
+          "#0000000000000001", "#7fffffffffffffff", "#aa2477df01860b76", "#0000000000000000"};
       // The longest name has 256 characters; one more is refused.
       names.push_back(std::string(256, 'a'));
       names.push_back(std::string(257, 'a'));
       names.push_back(std::string(256, 'A'));
-      for (auto size : {256, 257})
+      // The hash reads 32-byte stripes, then 8, 4 and 1 bytes: names on both
+      // sides of one and of two stripes.
+      for (auto size : {31, 32, 33, 63, 64, 65, 255, 256, 257})
       {
          std::string s;
          while (s.size() < static_cast<std::size_t>(size))
@@ -135,7 +137,7 @@ namespace
       }
 
       std::ostringstream out;
-      out << "{\n\"version\": 2,\n\"generator\": \"cpp/tests/name_conformance_emit.cpp: C++ "
+      out << "{\n\"version\": 3,\n\"generator\": \"cpp/tests/name_conformance_emit.cpp: C++ "
              "psio::detail::method_to_number / number_to_method (psio/compress_name.hpp) and "
              "psio::name_to_number / number_to_name (psio/name.hpp)\",\n\"names\": [\n";
       std::set<std::string> seen;

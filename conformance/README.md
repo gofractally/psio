@@ -217,7 +217,7 @@ To regenerate it, build the `psio_name_conformance_emit` target and run
 ```
 
 ```
-{ "version": 2, "generator": "...",
+{ "version": 3, "generator": "...",
   "names":   [ [text, method_number, method_text, name_number, name_text], ... ],
   "numbers": [ [number, method_text, name_text], ... ] }
 ```
@@ -235,7 +235,7 @@ row gives both decoders' results on an arbitrary unsigned 64-bit integer.
 - **Methods** use `method_to_number`, `number_to_method` and `is_hash_name`
   in `psio/compress_name.hpp`. The [method format](methods.md) folds ASCII
   case and preserves all digits and underscores. A name that exceeds the
-  63-bit payload uses a tagged SeaHash of its lowercase spelling.
+  63-bit payload uses a tagged XXH64 (seed 0) of its lowercase spelling.
 - **Raw method IDs** have a readable name only if the high bit is clear
   and the decoded name encodes back to the same ID. This check rejects
   truncated and noncanonical codes, including alternate segmentations.

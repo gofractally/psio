@@ -1108,7 +1108,7 @@ static_assert(psio::name_to_number("Alice") == 0);
 // Both paths use the same lowercase spelling.
 static_assert(psio::detail::method_to_number("transfer") == psio::detail::method_to_number("Transfer"));
 static_assert(psio::is_compressed_name(psio::hash_name("transfer")));
-static_assert(psio::hash_name("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == 0xa1373a280ea02e38ull);
+static_assert(psio::hash_name("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == 0xcfe1f278fa89835cull);
 static_assert(psio::detail::is_hash_name(psio::hash_name("abcdefghijklmnopqrstuvwxyz")));
 static_assert(psio::detail::method_to_number("#abc") == 0);   // malformed hash text
 
@@ -2073,8 +2073,8 @@ TEST_CASE("reference: names as numbers", "[doc][ref-names]")
    CHECK(psio::detail::number_to_method(psio::detail::method_to_number("Transfer")) == "transfer");
    CHECK(psio::detail::number_to_method(psio::hash_name("List_V2")) == "list_v2");
    // A tagged ID prints as '#' and thirteen lowercase base32 digits.
-   CHECK(psio::detail::number_to_method(0xa1373a280ea02e38ull) == "#kcnz2fahkalry");
-   CHECK(psio::detail::method_to_number("#kcnz2fahkalry") == 0xa1373a280ea02e38ull);
+   CHECK(psio::detail::number_to_method(0xcfe1f278fa89835cull) == "#m7ypspd5ita24");
+   CHECK(psio::detail::method_to_number("#m7ypspd5ita24") == 0xcfe1f278fa89835cull);
    // So does any other number that is not the code of a name.
    CHECK(psio::detail::number_to_method(1) == "#aaaaaaaaaaaab");
    CHECK(psio::detail::method_to_number("#aaaaaaaaaaaab") == 1);

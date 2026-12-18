@@ -918,7 +918,7 @@ identifier or one without an exact code gives 0.
 
 `psio.method_to_number` accepts 1 through 256 ASCII letters, digits and
 underscores. It lowercases letters and preserves digits and underscores.
-When the complete code exceeds 63 bits, the ID uses SeaHash of the
+When the complete code exceeds 63 bits, the ID uses XXH64 (seed 0) of the
 lowercase spelling with bit 63 set. Empty or invalid text gives 0.
 
 `psio.number_to_method` gives every number one text that reads back as
@@ -935,9 +935,9 @@ assert psio.number_to_method(n) == "transfer" and not psio.is_hash_name(n)
 assert psio.method_to_number("Transfer") == n
 assert psio.number_to_method(psio.method_to_number("List_V2")) == "list_v2"
 h = psio.method_to_number("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-assert h == 0xA1373A280EA02E38 and psio.is_hash_name(h)
-assert psio.number_to_method(h) == "#kcnz2fahkalry"
-assert psio.method_to_number("#kcnz2fahkalry") == h
+assert h == 0xCFE1F278FA89835C and psio.is_hash_name(h)
+assert psio.number_to_method(h) == "#m7ypspd5ita24"
+assert psio.method_to_number("#m7ypspd5ita24") == h
 alice = psio.name_to_number("alice")
 assert alice != 0 and psio.number_to_name(alice) == "alice"
 assert psio.name_to_number("x--b") == 0 and psio.name_to_number("Alice") == 0

@@ -18,8 +18,8 @@ fn fixture() -> serde_json::Value {
 fn every_name_has_the_number_cpp_gives_it() {
     let fixture = fixture();
     let rows = fixture["names"].as_array().unwrap();
-    assert_eq!(fixture["version"], 2);
-    assert_eq!(rows.len(), 1570);
+    assert_eq!(fixture["version"], 3);
+    assert_eq!(rows.len(), 1577);
     let (mut compressed, mut hashed, mut names) = (0, 0, 0);
     for row in rows {
         let text = |i: usize| row[i].as_str().unwrap();
@@ -67,7 +67,7 @@ fn every_number_has_the_text_cpp_gives_it() {
     }
 }
 
-/// The method grammar, hash tag and SeaHash vectors are independent
+/// The method grammar, hash tag and XXH64 vectors are independent
 /// of the learned frequencies. C++ pins the arithmetic IDs in the fixture.
 #[test]
 fn method_spellings_preserve_every_symbol_except_ascii_case() {
@@ -96,11 +96,11 @@ fn method_spellings_preserve_every_symbol_except_ascii_case() {
 fn tagged_methods_are_bounded_and_round_trip() {
     let text = "7Xy2_Qq9abcDef00".repeat(16);
     assert_eq!(text.len(), 256);
-    let id = 0xae70_f2b8_c085_9888;
+    let id = 0xfa3b_7ed3_1acd_6c71;
     assert_eq!(method_to_number(&text), id);
     assert_eq!(method_to_number(&text.to_ascii_lowercase()), id);
     assert!(is_hash_name(id));
-    assert_eq!(number_to_method(id), "#k44hsxdailgei");
+    assert_eq!(number_to_method(id), "#puo362mnm23dr");
     assert_eq!(method_to_number(&format!("{text}a")), 0);
     // Invalid bytes after the arithmetic payload would already be full.
     assert_eq!(method_to_number(&format!("{}!", &text[..255])), 0);
@@ -109,11 +109,11 @@ fn tagged_methods_are_bounded_and_round_trip() {
     }
     for invalid in [
         "#", "#short", "#aaaaaaaaaaaaa", "#aaaaaaaaaaab", "#aaaaaaaaaaaaab",
-        "#Aaaaaaaaaaaab", "#aaaaaaaaaaaaB", "#K44HSXDAILGEI", "#k44hsxdailgei\n",
+        "#Aaaaaaaaaaaab", "#aaaaaaaaaaaaB", "#PUO362MNM23DR", "#puo362mnm23dr\n",
         "#qaaaaaaaaaaaa", "#7aaaaaaaaaaaa", "#aaaaaaaaaaaa1", "#aaaaaaaaaaaa0",
         "#aaaaaaaaaaaa8", "#aaaaaaaaaaaa_", "#aaaaaaaaaaaa\u{e9}",
         // The sixteen hex digits of the first version.
-        "#ae70f2b8c0859888", "#0000000000000001", "#ffffffffffffffff",
+        "#fa3b7ed31acd6c71", "#0000000000000001", "#ffffffffffffffff",
     ] {
         assert_eq!(method_to_number(invalid), 0, "{invalid:?}");
     }
@@ -134,7 +134,7 @@ fn every_number_has_one_text_that_reads_back() {
         ("#hpyaaaaaaaaab", 0x77e0_0000_0000_0001),
         ("#iaaaaaaaaaaaa", 1 << 63),
         ("#p777777777777", u64::MAX),
-        ("#ndisaksuyntjs", 0xd1a2_4054_a986_cd32),
+        ("#kujdx34aymc3w", 0xaa24_77df_0186_0b76),
     ] {
         assert_eq!(method_to_number(text), number, "{text}");
         assert_eq!(number_to_method(number), text);

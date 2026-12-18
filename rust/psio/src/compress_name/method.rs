@@ -1,4 +1,4 @@
-//! Method numbers: 63 bits of arithmetic coding, or a tagged SeaHash.
+//! Method numbers: 63 bits of arithmetic coding, or a tagged XXH64.
 //! Independent of the identifier tables in `super::tables`.
 
 use super::method_model::{DICTIONARY, MODEL, OFFSETS};
@@ -341,43 +341,95 @@ const fn decompress(number: u64) -> Readable {
     }
 }
 
-/// C++ `psio::detail::seahash`: the hash behind a method name that does not
-/// compress.
-const fn seahash(input: &[u8]) -> u64 {
-    const fn g(mut x: u64) -> u64 {
-        const P: u64 = 0x6eed_0e9d_a4d9_4a4f;
-        x = x.wrapping_mul(P);
-        x ^= (x >> 32) >> (x >> 60);
-        x.wrapping_mul(P)
-    }
-    let mut state: [u64; 4] = [
-        0x16f1_1fe8_9b0d_677c,
-        0xb480_a793_d8e6_c86c,
-        0x6fe2_e5aa_f078_ebc9,
-        0x14f9_94a4_c525_9381,
-    ];
+const PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87;
+const PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const PRIME64_3: u64 = 0x1656_67B1_9E37_79F9;
+const PRIME64_4: u64 = 0x85EB_CA77_C2B2_AE63;
+const PRIME64_5: u64 = 0x27D4_EB2F_1656_67C5;
+
+const fn xxh64_round(acc: u64, lane: u64) -> u64 {
+    acc.wrapping_add(lane.wrapping_mul(PRIME64_2))
+        .rotate_left(31)
+        .wrapping_mul(PRIME64_1)
+}
+
+const fn read_le(input: &[u8], at: usize, bytes: usize) -> u64 {
+    let mut value = 0u64;
     let mut i = 0;
-    while i < input.len() {
-        let mut n: u64 = 0;
-        let bytes = if input.len() - i < 8 {
-            input.len() - i
-        } else {
-            8
-        };
-        let mut j = 0;
-        while j < bytes {
-            n = n.wrapping_add((input[i + j] as u64) << (j * 8));
-            j += 1;
-        }
-        let slot = (i / 8) % 4;
-        state[slot] = g(state[slot] ^ n);
-        i += 8;
+    while i < bytes {
+        value |= (input[at + i] as u64) << (8 * i);
+        i += 1;
     }
-    g(state[0] ^ state[1] ^ state[2] ^ state[3] ^ input.len() as u64)
+    value
+}
+
+/// XXH64 with seed 0 (C++ `psio::detail::xxh64`): the hash behind a method
+/// name that does not compress.
+const fn xxh64(input: &[u8]) -> u64 {
+    let len = input.len();
+    let mut at = 0;
+    let mut hash = if len >= 32 {
+        let mut v = [
+            PRIME64_1.wrapping_add(PRIME64_2),
+            PRIME64_2,
+            0,
+            0u64.wrapping_sub(PRIME64_1),
+        ];
+        while at + 32 <= len {
+            let mut i = 0;
+            while i < 4 {
+                v[i] = xxh64_round(v[i], read_le(input, at + 8 * i, 8));
+                i += 1;
+            }
+            at += 32;
+        }
+        let mut hash = v[0]
+            .rotate_left(1)
+            .wrapping_add(v[1].rotate_left(7))
+            .wrapping_add(v[2].rotate_left(12))
+            .wrapping_add(v[3].rotate_left(18));
+        let mut i = 0;
+        while i < 4 {
+            hash = (hash ^ xxh64_round(0, v[i]))
+                .wrapping_mul(PRIME64_1)
+                .wrapping_add(PRIME64_4);
+            i += 1;
+        }
+        hash
+    } else {
+        PRIME64_5
+    };
+    hash = hash.wrapping_add(len as u64);
+    while at + 8 <= len {
+        hash ^= xxh64_round(0, read_le(input, at, 8));
+        hash = hash
+            .rotate_left(27)
+            .wrapping_mul(PRIME64_1)
+            .wrapping_add(PRIME64_4);
+        at += 8;
+    }
+    if at + 4 <= len {
+        hash ^= read_le(input, at, 4).wrapping_mul(PRIME64_1);
+        hash = hash
+            .rotate_left(23)
+            .wrapping_mul(PRIME64_2)
+            .wrapping_add(PRIME64_3);
+        at += 4;
+    }
+    while at < len {
+        hash ^= (input[at] as u64).wrapping_mul(PRIME64_5);
+        hash = hash.rotate_left(11).wrapping_mul(PRIME64_1);
+        at += 1;
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(PRIME64_2);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(PRIME64_3);
+    hash ^ (hash >> 32)
 }
 
 /// Encode 1 to 256 ASCII letters, digits and underscores. ASCII case is
-/// ignored even on the SeaHash fallback. Invalid text and empty text give 0.
+/// ignored even on the XXH64 fallback. Invalid text and empty text give 0.
 ///
 /// A number that is not the code of a name is written as `#` and thirteen
 /// lowercase base32 digits (`a`-`z`, `2`-`7`), most significant first: the
@@ -431,11 +483,11 @@ pub const fn method_to_number(name: &str) -> u64 {
     if number != 0 {
         number
     } else {
-        seahash(canonical) | HASH_BIT
+        xxh64(canonical) | HASH_BIT
     }
 }
 
-/// Whether a method ID carries a SeaHash payload (bit 63).
+/// Whether a method ID carries an XXH64 payload (bit 63).
 pub const fn is_hash_name(number: u64) -> bool {
     number & HASH_BIT != 0
 }
@@ -460,5 +512,59 @@ pub fn number_to_method(number: u64) -> String {
         text
     } else {
         name.bytes[..name.len].iter().map(|&b| b as char).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first `len` bytes of the lowercase alphabet, repeated.
+    fn alphabet(len: usize) -> Vec<u8> {
+        (0..len).map(|i| b'a' + (i % 26) as u8).collect()
+    }
+
+    /// XXH64 with seed 0, from the reference `xxhsum -H1` (xxHash 0.8.4).
+    #[test]
+    fn xxh64_matches_the_reference() {
+        for (text, hash) in [
+            ("", 0xef46_db37_51d8_e999u64),
+            ("a", 0xd24e_c4f1_a98c_6e5b),
+            ("abc", 0x44bc_2cf5_ad77_0999),
+            ("Nobody inspects the spammish repetition", 0xfbce_a83c_8a37_8bf1),
+            ("0ff1ciai", 0xc9fd_2733_3ab1_24ec),
+            ("abcdefghijklmnopqrstuvwx", 0x0bec_95e3_4669_983b),
+            ("abcdefghijk", 0x814e_2574_41cf_78e0),
+            ("0123456789abcdefghijklmn", 0xc511_3070_85f8_fabd),
+        ] {
+            assert_eq!(xxh64(text.as_bytes()), hash, "{text:?}");
+        }
+        for (len, hash) in [
+            (4, 0xde03_27b0_d25d_92ccu64),
+            (7, 0x1860_940e_2902_822d),
+            (8, 0x3ad3_5177_5b46_34b7),
+            (9, 0x27f1_a34f_dbb9_5e13),
+            (16, 0x71ce_8137_ca2d_d53d),
+            (31, 0xf7d4_21c2_4254_1ac9),
+            (32, 0x4da6_cbe5_36cf_55c7),
+            (33, 0x9ac5_8103_4b03_1f72),
+            (63, 0xa12b_47d9_d143_a6bc),
+            (64, 0x1469_6b77_4542_d718),
+            (65, 0xd7ce_bcc4_da5d_749e),
+            (255, 0xb3a5_b705_e25e_98a2),
+            (256, 0x02a3_d5c8_4778_f9d1),
+        ] {
+            assert_eq!(xxh64(&alphabet(len)), hash, "{len} bytes");
+        }
+    }
+
+    /// A name that does not compress is hashed while compiling.
+    #[test]
+    fn a_hashed_method_number_is_a_constant() {
+        const HASHED: u64 = method_to_number("someVeryLongMethodNameThatHashes");
+        const _: () = assert!(HASHED == 0xaa24_77df_0186_0b76 && is_hash_name(HASHED));
+        const LONG: u64 = xxh64(&[b'x'; 256]);
+        const _: () = assert!(LONG == 0x026c_8b9b_c5af_4750);
+        assert_eq!(HASHED, xxh64(b"someverylongmethodnamethathashes") | HASH_BIT);
     }
 }

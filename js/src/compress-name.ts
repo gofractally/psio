@@ -8,7 +8,7 @@
 // - `methodToNumber` / `numberToMethod` (C++ `psio::detail::method_to_number`
 //   / `number_to_method`, psio/compress_name.hpp): method names. Digits
 //   and underscores stay distinct. A name too long for a complete code
-//   takes a tagged SeaHash of its lowercase spelling.
+//   takes a tagged XXH64 of its lowercase spelling.
 //
 // The tests check every row of conformance/name-vectors.json.
 //
@@ -222,23 +222,45 @@ function asU64(number: bigint): bigint {
   return number;
 }
 
-// SeaHash of the name's bytes (every character is ASCII here).
-function seahash(input: string): bigint {
-  const p = 0x6eed0e9da4d94a4fn;
-  const g = (x: bigint): bigint => {
-    x = BigInt.asUintN(64, x * p);
-    x = x ^ ((x >> 32n) >> (x >> 60n));
-    return BigInt.asUintN(64, x * p);
-  };
-  const state = [0x16f11fe89b0d677cn, 0xb480a793d8e6c86cn, 0x6fe2e5aaf078ebc9n, 0x14f994a4c5259381n];
-  for (let i = 0; i < input.length; i += 8) {
+// XXH64 with seed 0 of the text's bytes (every character is ASCII here).
+// Exported for the tests; the package entry does not re-export it.
+export function xxh64(input: string): bigint {
+  const p1 = 0x9e3779b185ebca87n;
+  const p2 = 0xc2b2ae3d27d4eb4fn;
+  const p3 = 0x165667b19e3779f9n;
+  const p4 = 0x85ebca77c2b2ae63n;
+  const p5 = 0x27d4eb2f165667c5n;
+  const u64 = (x: bigint): bigint => BigInt.asUintN(64, x);
+  const rotl = (x: bigint, r: bigint): bigint => u64((x << r) | (x >> (64n - r)));
+  const read = (at: number, bytes: number): bigint => {
     let n = 0n;
-    const bytes = Math.min(input.length - i, 8);
-    for (let j = 0; j < bytes; ++j) n += BigInt(input.charCodeAt(i + j)) << BigInt(j * 8);
-    const index = (i >> 3) & 3;
-    state[index] = g(state[index] ^ n);
+    for (let j = 0; j < bytes; ++j) n |= BigInt(input.charCodeAt(at + j) & 0xff) << BigInt(j * 8);
+    return n;
+  };
+  const round = (acc: bigint, lane: bigint): bigint => u64(rotl(u64(acc + lane * p2), 31n) * p1);
+
+  const size = input.length;
+  let at = 0;
+  let hash = p5;
+  if (size >= 32) {
+    const v = [u64(p1 + p2), p2, 0n, u64(-p1)];
+    for (; at + 32 <= size; at += 32)
+      for (let i = 0; i < 4; ++i) v[i] = round(v[i], read(at + 8 * i, 8));
+    hash = u64(rotl(v[0], 1n) + rotl(v[1], 7n) + rotl(v[2], 12n) + rotl(v[3], 18n));
+    for (let i = 0; i < 4; ++i) hash = u64((hash ^ round(0n, v[i])) * p1 + p4);
   }
-  return g(state[0] ^ state[1] ^ state[2] ^ state[3] ^ BigInt(input.length));
+  hash = u64(hash + BigInt(size));
+  for (; at + 8 <= size; at += 8) hash = u64(rotl(hash ^ round(0n, read(at, 8)), 27n) * p1 + p4);
+  if (at + 4 <= size) {
+    hash = u64(rotl(hash ^ u64(read(at, 4) * p1), 23n) * p2 + p3);
+    at += 4;
+  }
+  for (; at < size; ++at) hash = u64(rotl(hash ^ u64(read(at, 1) * p5), 11n) * p1);
+  hash ^= hash >> 33n;
+  hash = u64(hash * p2);
+  hash ^= hash >> 29n;
+  hash = u64(hash * p3);
+  return hash ^ (hash >> 32n);
 }
 
 // ── Method names (psio/compress_name.hpp) ───────────────────────────────────
@@ -381,7 +403,7 @@ function decompressMethod(input: bigint): string {
 }
 
 /** Encode 1 to 256 ASCII letters, digits and underscores. ASCII case is
- * ignored, including on the SeaHash fallback. Invalid text and empty text
+ * ignored, including on the XXH64 fallback. Invalid text and empty text
  * give 0n.
  *
  * A number that is not the code of a name is written as `#` and thirteen
@@ -401,7 +423,7 @@ export function methodToNumber(name: string): bigint {
   }
   if (/[^a-zA-Z0-9_]/.test(name)) return 0n;
   const canonical = name.toLowerCase();
-  return compressMethod(canonical) || (seahash(canonical) | HASH_BIT);
+  return compressMethod(canonical) || (xxh64(canonical) | HASH_BIT);
 }
 
 /** The one text of a method number: the empty string for zero, the
@@ -417,7 +439,7 @@ export function numberToMethod(number: bigint): string {
   return '#' + text;
 }
 
-/** Whether the method ID has the SeaHash tag. */
+/** Whether the method ID has the hash tag. */
 export function isHashName(number: bigint): boolean {
   return (number & HASH_BIT) !== 0n;
 }

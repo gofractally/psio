@@ -1714,7 +1714,7 @@ Each has its own spelling rules and encoding.
 - `psio::detail::method_to_number(text)` in `psio/compress_name.hpp`
   accepts 1 through 256 ASCII letters, digits and underscores. It
   lowercases letters and preserves digits and underscores. When a full
-  code exceeds 63 bits, the method ID uses SeaHash of the lowercase
+  code exceeds 63 bits, the method ID uses XXH64 (seed 0) of the lowercase
   spelling with bit 63 set.
 - `number_to_method` gives every number one text that reads back as the
   number. Zero gives the empty string. A number that is the code of a

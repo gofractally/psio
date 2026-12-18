@@ -351,17 +351,47 @@ def is_hash_name(number: int) -> bool:
     return bool(_number(number) & _HASH_BIT)
 
 
-def _seahash(data: bytes) -> int:
-    def g(x: int) -> int:
-        p = 0x6EED0E9DA4D94A4F
-        x = x * p & _U64
-        x ^= (x >> 32) >> (x >> 60)
-        return x * p & _U64
-    state = [0x16F11FE89B0D677C, 0xB480A793D8E6C86C, 0x6FE2E5AAF078EBC9, 0x14F994A4C5259381]
-    for i in range(0, len(data), 8):
-        n = int.from_bytes(data[i:i + 8], "little")
-        state[(i // 8) % 4] = g(state[(i // 8) % 4] ^ n)
-    return g(state[0] ^ state[1] ^ state[2] ^ state[3] ^ len(data))
+def _xxh64(data: bytes) -> int:
+    """XXH64 with seed 0: the hash behind a method name that does not compress."""
+    p1, p2, p3 = 0x9E3779B185EBCA87, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9
+    p4, p5 = 0x85EBCA77C2B2AE63, 0x27D4EB2F165667C5
+
+    def rotl(x: int, r: int) -> int:
+        return (x << r | x >> (64 - r)) & _U64
+
+    def rnd(acc: int, lane: int) -> int:
+        return rotl((acc + lane * p2) & _U64, 31) * p1 & _U64
+
+    at = 0
+    if len(data) >= 32:
+        v = [(p1 + p2) & _U64, p2, 0, -p1 & _U64]
+        while at + 32 <= len(data):
+            for i in range(4):
+                v[i] = rnd(v[i], int.from_bytes(data[at + 8 * i:at + 8 * i + 8], "little"))
+            at += 32
+        h = (rotl(v[0], 1) + rotl(v[1], 7) + rotl(v[2], 12) + rotl(v[3], 18)) & _U64
+        for lane in v:
+            h = ((h ^ rnd(0, lane)) * p1 + p4) & _U64
+    else:
+        h = p5
+    h = (h + len(data)) & _U64
+    while at + 8 <= len(data):
+        h ^= rnd(0, int.from_bytes(data[at:at + 8], "little"))
+        h = (rotl(h, 27) * p1 + p4) & _U64
+        at += 8
+    if at + 4 <= len(data):
+        h ^= int.from_bytes(data[at:at + 4], "little") * p1 & _U64
+        h = (rotl(h, 23) * p2 + p3) & _U64
+        at += 4
+    while at < len(data):
+        h ^= data[at] * p5 & _U64
+        h = rotl(h, 11) * p1 & _U64
+        at += 1
+    h ^= h >> 33
+    h = h * p2 & _U64
+    h ^= h >> 29
+    h = h * p3 & _U64
+    return h ^ h >> 32
 
 
 _ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789_"
@@ -457,7 +487,7 @@ def method_to_number(name: Union[str, bytes]) -> int:
     data = data.lower()
     if any(b not in b"abcdefghijklmnopqrstuvwxyz0123456789_" for b in data):
         return 0
-    return _compress_method(data.decode("ascii")) or (_seahash(data) | _HASH_BIT)
+    return _compress_method(data.decode("ascii")) or (_xxh64(data) | _HASH_BIT)
 
 
 def number_to_method(number: int) -> str:

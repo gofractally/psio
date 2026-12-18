@@ -594,6 +594,6 @@ test('README: names', () => {
   assert.equal(numberToMethod(methodToNumber('List_V2')), 'list_v2');
   const longName = '7Xy2_Qq9abcDef00'.repeat(16);
   assert.equal(isHashName(methodToNumber(longName)), true);
-  assert.equal(numberToMethod(methodToNumber(longName)), '#k44hsxdailgei');
+  assert.equal(numberToMethod(methodToNumber(longName)), '#puo362mnm23dr');
   assert.equal(isCompressedName(methodToNumber('transfer')), true);
 });

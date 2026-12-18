@@ -540,8 +540,8 @@ fn names_as_numbers() {
     assert_eq!(number_to_method(method_to_number("Transfer")), "transfer");
     assert_eq!(number_to_method(method_to_number("List_V2")), "list_v2");
     // A tagged ID prints as '#' and thirteen lowercase base32 digits.
-    assert_eq!(number_to_method(0xa137_3a28_0ea0_2e38), "#kcnz2fahkalry");
-    assert_eq!(method_to_number("#kcnz2fahkalry"), 0xa137_3a28_0ea0_2e38);
+    assert_eq!(number_to_method(0xcfe1_f278_fa89_835c), "#m7ypspd5ita24");
+    assert_eq!(method_to_number("#m7ypspd5ita24"), 0xcfe1_f278_fa89_835c);
     // So does any other number that is not the code of a name.
     assert_eq!(number_to_method(1), "#aaaaaaaaaaaab");
     assert_eq!(method_to_number("#aaaaaaaaaaaab"), 1);

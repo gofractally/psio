@@ -1,4 +1,4 @@
-# Method numbers, version 2
+# Method numbers, version 3
 
 A method number is an unsigned 64-bit value. It identifies an action, event or reflected method in its own lookup scope. It occupies eight bytes, little-endian in PSSZ and big-endian when encoded as an integer key. In JavaScript keep it as a bigint. The identifier coder in `name.hpp` and any account codec are separate.
 
@@ -6,7 +6,16 @@ A method number is an unsigned 64-bit value. It identifies an action, event or r
 
 Valid identifiers contain 1 through 256 ASCII letters, digits or underscores. Convert A–Z to a–z. Retain every digit and underscore. For example, `closeP2P` reads back as `closep2p`, and `buy_disk` remains distinct from `buyqdisk`. The empty string and ID zero represent a missing method. The low-level conversion functions return zero for malformed input. Reject zero when a method is required.
 
-Bit 63 is clear for direct codes. For overflow, set it on the result of SeaHash of the **whole lowercase ASCII identifier**. Initialize lanes to 0x16f11fe89b0d677c, 0xb480a793d8e6c86c, 0x6fe2e5aaf078ebc9 and 0x14f994a4c5259381. For each successive little-endian 8-byte word, zero-extend the last partial word, XOR into the next lane in rotation and mix that lane. To mix, multiply by 0x6eed0e9da4d94a4f, XOR the product with `(product >> 32) >> (product >> 60)`, and multiply by the same constant. All arithmetic wraps modulo 2^64. Mix the XOR of all four final lanes and the input length in bytes.
+Bit 63 is clear for direct codes. For overflow, set it on the result of XXH64, the 64-bit xxHash, with seed 0, of the **whole lowercase ASCII identifier**: the ID is bit 63 and the low 63 bits of the hash. This is not XXH32 or XXH3.
+
+XXH64 is specified in [xxhash_spec.md](https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md). All arithmetic wraps modulo 2^64, words are little-endian, and `rotl` rotates left. The primes are P1 = 0x9E3779B185EBCA87, P2 = 0xC2B2AE3D27D4EB4F, P3 = 0x165667B19E3779F9, P4 = 0x85EBCA77C2B2AE63 and P5 = 0x27D4EB2F165667C5. Let `round(a, w) = rotl(a + w * P2, 31) * P1`.
+
+* An input of 32 bytes or more starts four accumulators at P1 + P2, P2, 0 and -P1. Each whole 32-byte stripe is four 8-byte words, and accumulator `i` becomes `round(accumulator i, word i)`. Then `h = rotl(v1, 1) + rotl(v2, 7) + rotl(v3, 12) + rotl(v4, 18)`, and for each accumulator in order `h = (h ^ round(0, v)) * P1 + P4`. A shorter input starts with `h = P5`.
+* Add the input length in bytes to `h`.
+* For each remaining whole 8-byte word `w`: `h = rotl(h ^ round(0, w), 27) * P1 + P4`. For a remaining 4-byte word `w`: `h = rotl(h ^ (w * P1), 23) * P2 + P3`. For each remaining byte `b`: `h = rotl(h ^ (b * P5), 11) * P1`.
+* Finish with `h ^= h >> 33`, `h *= P2`, `h ^= h >> 29`, `h *= P3`, `h ^= h >> 32`.
+
+Identifiers are 1 through 256 bytes, so both the path below 32 bytes and the striped path occur. Check values of XXH64 with seed 0: the empty input gives `0xef46db3751d8e999`, `a` gives `0xd24ec4f1a98c6e5b`, `abc` gives `0x44bc2cf5ad770999`, and the 32 bytes `abcdefghijklmnopqrstuvwxyzabcdef` give `0x4da6cbe536cf55c7`.
 
 Every nonzero ID has exactly one text, and that text reads back as the ID.
 
@@ -18,20 +27,20 @@ Reading text is the inverse. Text starting with `#` must be exactly `#` and thos
 
 A schema can provide the original name of a hash. Hashes are identifiers with a finite range. Reject duplicate IDs within a dispatch scope, including names identical after case folding.
 
-Version 1 wrote `#` and 16 lowercase hex digits, gave the empty text to an ID with bit 63 clear that has no name, and accepted `#` text only with bit 63 set. The hex form is no longer read: it gives zero. The ID of every identifier is the same in both versions.
+Version 1 wrote `#` and 16 lowercase hex digits, gave the empty text to an ID with bit 63 clear that has no name, and accepted `#` text only with bit 63 set. The hex form is no longer read: it gives zero. Versions 1 and 2 hashed an identifier that overflows with SeaHash; version 3 uses XXH64, so the ID of every such identifier changed. The direct code of every identifier is the same in all three versions.
 
 | Input | ID | Text without a schema |
 | --- | --- | --- |
 | `Transfer` | `0x77e0000000000000` | `transfer` |
 | `getSymbolType` | `0x481ed021d9a00000` | `getsymboltype` |
-| `someVeryLongMethodNameThatHashes` | `0xd1a24054a986cd32` | `#ndisaksuyntjs` |
-| `#ndisaksuyntjs` | `0xd1a24054a986cd32` | `#ndisaksuyntjs` |
+| `someVeryLongMethodNameThatHashes` | `0xaa2477df01860b76` | `#kujdx34aymc3w` |
+| `#kujdx34aymc3w` | `0xaa2477df01860b76` | `#kujdx34aymc3w` |
 | `#aaaaaaaaaaaab` | `0x0000000000000001` | `#aaaaaaaaaaaab` |
 | `#p777777777777` | `0xffffffffffffffff` | `#p777777777777` |
 | `#hpyaaaaaaaaaa` | 0, since `0x77e0000000000000` has the name `transfer` | |
 | `#aaaaaaaaaaaaa` | 0 | |
 | `#q777777777777` | 0, more than 64 bits | |
-| `#d1a24054a986cd32` | 0, the hex form of version 1 | |
+| `#aa2477df01860b76` | 0, sixteen hex digits are not read | |
 
 ## Statistical model
 
