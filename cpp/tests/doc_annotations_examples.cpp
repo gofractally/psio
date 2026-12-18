@@ -2072,9 +2072,15 @@ TEST_CASE("reference: names as numbers", "[doc][ref-names]")
    CHECK(psio::number_to_name(6697231) == "alice");
    CHECK(psio::detail::number_to_method(psio::detail::method_to_number("Transfer")) == "transfer");
    CHECK(psio::detail::number_to_method(psio::hash_name("List_V2")) == "list_v2");
-   // A tagged ID prints as '#' and sixteen lowercase hex digits.
-   CHECK(psio::detail::number_to_method(0xa1373a280ea02e38ull) == "#a1373a280ea02e38");
-   CHECK(psio::detail::method_to_number("#a1373a280ea02e38") == 0xa1373a280ea02e38ull);
+   // A tagged ID prints as '#' and thirteen lowercase base32 digits.
+   CHECK(psio::detail::number_to_method(0xa1373a280ea02e38ull) == "#kcnz2fahkalry");
+   CHECK(psio::detail::method_to_number("#kcnz2fahkalry") == 0xa1373a280ea02e38ull);
+   // So does any other number that is not the code of a name.
+   CHECK(psio::detail::number_to_method(1) == "#aaaaaaaaaaaab");
+   CHECK(psio::detail::method_to_number("#aaaaaaaaaaaab") == 1);
+   // A number that has a name has no other text.
+   CHECK(psio::detail::method_to_number("#hpyaaaaaaaaaa") == 0);
+   CHECK(psio::detail::number_to_method(0x77e0000000000000ull) == "transfer");
    // ── /ref-names-run ──
 }
 

@@ -217,7 +217,7 @@ To regenerate it, build the `psio_name_conformance_emit` target and run
 ```
 
 ```
-{ "version": 1, "generator": "...",
+{ "version": 2, "generator": "...",
   "names":   [ [text, method_number, method_text, name_number, name_text], ... ],
   "numbers": [ [number, method_text, name_text], ... ] }
 ```
@@ -236,13 +236,21 @@ row gives both decoders' results on an arbitrary unsigned 64-bit integer.
   in `psio/compress_name.hpp`. The [method format](methods.md) folds ASCII
   case and preserves all digits and underscores. A name that exceeds the
   63-bit payload uses a tagged SeaHash of its lowercase spelling.
-  Its text is `#` and sixteen lowercase hexadecimal digits with bit 63
-  set in the represented ID. Malformed hash text gives 0. Every result
-  `n = method_to_number(s)` satisfies
-  `method_to_number(number_to_method(n)) == n`.
-- **Raw method IDs** with the high bit clear decode to a readable name
-  only if that name encodes back to the same ID. This check rejects
+- **Raw method IDs** have a readable name only if the high bit is clear
+  and the decoded name encodes back to the same ID. This check rejects
   truncated and noncanonical codes, including alternate segmentations.
+  Every other nonzero ID, with the high bit set or clear, has the text
+  `#` and thirteen lowercase base32 digits (`a`-`z`, `2`-`7`): the first
+  is the top 4 bits, each of the others 5 bits. Zero has the empty text.
+- **`#` text** is accepted only in that exact form and only for an ID
+  that has no readable name. `#` text for zero or for an ID that has a
+  name gives 0, as do upper case, a first digit after `p` and any other
+  length. So every nonzero ID has exactly
+  one text, and `method_to_number(number_to_method(n)) == n` for every
+  unsigned 64-bit `n`.
+- Version 2 of the vectors pins this. Version 1 wrote `#` and sixteen
+  hex digits and gave the empty text to an ID with the high bit clear
+  and no name. The hex form is no longer accepted.
 
 To compare C++, Rust, JavaScript and Python, run the checker from the
 repository root with a C++23 compiler, rustc, Node 20+ and Python 3.10+.

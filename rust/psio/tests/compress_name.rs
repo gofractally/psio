@@ -18,7 +18,8 @@ fn fixture() -> serde_json::Value {
 fn every_name_has_the_number_cpp_gives_it() {
     let fixture = fixture();
     let rows = fixture["names"].as_array().unwrap();
-    assert_eq!(rows.len(), 1538);
+    assert_eq!(fixture["version"], 2);
+    assert_eq!(rows.len(), 1570);
     let (mut compressed, mut hashed, mut names) = (0, 0, 0);
     for row in rows {
         let text = |i: usize| row[i].as_str().unwrap();
@@ -33,7 +34,7 @@ fn every_name_has_the_number_cpp_gives_it() {
         // A number is a name's only if it decodes to the name.
         if method != 0 {
             assert_eq!(method_to_number(&number_to_method(method)), method, "{name:?}");
-            if !is_hash_name(method) {
+            if !is_hash_name(method) && !name.starts_with('#') {
                 assert_eq!(number_to_method(method), name.to_ascii_lowercase());
             }
         }
@@ -57,9 +58,10 @@ fn every_name_has_the_number_cpp_gives_it() {
 fn every_number_has_the_text_cpp_gives_it() {
     let fixture = fixture();
     let rows = fixture["numbers"].as_array().unwrap();
-    assert_eq!(rows.len(), 617);
+    assert_eq!(rows.len(), 685);
     for row in rows {
         let number: u64 = row[0].as_str().unwrap().parse().unwrap();
+        assert_eq!(method_to_number(&number_to_method(number)), number);
         assert_eq!(number_to_method(number), row[1].as_str().unwrap(), "number_to_method({number})");
         assert_eq!(number_to_name(number), row[2].as_str().unwrap(), "number_to_name({number})");
     }
@@ -82,10 +84,12 @@ fn method_spellings_preserve_every_symbol_except_ascii_case() {
     }
     assert_ne!(method_to_number("closeP2P"), method_to_number("closepip"));
     assert_ne!(method_to_number("a_b"), method_to_number("aqb"));
-    // Null and noncanonical readable IDs must not coerce to a name.
+    // Zero has the empty text. A number that is not the code of a name
+    // must not coerce to one: its text is its base32 digits.
     assert_eq!(number_to_method(0), "");
-    assert_eq!(number_to_method(1), "");
-    assert_eq!(number_to_method(method_to_number("a") | 1), "");
+    assert_eq!(number_to_method(1), "#aaaaaaaaaaaab");
+    let padded = method_to_number("getSymbolType") | 1;
+    assert_eq!(number_to_method(padded), "#eqhwqehm2aaab");
 }
 
 #[test]
@@ -96,7 +100,7 @@ fn tagged_methods_are_bounded_and_round_trip() {
     assert_eq!(method_to_number(&text), id);
     assert_eq!(method_to_number(&text.to_ascii_lowercase()), id);
     assert!(is_hash_name(id));
-    assert_eq!(number_to_method(id), "#ae70f2b8c0859888");
+    assert_eq!(number_to_method(id), "#k44hsxdailgei");
     assert_eq!(method_to_number(&format!("{text}a")), 0);
     // Invalid bytes after the arithmetic payload would already be full.
     assert_eq!(method_to_number(&format!("{}!", &text[..255])), 0);
@@ -104,11 +108,83 @@ fn tagged_methods_are_bounded_and_round_trip() {
         assert_eq!(method_to_number(&number_to_method(number)), number);
     }
     for invalid in [
-        "#", "#short", "#0000000000000000", "#7fffffffffffffff",
-        "#800000000000000", "#80000000000000000", "#800000000000000g",
-        "#A000000000000000", "#a00000000000000F", "#ae70f2b8c0859888\n",
+        "#", "#short", "#aaaaaaaaaaaaa", "#aaaaaaaaaaab", "#aaaaaaaaaaaaab",
+        "#Aaaaaaaaaaaab", "#aaaaaaaaaaaaB", "#K44HSXDAILGEI", "#k44hsxdailgei\n",
+        "#qaaaaaaaaaaaa", "#7aaaaaaaaaaaa", "#aaaaaaaaaaaa1", "#aaaaaaaaaaaa0",
+        "#aaaaaaaaaaaa8", "#aaaaaaaaaaaa_", "#aaaaaaaaaaaa\u{e9}",
+        // The sixteen hex digits of the first version.
+        "#ae70f2b8c0859888", "#0000000000000001", "#ffffffffffffffff",
     ] {
         assert_eq!(method_to_number(invalid), 0, "{invalid:?}");
+    }
+}
+
+/// Every nonzero number has exactly one text, and the text reads back as
+/// the number: the name when the number is the code of one, otherwise `#`
+/// and thirteen lowercase base32 digits, whatever bit 63 is.
+#[test]
+fn every_number_has_one_text_that_reads_back() {
+    assert_eq!(method_to_number(""), 0);
+    assert_eq!(number_to_method(0), "");
+    // Accepted: numbers that are no name's, with bit 63 clear.
+    for (text, number) in [
+        ("#aaaaaaaaaaaab", 1u64),
+        ("#h777777777777", i64::MAX as u64),
+        ("#aci2fm6e2xtpp", 0x0123_4567_89ab_cdef),
+        ("#hpyaaaaaaaaab", 0x77e0_0000_0000_0001),
+        ("#iaaaaaaaaaaaa", 1 << 63),
+        ("#p777777777777", u64::MAX),
+        ("#ndisaksuyntjs", 0xd1a2_4054_a986_cd32),
+    ] {
+        assert_eq!(method_to_number(text), number, "{text}");
+        assert_eq!(number_to_method(number), text);
+    }
+    // Refused: the number has a name, which is its only text.
+    let transfer = method_to_number("transfer");
+    assert_eq!(transfer, 0x77e0_0000_0000_0000);
+    assert_eq!(method_to_number("#hpyaaaaaaaaaa"), 0);
+    assert_eq!(method_to_number("#eqhwqehm2aaaa"), 0); // getsymboltype
+    assert_eq!(number_to_method(transfer), "transfer");
+    // Refused: zero, upper-case digits, more than 64 bits.
+    assert_eq!(method_to_number("#aaaaaaaaaaaaa"), 0);
+    assert_eq!(method_to_number("#H777777777777"), 0);
+    assert_eq!(method_to_number("#q777777777777"), 0);
+    // The length bound is unchanged.
+    assert!(is_hash_name(method_to_number(&"a".repeat(256))));
+    assert_eq!(method_to_number(&"a".repeat(257)), 0);
+
+    let check = |number: u64| {
+        let text = number_to_method(number);
+        assert_eq!(method_to_number(&text), number, "{number:#x} {text:?}");
+        assert_eq!(text.is_empty(), number == 0);
+        assert_eq!(is_hash_name(number) && !text.starts_with('#'), false);
+        if let Some(digits) = text.strip_prefix('#') {
+            // Thirteen base32 digits, the first of four bits.
+            assert_eq!(digits.len(), 13);
+            let value = digits.bytes().fold(0u128, |value, digit| {
+                let digit = b"abcdefghijklmnopqrstuvwxyz234567".iter().position(|&c| c == digit);
+                value << 5 | digit.unwrap() as u128
+            });
+            assert_eq!(value, number as u128);
+        }
+    };
+    for number in [0, 1, 2, (1 << 63) - 1, 1 << 63, (1 << 63) + 1, u64::MAX, u64::MAX - 1] {
+        check(number);
+    }
+    for bit in 0..64 {
+        check(1 << bit);
+        check((1u64 << bit) - 1);
+        check(!0u64 << bit);
+        check(transfer ^ (1 << bit));
+    }
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    for round in 0..6000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        check(state);
+        check(state >> (round % 64));
+        check(state & !(1 << 63));
     }
 }
 
@@ -118,6 +194,13 @@ fn the_encoders_are_const_and_never_panic() {
     const ALICE: u64 = name_to_number("alice");
     const ALICE_ID: NameId = NameId::from_name("alice");
     assert_eq!(number_to_method(TRANSFER), "transfer");
+    // The '#' form is decided in a constant too: it needs the decoder.
+    const NO_NAME: u64 = method_to_number("#aaaaaaaaaaaab");
+    const NO_NAME_HIGH: u64 = method_to_number("#p777777777777");
+    const HAS_NAME: u64 = method_to_number("#hpyaaaaaaaaaa");
+    const ARBITRARY: u64 = method_to_number("#aci2fm6e2xtpp");
+    const _: () = assert!(NO_NAME == 1 && NO_NAME_HIGH == u64::MAX && HAS_NAME == 0);
+    const _: () = assert!(TRANSFER == 0x77e0_0000_0000_0000 && ARBITRARY == 0x0123_4567_89ab_cdef);
     assert_eq!(number_to_name(ALICE), "alice");
     assert_eq!(ALICE_ID.value, ALICE);
 
@@ -141,9 +224,8 @@ fn the_encoders_are_const_and_never_panic() {
         number_to_name(name_to_number(&text));
         let number = next();
         let decoded = number_to_method(number);
-        if !decoded.is_empty() {
-            assert_eq!(method_to_number(&decoded), number);
-        }
+        assert!(!decoded.is_empty());
+        assert_eq!(method_to_number(&decoded), number);
         number_to_name(number);
     }
 }

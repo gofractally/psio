@@ -13,7 +13,7 @@ const fixture: { version: number; generator: string; names: [string, string, str
   JSON.parse(readFileSync(new URL('../../../conformance/name-vectors.json', import.meta.url), 'utf8'));
 
 test('name-vectors.json: every name row, the method coder and the name coder', () => {
-  assert.equal(fixture.version, 1);
+  assert.equal(fixture.version, 2);
   const count = { names: 0, methodCompressed: 0, methodHashed: 0, methodNone: 0, nameNumbered: 0, nameNone: 0 };
   for (const [text, methodNumber, methodText, nameNumber, nameText] of fixture.names) {
     const label = JSON.stringify(text);
@@ -27,7 +27,8 @@ test('name-vectors.json: every name row, the method coder and the name coder', (
     else if (isHashName(m)) ++count.methodHashed;
     else {
       assert.ok(isCompressedName(m), label);
-      assert.equal(methodText, text.toLowerCase(), label);
+      // A '#' text is the number's own text; a name reads back in lower case.
+      assert.equal(methodText, text[0] === '#' ? text : text.toLowerCase(), label);
       ++count.methodCompressed;
     }
     const n = nameToNumber(text);
@@ -40,9 +41,9 @@ test('name-vectors.json: every name row, the method coder and the name coder', (
   }
   console.log('name-vectors.json names:', JSON.stringify(count));
   // The file as checked in.
-  assert.equal(count.names, 1538);
-  assert.equal(count.methodCompressed + count.methodHashed + count.methodNone, 1538);
-  assert.equal(count.nameNumbered + count.nameNone, 1538);
+  assert.equal(count.names, 1570);
+  assert.equal(count.methodCompressed + count.methodHashed + count.methodNone, 1570);
+  assert.equal(count.nameNumbered + count.nameNone, 1570);
   assert.ok(count.methodCompressed > 0 && count.methodHashed > 0 && count.methodNone > 0 && count.nameNumbered > 0 && count.nameNone > 0);
 });
 
@@ -51,10 +52,11 @@ test('name-vectors.json: every number row, both decoders', () => {
   for (const [number, methodText, nameText] of fixture.numbers) {
     const n = BigInt(number);
     assert.equal(numberToMethod(n), methodText, `numberToMethod(${number})`);
+    assert.equal(methodToNumber(methodText), n, `methodToNumber(numberToMethod(${number}))`);
     assert.equal(numberToName(n), nameText, `numberToName(${number})`);
     ++rows;
   }
-  assert.equal(rows, 617);
+  assert.equal(rows, 685);
 });
 
 test('names: the rules the fixture pins (cpp/tests/consistency_tests.cpp)', () => {
@@ -74,24 +76,28 @@ test('names: the rules the fixture pins (cpp/tests/consistency_tests.cpp)', () =
   }
   assert.notEqual(methodToNumber('closeP2P'), methodToNumber('closepip'));
   assert.notEqual(methodToNumber('a_b'), methodToNumber('aqb'));
-  assert.equal(numberToMethod(1n), '');
-  assert.equal(numberToMethod(methodToNumber('a') | 1n), ''); // nonzero padding
+  // A number that is not the code of a name has its base32 digits as its text.
+  assert.equal(numberToMethod(1n), '#aaaaaaaaaaaab');
+  const padded = methodToNumber('getSymbolType') | 1n; // nonzero padding
+  assert.equal(numberToMethod(padded), '#eqhwqehm2aaab');
   // Both arithmetic and hash paths use the complete lowercase spelling.
   const text = '7Xy2_Qq9abcDef00'.repeat(16);
   const id = 0xae70f2b8c0859888n;
   assert.equal(text.length, 256);
   assert.equal(methodToNumber(text), id);
   assert.equal(methodToNumber(text.toLowerCase()), id);
-  assert.equal(numberToMethod(id), '#ae70f2b8c0859888');
+  assert.equal(numberToMethod(id), '#k44hsxdailgei');
   assert.ok(isHashName(id));
   assert.equal(methodToNumber(text + 'a'), 0n);
   assert.equal(methodToNumber(text.slice(1) + '!'), 0n);
   for (const number of [1n << 63n, id, (1n << 64n) - 1n])
     assert.equal(methodToNumber(numberToMethod(number)), number);
   for (const invalid of [
-    '#', '#abc', '#0000000000000000', '#7fffffffffffffff', '#800000000000000',
-    '#80000000000000000', '#800000000000000g', '#A000000000000000', '#a00000000000000F',
-    '#ae70f2b8c0859888\n', 'a b', 'a-b', 'é', 'K', 'a.b', '\u0000', 'a\n',
+    '#', '#abc', '#aaaaaaaaaaaaa', '#aaaaaaaaaaab', '#aaaaaaaaaaaaab', '#Aaaaaaaaaaaab',
+    '#aaaaaaaaaaaaB', '#K44HSXDAILGEI', '#k44hsxdailgei\n', '#qaaaaaaaaaaaa', '#7aaaaaaaaaaaa',
+    '#aaaaaaaaaaaa1', '#aaaaaaaaaaaa0', '#aaaaaaaaaaaa8', '#aaaaaaaaaaaa_', '#aaaaaaaaaaaa\u00e9',
+    // The sixteen hex digits of the first version.
+    '#ae70f2b8c0859888', '#0000000000000001', '#ffffffffffffffff', 'a b', 'a-b', 'é', 'K', 'a.b', '\u0000', 'a\n',
   ]) assert.equal(methodToNumber(invalid), 0n, JSON.stringify(invalid));
 
   // The name coder: a bijection between names and their numbers.
@@ -119,13 +125,57 @@ test('names: the rules the fixture pins (cpp/tests/consistency_tests.cpp)', () =
   assert.throws(() => numberToMethod(1n << 64n), RangeError);
 });
 
-test('any decoded non-empty spelling maps back to the same unsigned ID', () => {
+test('every method number has one text that reads back', () => {
+  const max = (1n << 64n) - 1n;
+  // '#', the top 4 bits, then twelve groups of 5 bits, in lowercase base32.
+  const base32 = (n: bigint) => {
+    let text = '';
+    for (let shift = 60n; shift >= 0n; shift -= 5n) text += 'abcdefghijklmnopqrstuvwxyz234567'[Number((n >> shift) & 31n)];
+    return '#' + text;
+  };
+  assert.equal(base32(0xd1a24054a986cd32n), '#ndisaksuyntjs');
+  assert.equal(base32(max), '#p777777777777');
+  assert.equal(base32(1n), '#aaaaaaaaaaaab');
+  // Accepted: numbers that are no name's, with bit 63 clear or set.
+  for (const number of [1n, (1n << 63n) - 1n, 0x0123456789abcdefn, 0x77e0000000000001n, 1n << 63n, max]) {
+    assert.equal(methodToNumber(base32(number)), number, base32(number));
+    assert.equal(numberToMethod(number), base32(number));
+  }
+  // Refused: the number has a name, which is its only text.
+  const transfer = methodToNumber('transfer');
+  assert.equal(transfer, 0x77e0000000000000n);
+  assert.equal(methodToNumber('#hpyaaaaaaaaaa'), 0n);
+  assert.equal(methodToNumber('#eqhwqehm2aaaa'), 0n); // getsymboltype
+  assert.equal(numberToMethod(transfer), 'transfer');
+  // Refused: zero, upper-case digits, more than 64 bits.
+  assert.equal(methodToNumber('#aaaaaaaaaaaaa'), 0n);
+  assert.equal(methodToNumber('#H777777777777'), 0n);
+  assert.equal(methodToNumber('#q777777777777'), 0n);
+  // The length bound is unchanged.
+  assert.ok(isHashName(methodToNumber('a'.repeat(256))));
+  assert.equal(methodToNumber('a'.repeat(257)), 0n);
+
+  const check = (number: bigint) => {
+    const text = numberToMethod(number);
+    assert.equal(methodToNumber(text), number, base32(number) + ' ' + JSON.stringify(text));
+    assert.equal(text === '', number === 0n);
+    if (isHashName(number)) assert.equal(text, base32(number));
+    if (text[0] === '#') assert.equal(text, base32(number));
+  };
+  for (const number of [0n, 1n, 2n, (1n << 63n) - 1n, 1n << 63n, (1n << 63n) + 1n, max, max - 1n]) check(number);
+  for (let bit = 0n; bit < 64n; ++bit) {
+    check(1n << bit);
+    check((1n << bit) - 1n);
+    check(BigInt.asUintN(64, max << bit));
+    check(transfer ^ (1n << bit));
+  }
   let state = 0x9e3779b97f4a7c15n;
-  for (let i = 0; i < 10000; ++i) {
+  for (let i = 0; i < 6000; ++i) {
     state = BigInt.asUintN(64, state ^ (state << 13n));
     state ^= state >> 7n;
     state = BigInt.asUintN(64, state ^ (state << 17n));
-    const text = numberToMethod(state);
-    if (text) assert.equal(methodToNumber(text), state);
+    check(state);
+    check(state >> BigInt(i % 64));
+    check(state & (max >> 1n));
   }
 });

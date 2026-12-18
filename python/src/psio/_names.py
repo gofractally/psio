@@ -7,7 +7,9 @@ A port of ``cpp/include/psio/name.hpp`` (``name_to_number`` / ``number_to_name``
 
 The rule both coders keep (conformance/README.md "Name coders"): **a number is a name's only if it
 decodes to the name.**  ``name_to_number`` gives 0 otherwise; ``method_to_number`` then takes the
-hash form (bit 63 set, text ``#`` and sixteen lowercase hexadecimal digits).
+hash form (bit 63 set).  Every method number has one text that reads back as the number: the empty
+string for zero, the name when the number is the code of a name, and ``#`` and thirteen lowercase
+base32 digits for every other number, whatever its bit 63.
 
 The coder is the adaptive arithmetic coder of Mark Nelson's "Data Compression With Arithmetic
 Coding" (MIT licence, (c) 2014 Mark Thomas Nelson), modified by Daniel Larimer to use frequency
@@ -363,6 +365,7 @@ def _seahash(data: bytes) -> int:
 
 
 _ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789_"
+_BASE32 = b"abcdefghijklmnopqrstuvwxyz234567"  # the digits of the ``#`` text
 _QUARTER = 1 << 30
 _HALF = 1 << 31
 
@@ -432,15 +435,25 @@ def _compress_method(name: str) -> int:
 
 
 def method_to_number(name: Union[str, bytes]) -> int:
-    """Encode a method identifier or a canonical hash literal. Invalid input gives 0."""
+    """Encode a method identifier, or the ``#`` text of a number that has no name.
+
+    Every nonzero number has exactly one text: its name when it is the code of one, otherwise
+    ``#`` and thirteen lowercase base32 digits (``a``-``z``, ``2``-``7``), most significant first:
+    the first digit is the top 4 bits, each of the others 5 bits.  The ``#`` form is accepted only for a
+    number that has no name, so ``method_to_number(number_to_method(n)) == n`` for every n.
+    Empty and invalid input give 0.
+    """
     data = _text(name)
     if not 1 <= len(data) <= 256:
         return 0
     if data.startswith(b"#"):
-        if len(data) != 17 or any(b not in b"0123456789abcdef" for b in data[1:]):
+        if len(data) != 14 or any(b not in _BASE32 for b in data[1:]) or _BASE32.index(data[1]) > 15:
             return 0
-        value = int(data[1:], 16)
-        return value if value & _HASH_BIT else 0
+        value = 0
+        for b in data[1:]:
+            value = value << 5 | _BASE32.index(b)
+        # The name is the only text of a number that has one.
+        return 0 if _decompress_method(value) else value
     data = data.lower()
     if any(b not in b"abcdefghijklmnopqrstuvwxyz0123456789_" for b in data):
         return 0
@@ -448,11 +461,21 @@ def method_to_number(name: Union[str, bytes]) -> int:
 
 
 def number_to_method(number: int) -> str:
-    """Return the canonical spelling, hash literal or empty string for a malformed code."""
+    """The one text of a method number.
+
+    The empty string for zero, the canonical lowercase name when the number is the code of a
+    name, and ``#`` followed by the number's thirteen lowercase base32 digits otherwise.
+    """
     number = _number(number)
-    if number & _HASH_BIT:
-        return f"#{number:016x}"
     if not number:
+        return ""
+    return _decompress_method(number) or "#" + "".join(
+        chr(_BASE32[number >> shift & 31]) for shift in range(60, -1, -5))
+
+
+def _decompress_method(number: int) -> str:
+    """The name whose arithmetic code is exactly ``number``, or "" when there is none."""
+    if not number or number & _HASH_BIT:  # no arithmetic code is zero or tagged
         return ""
     low, high = 0, _U32
     code, tail = number >> 31, (number << 33) & _U64

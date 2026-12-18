@@ -1485,9 +1485,16 @@ pjsonDecode(bytes);      // PjsonObject { entries: [['id', 42n], ['name', 'Alice
   256 ASCII letters, digits and underscores. They preserve digits and
   underscores and fold letters to lowercase. When the complete code exceeds
   63 bits, the ID uses SeaHash of the lowercase spelling with bit 63 set.
-  The text form of a hash is `#` followed by sixteen lowercase hex digits.
-  `isHashName` and `isCompressedName` test the tag. Empty or invalid text
-  gives `0n`. Zero and malformed arithmetic IDs decode to the empty string.
+  `isHashName` and `isCompressedName` test only that bit. Empty or invalid
+  text gives `0n`.
+  `numberToMethod` gives every number one text that reads back as the
+  number. `0n` gives the empty string. A number that is the code of a name
+  gives the name. Every other number, with bit 63 set or clear, gives `#`
+  followed by thirteen lowercase base32 digits (`a`-`z`, `2`-`7`): the
+  first is the top 4 bits, each of the others 5 bits. `methodToNumber`
+  accepts that `#` form only for a number that has no name. For zero, for a
+  number that has a name, for upper case and for any other form it gives
+  `0n`.
 
 ```typescript
 import { nameToNumber, numberToName, methodToNumber, numberToMethod, isHashName } from 'psio';
@@ -1497,7 +1504,7 @@ numberToMethod(methodToNumber('transfer'));      // 'transfer'
 numberToMethod(methodToNumber('List_V2'));       // 'list_v2'
 const longName = '7Xy2_Qq9abcDef00'.repeat(16);
 isHashName(methodToNumber(longName));             // true
-numberToMethod(methodToNumber(longName));         // '#ae70f2b8c0859888'
+numberToMethod(methodToNumber(longName));         // '#k44hsxdailgei'
 ```
 
 **Hex.** `toHex(bytes)` (lowercase) and `fromHex(text)` (either case).

@@ -75,7 +75,10 @@ namespace psio::detail
       inline constexpr unsigned         num_words = std::size(offsets) - 1;
       inline constexpr unsigned         escape    = 38;
       inline constexpr std::string_view alphabet  = "abcdefghijklmnopqrstuvwxyz0123456789_";
-      inline constexpr std::string_view hex       = "0123456789abcdef";
+      // The digits of the '#' text: lowercase RFC 4648 base32. The text is
+      // '#', one digit for the top 4 bits and twelve digits of 5 bits each.
+      inline constexpr std::string_view base32    = "abcdefghijklmnopqrstuvwxyz234567";
+      inline constexpr unsigned         text_size = 14;
 
       constexpr std::string_view word(unsigned index)
       {
@@ -214,13 +217,18 @@ namespace psio::detail
          return bits << (61 - shifts);
       }
 
-      inline std::string decode(std::uint64_t number)
+      // The name whose arithmetic code is exactly `number`, written to
+      // `out` (max_size bytes). Returns its length; zero means the number
+      // is not the code of any name. Each pass adds at least one byte, so
+      // the loop ends within max_size + 1 passes for every input.
+      constexpr unsigned decode(std::uint64_t number, char* out)
       {
+         if (!number || (number & tag))  // no arithmetic code is zero or tagged
+            return 0;
          Range         r;
          std::uint32_t code = static_cast<std::uint32_t>(number >> 31);
          std::uint64_t tail = number << 33;
-         std::string   result;
-         unsigned      prev   = 0;
+         unsigned      size = 0, prev = 0;
          auto          scaled = [&](unsigned total)
          { return unsigned(((std::uint64_t{code} - r.low + 1) * total - 1) / r.width()); };
          auto read = [&](unsigned start, unsigned end, unsigned total)
@@ -235,7 +243,7 @@ namespace psio::detail
                tail <<= 1;
             }
          };
-         while (result.size() <= max_size)
+         for (;;)
          {
             Row      row{model[prev]};
             unsigned point  = scaled(row.total());
@@ -245,22 +253,41 @@ namespace psio::detail
                start = end;
                end += row.weight(++symbol);
             }
+            // Reject alternate segmentations and nonzero padding.
             if (!symbol)
-               return !result.empty() && encode(result) == number ? result : std::string{};
+               return size && encode({out, size}) == number ? size : 0;
             read(start, end, row.total());
             if (symbol == escape)
             {
                unsigned index = scaled(num_words);
                read(index, index + 1, num_words);
-               if (word(index).size() > max_size - result.size())
-                  return {};
-               result += word(index);
+               auto w = word(index);
+               if (w.size() > max_size - size)
+                  return 0;
+               for (char c : w)
+                  out[size++] = c;
             }
             else
-               result += alphabet[symbol - 1];
+            {
+               if (size == max_size)
+                  return 0;
+               out[size++] = alphabet[symbol - 1];
+            }
             prev = symbol;
          }
-         return {};
+      }
+
+      // Whether the number is the code of a name.
+      constexpr bool readable(std::uint64_t number)
+      {
+         char buf[max_size] = {};
+         return decode(number, buf) != 0;
+      }
+
+      inline std::string decode(std::uint64_t number)
+      {
+         char buf[max_size];
+         return std::string(buf, decode(number, buf));
       }
    }  // namespace methods
 
@@ -269,23 +296,32 @@ namespace psio::detail
       return (number & methods::tag) != 0;
    }
 
+   // Every nonzero number has exactly one text: its name if it is the
+   // arithmetic code of one, otherwise '#' and thirteen lowercase base32
+   // digits (a-z, 2-7), most significant first: the first is the top 4 bits,
+   // each of the others 5 bits. The '#' form is accepted only for a number that has no name,
+   // so method_to_number(number_to_method(n)) == n for every n. Empty and
+   // invalid text give 0, and 0 gives the empty text.
    inline constexpr std::uint64_t method_to_number(std::string_view input)
    {
       if (input.empty() || input.size() > methods::max_size)
          return 0;
       if (input.front() == '#')
       {
-         if (input.size() != 17)
+         if (input.size() != methods::text_size)
             return 0;
          std::uint64_t value = 0;
          for (auto c : input.substr(1))
          {
-            auto digit = methods::hex.find(c);
+            auto digit = methods::base32.find(c);
             if (digit == std::string_view::npos)
                return 0;
-            value = (value << 4) | digit;
+            value = (value << 5) | digit;
          }
-         return is_hash_name(value) ? value : 0;
+         if (methods::base32.find(input[1]) > 15)  // the first digit is 4 bits
+            return 0;
+         // The name is the only text of a number that has one.
+         return methods::readable(value) ? 0 : value;
       }
       char buf[methods::max_size];
       for (std::size_t i = 0; i < input.size(); ++i)
@@ -307,11 +343,12 @@ namespace psio::detail
    {
       if (!number)
          return {};
-      if (!is_hash_name(number))
-         return methods::decode(number);
-      std::string result(17, '#');
-      for (unsigned i = 16; i; --i, number >>= 4)
-         result[i] = methods::hex[number & 15];
+      char buf[methods::max_size];
+      if (auto size = methods::decode(number, buf))
+         return std::string(buf, size);
+      std::string result(methods::text_size, '#');
+      for (unsigned i = methods::text_size - 1; i; --i, number >>= 5)
+         result[i] = methods::base32[number & 31];
       return result;
    }
 }  // namespace psio::detail

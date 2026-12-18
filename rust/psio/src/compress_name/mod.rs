@@ -5,8 +5,11 @@
 //!   [`is_hash_name`]; C++ `psio::detail::method_to_number`, JS
 //!   `methodToNumber`): 1 to 256 ASCII letters, digits and underscores.
 //!   Readable codes preserve digits and underscores and fold ASCII case.
-//!   Overflow takes a tagged SeaHash of the same lowercase spelling, shown
-//!   as `#` and sixteen lowercase hexadecimal digits.
+//!   Overflow takes a tagged SeaHash of the same lowercase spelling.
+//!   Every number has one text that reads back as the number: the empty
+//!   string for zero, the name when the number is the code of a name, and
+//!   `#` and thirteen lowercase base32 digits for every other number.
+//!   The `#` form is accepted only for a number that has no name.
 //! * **Identifier names** ([`name_to_number`], [`number_to_name`],
 //!   [`NameId`]; C++ `psio::name_to_number`, `psio::name_id`): `a`-`z`,
 //!   `0`-`9` and `-`, at most 18 characters, not starting with a digit or

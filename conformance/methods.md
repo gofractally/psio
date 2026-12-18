@@ -1,20 +1,37 @@
-# Method numbers, version 1
+# Method numbers, version 2
 
 A method number is an unsigned 64-bit value. It identifies an action, event or reflected method in its own lookup scope. It occupies eight bytes, little-endian in PSSZ and big-endian when encoded as an integer key. In JavaScript keep it as a bigint. The identifier coder in `name.hpp` and any account codec are separate.
 
 ## Text
 
-Valid identifiers contain 1 through 256 ASCII letters, digits or underscores. Convert A–Z to a–z. Retain every digit and underscore. For example, `closeP2P` reads back as `closep2p`, and `buy_disk` remains distinct from `buyqdisk`. The empty string and ID zero represent a missing method. The low-level conversion functions return zero for malformed input and an empty string for malformed readable IDs. Reject zero when a method is required.
+Valid identifiers contain 1 through 256 ASCII letters, digits or underscores. Convert A–Z to a–z. Retain every digit and underscore. For example, `closeP2P` reads back as `closep2p`, and `buy_disk` remains distinct from `buyqdisk`. The empty string and ID zero represent a missing method. The low-level conversion functions return zero for malformed input. Reject zero when a method is required.
 
 Bit 63 is clear for direct codes. For overflow, set it on the result of SeaHash of the **whole lowercase ASCII identifier**. Initialize lanes to 0x16f11fe89b0d677c, 0xb480a793d8e6c86c, 0x6fe2e5aaf078ebc9 and 0x14f994a4c5259381. For each successive little-endian 8-byte word, zero-extend the last partial word, XOR into the next lane in rotation and mix that lane. To mix, multiply by 0x6eed0e9da4d94a4f, XOR the product with `(product >> 32) >> (product >> 60)`, and multiply by the same constant. All arithmetic wraps modulo 2^64. Mix the XOR of all four final lanes and the input length in bytes.
 
-A hash prints as `#` and 16 lowercase hex digits of the whole ID. Only that exact form with the high bit set is accepted as a hash literal. A schema can provide the original name. Hashes are identifiers with a finite range. Reject duplicate IDs within a dispatch scope, including names identical after case folding.
+Every nonzero ID has exactly one text, and that text reads back as the ID.
+
+* Zero has the empty text.
+* An ID that is the direct code of an identifier has that identifier, in lowercase, as its text. Such an ID *has a name*.
+* Every other ID prints as `#` and 13 digits of the lowercase RFC 4648 base32 alphabet `abcdefghijklmnopqrstuvwxyz234567`, 14 characters in all. The digits are the whole ID, most significant first. The first digit is the top 4 bits, so it is one of `a` through `p`. Each of the other 12 is the next 5 bits. This covers every ID with bit 63 set, which includes every hash, and every ID with bit 63 clear that is not the complete canonical code of an identifier.
+
+Reading text is the inverse. Text starting with `#` must be exactly `#` and those 13 digits. It gives the ID the digits spell, unless that ID is zero (`#aaaaaaaaaaaaa`) or has a name; then it gives zero, because the name is that ID's only text. Upper-case letters, a first digit after `p`, a different length and any other character give zero. So `number(text(n)) == n` for every unsigned 64-bit `n`, and no two texts give the same nonzero ID except identifiers that differ only in ASCII case.
+
+A schema can provide the original name of a hash. Hashes are identifiers with a finite range. Reject duplicate IDs within a dispatch scope, including names identical after case folding.
+
+Version 1 wrote `#` and 16 lowercase hex digits, gave the empty text to an ID with bit 63 clear that has no name, and accepted `#` text only with bit 63 set. The hex form is no longer read: it gives zero. The ID of every identifier is the same in both versions.
 
 | Input | ID | Text without a schema |
 | --- | --- | --- |
 | `Transfer` | `0x77e0000000000000` | `transfer` |
 | `getSymbolType` | `0x481ed021d9a00000` | `getsymboltype` |
-| `someVeryLongMethodNameThatHashes` | `0xd1a24054a986cd32` | `#d1a24054a986cd32` |
+| `someVeryLongMethodNameThatHashes` | `0xd1a24054a986cd32` | `#ndisaksuyntjs` |
+| `#ndisaksuyntjs` | `0xd1a24054a986cd32` | `#ndisaksuyntjs` |
+| `#aaaaaaaaaaaab` | `0x0000000000000001` | `#aaaaaaaaaaaab` |
+| `#p777777777777` | `0xffffffffffffffff` | `#p777777777777` |
+| `#hpyaaaaaaaaaa` | 0, since `0x77e0000000000000` has the name `transfer` | |
+| `#aaaaaaaaaaaaa` | 0 | |
+| `#q777777777777` | 0, more than 64 bits | |
+| `#d1a24054a986cd32` | 0, the hex form of version 1 | |
 
 ## Statistical model
 
@@ -39,7 +56,7 @@ For a dictionary index i use a = i, b = i + 1 and T equal to the word count. Ren
 
 After the end symbol defer one more bit and output 0 if L is below one quarter, otherwise 1. Each renormalization costs one bit including deferred bits. Finalization costs two. A 62nd renormalization requires fallback. Right-pad a complete code with zeros to 63 bits and place its first bit at bit 62.
 
-Decode with the first 32 bits as the code register, reading trailing zeros as needed. Select the interval containing `floor(((code - L + 1) * T - 1) / W)`. Subtract and shift the register along with the bounds, shifting in the next bit. Stop on symbol 0. Reject overlong output, empty output and any decoded text whose complete canonical encoding differs from the input. This last check rejects alternative tokenizations, unfinished codes and noncanonical padding.
+Decode with the first 32 bits as the code register, reading trailing zeros as needed. Select the interval containing `floor(((code - L + 1) * T - 1) / W)`. Subtract and shift the register along with the bounds, shifting in the next bit. Stop on symbol 0. An ID has a name only if this yields 1 through 256 characters whose complete canonical encoding is the ID. Overlong output, empty output and any decoded text that encodes to a different ID mean the ID has no name, and its text is the `#` form. This last check rejects alternative tokenizations, unfinished codes and noncanonical padding. An ID with bit 63 set never has a name.
 
 ## Updating a development network
 

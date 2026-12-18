@@ -245,6 +245,8 @@ function seahash(input: string): bigint {
 
 const ALPHABET = '\0abcdefghijklmnopqrstuvwxyz0123456789_';
 const MAX_LENGTH = 256;
+// The digits of the `#` text: lowercase RFC 4648 base32.
+const BASE32 = 'abcdefghijklmnopqrstuvwxyz234567';
 const ESCAPE = 38;
 const HALF = 0x80000000;
 const QUARTER = 0x40000000;
@@ -328,7 +330,10 @@ function compressMethod(text: string): bigint {
   return bits << BigInt(61 - shifts);
 }
 
+// The name whose arithmetic code is exactly `input`, or '' when the number
+// is not the code of any name. `input` is below 2^63.
 function decompressMethod(input: bigint): string {
+  if (input === 0n) return '';
   let low = 0, high = 0xffffffff;
   let code = Number(input >> 31n);
   const tail = Number(input & 0x7fffffffn);
@@ -376,22 +381,40 @@ function decompressMethod(input: bigint): string {
 }
 
 /** Encode 1 to 256 ASCII letters, digits and underscores. ASCII case is
- * ignored, including on the SeaHash fallback. A tagged ID is written as
- * `#` and sixteen lowercase hex digits. Invalid text and empty text give 0n. */
+ * ignored, including on the SeaHash fallback. Invalid text and empty text
+ * give 0n.
+ *
+ * A number that is not the code of a name is written as `#` and thirteen
+ * lowercase base32 digits (`a`-`z`, `2`-`7`), most significant first: the
+ * first digit is the top 4 bits, each of the others 5 bits. Only such a
+ * number is accepted in that form: `#` text for zero, or for a number that has a name, gives 0n. So every
+ * nonzero number has exactly one text, and
+ * `methodToNumber(numberToMethod(n)) === n` for every n. */
 export function methodToNumber(name: string): bigint {
   if (!name.length || name.length > MAX_LENGTH) return 0n;
-  if (name[0] === '#') return /^#[89a-f][0-9a-f]{15}$/.test(name) ? BigInt('0x' + name.slice(1)) : 0n;
+  if (name[0] === '#') {
+    if (!/^#[a-p][a-z2-7]{12}$/.test(name)) return 0n;
+    let value = 0n;
+    for (let i = 1; i < 14; ++i) value = (value << 5n) | BigInt(BASE32.indexOf(name[i]));
+    // The name is the only text of a number that has one.
+    return isHashName(value) || !decompressMethod(value) ? value : 0n;
+  }
   if (/[^a-zA-Z0-9_]/.test(name)) return 0n;
   const canonical = name.toLowerCase();
   return compressMethod(canonical) || (seahash(canonical) | HASH_BIT);
 }
 
-/** The canonical method name or tagged hex ID. Zero and malformed
- * arithmetic codes produce the empty string. */
+/** The one text of a method number: the empty string for zero, the
+ * canonical lowercase name when the number is the code of a name, and `#`
+ * followed by the number's thirteen lowercase base32 digits otherwise. */
 export function numberToMethod(number: bigint): string {
   const input = asU64(number);
   if (input === 0n) return '';
-  return isHashName(input) ? '#' + input.toString(16) : decompressMethod(input);
+  const name = isHashName(input) ? '' : decompressMethod(input);
+  if (name) return name;
+  let text = '';
+  for (let shift = 0n; shift < 64n; shift += 5n) text = BASE32[Number((input >> shift) & 31n)] + text;
+  return '#' + text;
 }
 
 /** Whether the method ID has the SeaHash tag. */

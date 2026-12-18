@@ -9,6 +9,7 @@ missing members.
 import collections
 import dataclasses
 import enum
+import random
 import unittest
 from dataclasses import dataclass
 from typing import Annotated, Any, Dict, List, Optional, Tuple, Union
@@ -28,10 +29,15 @@ def refused(case: unittest.TestCase, run: Any, kind: Any = psio.PsioError) -> ps
 
 # ── Name coders ──────────────────────────────────────────────────────────────
 
+def base32_text(number: int) -> str:
+    """``#``, the top 4 bits, then twelve groups of 5 bits, in lowercase RFC 4648 base32."""
+    return "#" + "".join("abcdefghijklmnopqrstuvwxyz234567"[number >> shift & 31] for shift in range(60, -1, -5))
+
+
 class Names(unittest.TestCase):
     def test_every_row(self) -> None:
         fx = fixture("name-vectors.json")
-        self.assertEqual(fx["version"], 1)
+        self.assertEqual(fx["version"], 2)
         hashed = compressed = named = 0
         for text, method_number, method_text, name_number, name_text in fx["names"]:
             n = psio.method_to_number(text)
@@ -43,7 +49,10 @@ class Names(unittest.TestCase):
                 self.assertEqual(psio.method_to_number(psio.number_to_method(n)), n, text)
                 hashed += psio.is_hash_name(n)
                 compressed += not psio.is_hash_name(n)
-                self.assertEqual(psio.number_to_method(n).startswith("#"), psio.is_hash_name(n), text)
+                if psio.is_hash_name(n):
+                    self.assertEqual(psio.number_to_method(n), base32_text(n), text)
+                elif not text.startswith("#"):
+                    self.assertEqual(psio.number_to_method(n), text.lower(), text)
             m = psio.name_to_number(text)
             self.assertEqual(str(m), name_number, f"name_to_number({text!r})")
             self.assertEqual(psio.number_to_name(m), name_text, text)
@@ -53,10 +62,11 @@ class Names(unittest.TestCase):
                 named += 1
         for number, method_text, name_text in fx["numbers"]:
             self.assertEqual(psio.number_to_method(int(number)), method_text, number)
+            self.assertEqual(psio.method_to_number(method_text), int(number), number)
             self.assertEqual(psio.number_to_name(int(number)), name_text, number)
         print(f"name-vectors.json: names={len(fx['names'])} numbers={len(fx['numbers'])} "
               f"(method numbers: compressed={compressed} hash={hashed}; identifier names with a number={named})")
-        self.assertEqual((len(fx["names"]), len(fx["numbers"])), (1538, 617))
+        self.assertEqual((len(fx["names"]), len(fx["numbers"])), (1570, 685))
         self.assertGreater(min(hashed, compressed, named), 100)
 
     def test_the_rules(self) -> None:
@@ -65,13 +75,13 @@ class Names(unittest.TestCase):
         self.assertEqual(psio.number_to_method(psio.method_to_number("Close_P2P")), "close_p2p")
         n = psio.method_to_number("someVeryLongMethodNameThatHashes")
         self.assertTrue(psio.is_hash_name(n))
-        self.assertEqual(psio.number_to_method(n), "#d1a24054a986cd32")
-        self.assertEqual(psio.method_to_number("#d1a24054a986cd32"), n)
+        self.assertEqual(psio.number_to_method(n), "#ndisaksuyntjs")
+        self.assertEqual(psio.method_to_number("#ndisaksuyntjs"), n)
+        self.assertEqual(psio.method_to_number("#d1a24054a986cd32"), 0)        # the hex form of version 1
         self.assertEqual(psio.method_to_number("someverylongmethodnamethathashes"), n)
         self.assertTrue(psio.is_hash_name(psio.method_to_number("a" * 256)))
         self.assertEqual(psio.method_to_number("a" * 257), 0)
-        self.assertEqual(psio.method_to_number("#7000000000000000"), 0)
-        self.assertEqual(psio.method_to_number("#F000000000000000"), 0)
+        self.assertEqual(psio.method_to_number("#NDISAKSUYNTJS"), 0)
         short = psio.method_to_number("transfer")
         self.assertFalse(psio.is_hash_name(short))
         self.assertEqual(psio.number_to_method(short), "transfer")
@@ -90,6 +100,54 @@ class Names(unittest.TestCase):
                 psio.number_to_name(bad)  # type: ignore[arg-type]
             with self.assertRaises((ValueError, TypeError)):
                 psio.number_to_method(bad)  # type: ignore[arg-type]
+
+    def test_every_method_number_has_one_text_that_reads_back(self) -> None:
+        top = (1 << 64) - 1
+        self.assertEqual(psio.method_to_number(""), 0)
+        self.assertEqual(psio.number_to_method(0), "")
+        # Accepted: numbers that are no name's, with bit 63 clear or set.
+        for number in (1, (1 << 63) - 1, 0x0123456789ABCDEF, 0x77E0000000000001, 1 << 63, top):
+            text = base32_text(number)
+            self.assertEqual(psio.method_to_number(text), number, text)
+            self.assertEqual(psio.number_to_method(number), text)
+        # Refused: the number has a name, which is its only text.
+        transfer = psio.method_to_number("transfer")
+        self.assertEqual(transfer, 0x77E0000000000000)
+        self.assertEqual(psio.method_to_number("#hpyaaaaaaaaaa"), 0)
+        self.assertEqual(psio.method_to_number("#eqhwqehm2aaaa"), 0)  # getsymboltype
+        self.assertEqual(psio.number_to_method(transfer), "transfer")
+        self.assertEqual([base32_text(n) for n in (1, top, 0xD1A24054A986CD32)],
+                         ["#aaaaaaaaaaaab", "#p777777777777", "#ndisaksuyntjs"])
+        # Refused: zero, upper case, a first digit past "p" (more than 64 bits), a character outside
+        # a-z and 2-7, twelve or fourteen digits, and the sixteen hex digits of version 1.
+        for refused in ("#aaaaaaaaaaaaa", "#H777777777777", "#aaaaaaaaaaaaB", "#q777777777777", "#7aaaaaaaaaaaa",
+                        "#aaaaaaaaaaaa1", "#aaaaaaaaaaaa0", "#aaaaaaaaaaaa8", "#aaaaaaaaaaaa_", "#aaaaaaaaaaaaé",
+                        "#aaaaaaaaaaab", "#aaaaaaaaaaaaab", "#aaaaaaaaaaaab\n",
+                        "#0000000000000001", "#ffffffffffffffff", "#7fffffffffffffff"):
+            self.assertEqual(psio.method_to_number(refused), 0, refused)
+        # The length bound is unchanged.
+        self.assertTrue(psio.is_hash_name(psio.method_to_number("a" * 256)))
+        self.assertEqual(psio.method_to_number("a" * 257), 0)
+
+        def check(number: int) -> None:
+            text = psio.number_to_method(number)
+            self.assertEqual(psio.method_to_number(text), number, (hex(number), text))
+            self.assertEqual(text == "", number == 0)
+            if psio.is_hash_name(number) or text.startswith("#"):
+                self.assertEqual(text, base32_text(number))
+
+        for number in (0, 1, 2, (1 << 63) - 1, 1 << 63, (1 << 63) + 1, top, top - 1):
+            check(number)
+        for bit in range(64):
+            check(1 << bit)
+            check((1 << bit) - 1)
+            check(top << bit & top)
+            check(transfer ^ (1 << bit))
+        rng = random.Random(960)
+        for _ in range(4000):
+            check(rng.getrandbits(64))
+            check(rng.getrandbits(63))
+            check(rng.getrandbits(63) >> rng.randrange(64))
 
 
 # ── sorted / unique / unique_keys ────────────────────────────────────────────

@@ -6,15 +6,16 @@
 //   psio_name_conformance_emit --check <ref.json>  fail unless <ref.json> is
 //                                                  what this build generates
 //
-// { "version": 1,
+// { "version": 2,
 //   "generator": "...",
 //   "names":   [ [text, method_number, method_text, name_number, name_text], ... ],
 //   "numbers": [ [number, method_text, name_text], ... ] }
 //
 // Numbers are decimal strings. `names`: both encoders applied to `text`, and
 // each decoder applied to its encoder's result. `numbers`: both decoders
-// applied to an arbitrary number (most are no name's: the row pins what the
-// decoder writes anyway). The rows are the format of
+// applied to an arbitrary number. Most are no name's. The method text of
+// such a number is '#' and thirteen lowercase base32 digits, which reads
+// back as the number; the identifier text is whatever the decoder writes. The rows are the format of
 // rust/psio/tests/fixtures/compress-name-vectors.json, whose corpus this
 // one starts with.
 #include <psio/compress_name.hpp>
@@ -93,7 +94,33 @@ namespace
           "cpu_min_unit", "get_resources", "frozenAccounts", "regEvIdx", "rowsBySecondary",
           "create_request", "set_paid_occ", "rfx", "esxkx", "qxgbfjzl", "#8000000000000000",
           "#ffffffffffffffff", "#eeeeeeeeeeeeeeee", "#80000000000000AB", "#abc",
-          "#hmlnslheseoypnnpe", "#hmlnslheseoypnnz", "#hmlnslheseoypn-p"};
+          "#hmlnslheseoypnnpe", "#hmlnslheseoypnnz", "#hmlnslheseoypn-p",
+          // '#' and thirteen base32 digits is the text of a number that has
+          // no name, with bit 63 or without: 1, 2^63 - 1, 2^56, 196,
+          // "transfer" + 1, 2^63, 2^64 - 1, a hash, 0x0123456789abcdef.
+          "#aaaaaaaaaaaab", "#h777777777777", "#acaaaaaaaaaaa", "#aaaaaaaaaaage",
+          "#hpyaaaaaaaaab", "#iaaaaaaaaaaaa", "#p777777777777", "#ndisaksuyntjs",
+          "#aci2fm6e2xtpp",
+          // Refused: a number that has a name ("transfer", "getsymboltype"),
+          // zero, upper case, a first digit past 'p' (more than 64 bits), a
+          // character outside the alphabet, twelve or fourteen digits.
+          "#hpyaaaaaaaaaa", "#eqhwqehm2aaaa", "#aaaaaaaaaaaaa", "#Aaaaaaaaaaaab",
+          "#IAAAAAAAAAAAA", "#aaaaaaaaaaaaB", "#qaaaaaaaaaaaa", "#7aaaaaaaaaaaa",
+          "#aaaaaaaaaaaa1", "#aaaaaaaaaaaa0", "#aaaaaaaaaaaa8", "#aaaaaaaaaaaa_",
+          "#aaaaaaaaaaab", "#aaaaaaaaaaaaab",
+          // The sixteen hex digits of the first version are refused as well.
+          "#0000000000000001", "#7fffffffffffffff", "#d1a24054a986cd32", "#0000000000000000"};
+      // The longest name has 256 characters; one more is refused.
+      names.push_back(std::string(256, 'a'));
+      names.push_back(std::string(257, 'a'));
+      names.push_back(std::string(256, 'A'));
+      for (auto size : {256, 257})
+      {
+         std::string s;
+         while (s.size() < static_cast<std::size_t>(size))
+            s += "7Xy2_Qq9abcDef00";
+         names.push_back(s.substr(0, size));
+      }
       std::mt19937_64   rng(12345);
       const std::string a1 = "abcdefghijklmnopqrstuvwxyz", a2 = "abcdefghijklmnopqrstuvwxyz0123456789-",
                         a3 = "eaiotnrslcu", a4 = "abcdefghijklmnopqrstuvwxyz0123456789-_#?AZ";
@@ -108,7 +135,7 @@ namespace
       }
 
       std::ostringstream out;
-      out << "{\n\"version\": 1,\n\"generator\": \"cpp/tests/name_conformance_emit.cpp: C++ "
+      out << "{\n\"version\": 2,\n\"generator\": \"cpp/tests/name_conformance_emit.cpp: C++ "
              "psio::detail::method_to_number / number_to_method (psio/compress_name.hpp) and "
              "psio::name_to_number / number_to_name (psio/name.hpp)\",\n\"names\": [\n";
       std::set<std::string> seen;
@@ -126,7 +153,7 @@ namespace
             die("name_to_number(" + n + ") does not decode to the name");
          if (m != 0 && psio::detail::method_to_number(mt) != m)
             die("method_to_number(" + n + ") is not the number of its own text");
-         if (m != 0 && !psio::detail::is_hash_name(m) && mt != fold(n))
+         if (m != 0 && !psio::detail::is_hash_name(m) && n[0] != '#' && mt != fold(n))
             die("method_to_number(" + n + ") does not decode to the canonical name");
          out << (first ? "" : ",\n") << "[\"" << esc(n) << "\",\"" << m << "\",\"" << esc(mt)
              << "\",\"" << a << "\",\"" << esc(at) << "\"]";
@@ -162,8 +189,16 @@ namespace
             v &= ~(1ull << 63);
          nums.push_back(v);
       }
+      nums.push_back(0);
+      nums.push_back(0x7fffffffffffffffull);
+      nums.push_back(0x77e0000000000000ull);  // "transfer"
+      nums.push_back(0x77e0000000000001ull);
+      for (int i = 0; i < 64; i++)
+         nums.push_back(1ull << i);
       for (auto v : nums)
       {
+         if (psio::detail::method_to_number(psio::detail::number_to_method(v)) != v)
+            die("the method text of " + std::to_string(v) + " does not read back as it");
          out << (first ? "" : ",\n") << "[\"" << v << "\",\""
              << esc(psio::detail::number_to_method(v)) << "\",\"" << esc(psio::number_to_name(v))
              << "\"]";

@@ -539,7 +539,13 @@ fn names_as_numbers() {
     assert_eq!(number_to_name(6697231), "alice");
     assert_eq!(number_to_method(method_to_number("Transfer")), "transfer");
     assert_eq!(number_to_method(method_to_number("List_V2")), "list_v2");
-    // A tagged ID prints as '#' and sixteen lowercase hex digits.
-    assert_eq!(number_to_method(0xa137_3a28_0ea0_2e38), "#a1373a280ea02e38");
-    assert_eq!(method_to_number("#a1373a280ea02e38"), 0xa137_3a28_0ea0_2e38);
+    // A tagged ID prints as '#' and thirteen lowercase base32 digits.
+    assert_eq!(number_to_method(0xa137_3a28_0ea0_2e38), "#kcnz2fahkalry");
+    assert_eq!(method_to_number("#kcnz2fahkalry"), 0xa137_3a28_0ea0_2e38);
+    // So does any other number that is not the code of a name.
+    assert_eq!(number_to_method(1), "#aaaaaaaaaaaab");
+    assert_eq!(method_to_number("#aaaaaaaaaaaab"), 1);
+    // A number that has a name has no other text.
+    assert_eq!(method_to_number("#hpyaaaaaaaaaa"), 0);
+    assert_eq!(number_to_method(0x77e0_0000_0000_0000), "transfer");
 }

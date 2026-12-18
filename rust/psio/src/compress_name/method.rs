@@ -8,6 +8,10 @@ const MAX_LEN: usize = 256;
 const QUARTER: u32 = 1 << 30;
 const HALF: u32 = 1 << 31;
 const ALPHABET: &[u8; 38] = b"\0abcdefghijklmnopqrstuvwxyz0123456789_";
+/// The digits of the `#` text: lowercase RFC 4648 base32.
+const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+/// `#`, one digit for the top 4 bits, twelve digits of 5 bits each.
+const NUMBER_TEXT_LEN: usize = 14;
 
 const fn symbol(ch: u8) -> usize {
     match ch {
@@ -43,7 +47,7 @@ impl Interval {
         self.low = (self.low as u64 + width * start as u64 / total as u64) as u32;
     }
 
-    fn scaled(&self, code: u32, total: u32) -> u32 {
+    const fn scaled(&self, code: u32, total: u32) -> u32 {
         (((code as u64 - self.low as u64 + 1) * total as u64 - 1) / self.width()) as u32
     }
 
@@ -122,7 +126,7 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn new(number: u64) -> Self {
+    const fn new(number: u64) -> Self {
         Self {
             interval: Interval::new(),
             code: (number >> 31) as u32,
@@ -130,11 +134,11 @@ impl Decoder {
         }
     }
 
-    fn scaled(&self, total: u32) -> u32 {
+    const fn scaled(&self, total: u32) -> u32 {
         self.interval.scaled(self.code, total)
     }
 
-    fn consume(&mut self, start: u32, end: u32, total: u32) {
+    const fn consume(&mut self, start: u32, end: u32, total: u32) {
         self.interval.narrow(start, end, total);
         while self.interval.can_shift() {
             if self.interval.defer() {
@@ -265,10 +269,33 @@ const fn compress(mut input: &[u8]) -> u64 {
     }
 }
 
-fn decompress(number: u64) -> String {
+/// A decoded name: the first `len` bytes of `bytes`. A length of zero
+/// means the number is not the code of any name.
+struct Readable {
+    bytes: [u8; MAX_LEN],
+    len: usize,
+}
+
+const NOT_A_NAME: Readable = Readable {
+    bytes: [0; MAX_LEN],
+    len: 0,
+};
+
+/// The name whose arithmetic code is exactly `number`, if there is one.
+/// Constant so that the encoder can ask the question at compile time. Each
+/// pass adds at least one byte, so the loop ends within `MAX_LEN + 1`
+/// passes for every input.
+const fn decompress(number: u64) -> Readable {
+    // No arithmetic code is zero or has bit 63.
+    if number == 0 || is_hash_name(number) {
+        return NOT_A_NAME;
+    }
     let mut decoder = Decoder::new(number);
     let mut previous = 0;
-    let mut name = String::new();
+    let mut name = Readable {
+        bytes: [0; MAX_LEN],
+        len: 0,
+    };
     loop {
         let row = Row::new(previous);
         let value = decoder.scaled(row.total());
@@ -282,10 +309,10 @@ fn decompress(number: u64) -> String {
         }
         if next == 0 {
             // Reject alternate segmentations and nonzero padding.
-            return if !name.is_empty() && compress(name.as_bytes()) == number {
+            return if name.len != 0 && compress(name.bytes.split_at(name.len).0) == number {
                 name
             } else {
-                String::new()
+                NOT_A_NAME
             };
         }
         decoder.consume(start, end, row.total());
@@ -294,16 +321,22 @@ fn decompress(number: u64) -> String {
             let count = WORD_COUNT as u32;
             let index = decoder.scaled(count);
             decoder.consume(index, index + 1, count);
-            let word = dictionary_word(index as usize);
-            if name.len() + word.len() > MAX_LEN {
-                return String::new();
+            let word = dictionary_word(index as usize).as_bytes();
+            if name.len + word.len() > MAX_LEN {
+                return NOT_A_NAME;
             }
-            name.push_str(word);
+            let mut i = 0;
+            while i < word.len() {
+                name.bytes[name.len] = word[i];
+                name.len += 1;
+                i += 1;
+            }
         } else {
-            if name.len() == MAX_LEN {
-                return String::new();
+            if name.len == MAX_LEN {
+                return NOT_A_NAME;
             }
-            name.push(ALPHABET[next] as char);
+            name.bytes[name.len] = ALPHABET[next];
+            name.len += 1;
         }
     }
 }
@@ -344,31 +377,41 @@ const fn seahash(input: &[u8]) -> u64 {
 }
 
 /// Encode 1 to 256 ASCII letters, digits and underscores. ASCII case is
-/// ignored even on the SeaHash fallback. A tagged ID is written as `#`
-/// and sixteen lowercase hex digits. Invalid text and empty text give 0.
+/// ignored even on the SeaHash fallback. Invalid text and empty text give 0.
 ///
-/// For every returned number `n`, `method_to_number(&number_to_method(n)) == n`.
+/// A number that is not the code of a name is written as `#` and thirteen
+/// lowercase base32 digits (`a`-`z`, `2`-`7`), most significant first: the
+/// first digit is the top 4 bits, each of the others 5 bits. Only such a
+/// number is accepted in that form: `#` text for zero, or for a number that
+/// has a name, gives 0. So every nonzero number has exactly one text.
+///
+/// For every `n`, `method_to_number(&number_to_method(n)) == n`.
 pub const fn method_to_number(name: &str) -> u64 {
     let input = name.as_bytes();
     if input.is_empty() || input.len() > MAX_LEN {
         return 0;
     }
     if input[0] == b'#' {
-        if input.len() != 17 {
+        if input.len() != NUMBER_TEXT_LEN {
             return 0;
         }
         let mut id = 0u64;
         let mut i = 1;
-        while i < 17 {
-            let nibble = match input[i] {
-                b'0'..=b'9' => input[i] - b'0',
-                b'a'..=b'f' => input[i] - b'a' + 10,
+        while i < NUMBER_TEXT_LEN {
+            let digit = match input[i] {
+                b'a'..=b'z' => input[i] - b'a',
+                b'2'..=b'7' => input[i] - b'2' + 26,
                 _ => return 0,
             };
-            id = (id << 4) | nibble as u64;
+            // The first digit holds only the top four bits.
+            if i == 1 && digit > 15 {
+                return 0;
+            }
+            id = (id << 5) | digit as u64;
             i += 1;
         }
-        return if is_hash_name(id) { id } else { 0 };
+        // The name is the only text of a number that has one.
+        return if decompress(id).len == 0 { id } else { 0 };
     }
 
     // Validate the entire input before allowing a fallback, including
@@ -397,14 +440,25 @@ pub const fn is_hash_name(number: u64) -> bool {
     number & HASH_BIT != 0
 }
 
-/// The canonical lowercase name or `#` followed by sixteen lowercase hex
-/// digits. Zero and malformed arithmetic codes produce the empty string.
+/// The one text of a method number: the empty string for zero, the
+/// canonical lowercase name when the number is the code of a name, and `#`
+/// followed by the number's thirteen lowercase base32 digits otherwise.
 pub fn number_to_method(number: u64) -> String {
     if number == 0 {
-        String::new()
-    } else if is_hash_name(number) {
-        format!("#{number:016x}")
+        return String::new();
+    }
+    let name = decompress(number);
+    if name.len == 0 {
+        let mut text = String::with_capacity(NUMBER_TEXT_LEN);
+        text.push('#');
+        text.push(BASE32[(number >> 60) as usize] as char);
+        let mut shift = 60;
+        while shift != 0 {
+            shift -= 5;
+            text.push(BASE32[(number >> shift) as usize & 31] as char);
+        }
+        text
     } else {
-        decompress(number)
+        name.bytes[..name.len].iter().map(|&b| b as char).collect()
     }
 }

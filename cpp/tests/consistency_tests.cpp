@@ -210,15 +210,16 @@ TEST_CASE("method_to_number: compressed only when the number decodes to the name
    constexpr auto fallback = method_to_number("someVeryLongMethodNameThatHashes");
    static_assert(is_hash_name(fallback) && fallback == 0xd1a24054a986cd32ull);
    static_assert(method_to_number("someverylongmethodnamethathashes") == fallback);
-   CHECK(number_to_method(fallback) == "#d1a24054a986cd32");
-   static_assert(method_to_number("#d1a24054a986cd32") == fallback);
+   CHECK(number_to_method(fallback) == "#ndisaksuyntjs");
+   static_assert(method_to_number("#ndisaksuyntjs") == fallback);
    static_assert(method_to_number("#") == 0 && method_to_number("#abc") == 0 &&
-                 method_to_number("#800000000000000A") == 0 &&
-                 method_to_number("#7fffffffffffffff") == 0);
+                 method_to_number("#NDISAKSUYNTJS") == 0 &&
+                 method_to_number("#d1a24054a986cd32") == 0);
    static_assert(method_to_number("") == 0 && method_to_number("a-b") == 0);
    CHECK(is_hash_name(method_to_number(std::string(256, 'z'))));
    CHECK(method_to_number(std::string(257, 'z')) == 0);
-   CHECK(number_to_method(method_to_number("getSymbolType") | 1).empty());
+   // A number that is not the code of a name: its text is its base32 digits.
+   CHECK(number_to_method(method_to_number("getSymbolType") | 1) == "#eqhwqehm2aaab");
 
    std::uint64_t     state = 0x2545f4914f6cdd1dull;
    const std::string alphabet = "abcdefghijklmnopqrstuvwxyzABCXYZ_019";
@@ -245,6 +246,81 @@ TEST_CASE("method_to_number: compressed only when the number decodes to the name
          if (number_to_method(number) != canonical)
             FAIL("method_to_number(" << text << ") decodes to " << number_to_method(number));
       }
+   }
+}
+
+TEST_CASE("method_to_number: every number has one text that reads back", "[consistency][name]")
+{
+   using namespace psio::detail;
+   // Accepted: numbers that are no name's, with bit 63 clear or set. The
+   // '#' form is decided in a constant expression too.
+   static_assert(method_to_number("#aaaaaaaaaaaab") == 1);
+   static_assert(method_to_number("#h777777777777") == 0x7fffffffffffffffull);
+   static_assert(method_to_number("#aci2fm6e2xtpp") == 0x0123456789abcdefull);
+   static_assert(method_to_number("#hpyaaaaaaaaab") == 0x77e0000000000001ull);
+   static_assert(method_to_number("#iaaaaaaaaaaaa") == 0x8000000000000000ull);
+   static_assert(method_to_number("#p777777777777") == 0xffffffffffffffffull);
+   // Refused: the number has a name, which is its only text.
+   static_assert(method_to_number("transfer") == 0x77e0000000000000ull);
+   static_assert(method_to_number("#hpyaaaaaaaaaa") == 0);
+   static_assert(method_to_number("#eqhwqehm2aaaa") == 0);  // getsymboltype
+   // Refused: zero, upper-case digits, a first digit past 'p' (more than 64
+   // bits), a character outside a-z and 2-7, twelve or fourteen digits, and
+   // the sixteen hex digits of the first version.
+   static_assert(method_to_number("#aaaaaaaaaaaaa") == 0);
+   static_assert(method_to_number("#H777777777777") == 0 && method_to_number("#aaaaaaaaaaaaB") == 0);
+   static_assert(method_to_number("#q777777777777") == 0 && method_to_number("#7aaaaaaaaaaaa") == 0);
+   static_assert(method_to_number("#aaaaaaaaaaaa1") == 0 && method_to_number("#aaaaaaaaaaaa8") == 0);
+   static_assert(method_to_number("#aaaaaaaaaaab") == 0 && method_to_number("#aaaaaaaaaaaaab") == 0);
+   static_assert(method_to_number("#0000000000000001") == 0 &&
+                 method_to_number("#ffffffffffffffff") == 0);
+   static_assert(methods::readable(0x77e0000000000000ull) && !methods::readable(0) &&
+                 !methods::readable(1) && !methods::readable(0xffffffffffffffffull));
+   CHECK(number_to_method(0).empty());
+   CHECK(method_to_number("") == 0);
+   CHECK(number_to_method(1) == "#aaaaaaaaaaaab");
+   CHECK(number_to_method(0xffffffffffffffffull) == "#p777777777777");
+   CHECK(number_to_method(0x77e0000000000000ull) == "transfer");
+   CHECK(is_hash_name(method_to_number(std::string(256, 'a'))));
+   CHECK(method_to_number(std::string(257, 'a')) == 0);
+
+   auto hex = [](std::uint64_t number)
+   {
+      // '#', the top 4 bits, then twelve groups of 5 bits.
+      std::string text = "#";
+      for (int shift = 60; shift >= 0; shift -= 5)
+         text += "abcdefghijklmnopqrstuvwxyz234567"[(number >> shift) & 31];
+      return text;
+   };
+   auto check = [&](std::uint64_t number)
+   {
+      const auto text = number_to_method(number);
+      if (method_to_number(text) != number)
+         FAIL(hex(number) << " has the text " << text << ", which reads back as "
+                          << method_to_number(text));
+      if (text.empty() != (number == 0))
+         FAIL(hex(number) << " has the text " << text);
+      if ((is_hash_name(number) || (!text.empty() && text[0] == '#')) && text != hex(number))
+         FAIL(hex(number) << " has the text " << text);
+   };
+   const std::uint64_t top = ~std::uint64_t{0}, transfer = 0x77e0000000000000ull;
+   for (std::uint64_t number : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{2}, top >> 1,
+                                (top >> 1) + 1, (top >> 1) + 2, top, top - 1})
+      check(number);
+   for (unsigned bit = 0; bit < 64; ++bit)
+   {
+      check(std::uint64_t{1} << bit);
+      check((std::uint64_t{1} << bit) - 1);
+      check(top << bit);
+      check(transfer ^ (std::uint64_t{1} << bit));
+   }
+   std::uint64_t state = 0x2545f4914f6cdd1dull;
+   for (unsigned i = 0; i < 100000; ++i)
+   {
+      state ^= state << 13, state ^= state >> 7, state ^= state << 17;
+      check(state);
+      check(state >> (i % 64));
+      check(state & (top >> 1));
    }
 }
 

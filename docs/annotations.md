@@ -2859,9 +2859,15 @@ static_assert(psio::detail::method_to_number("#abc") == 0);   // malformed hash 
 CHECK(psio::number_to_name(6697231) == "alice");
 CHECK(psio::detail::number_to_method(psio::detail::method_to_number("Transfer")) == "transfer");
 CHECK(psio::detail::number_to_method(psio::hash_name("List_V2")) == "list_v2");
-// A tagged ID prints as '#' and sixteen lowercase hex digits.
-CHECK(psio::detail::number_to_method(0xa1373a280ea02e38ull) == "#a1373a280ea02e38");
-CHECK(psio::detail::method_to_number("#a1373a280ea02e38") == 0xa1373a280ea02e38ull);
+// A tagged ID prints as '#' and thirteen lowercase base32 digits.
+CHECK(psio::detail::number_to_method(0xa1373a280ea02e38ull) == "#kcnz2fahkalry");
+CHECK(psio::detail::method_to_number("#kcnz2fahkalry") == 0xa1373a280ea02e38ull);
+// So does any other number that is not the code of a name.
+CHECK(psio::detail::number_to_method(1) == "#aaaaaaaaaaaab");
+CHECK(psio::detail::method_to_number("#aaaaaaaaaaaab") == 1);
+// A number that has a name has no other text.
+CHECK(psio::detail::method_to_number("#hpyaaaaaaaaaa") == 0);
+CHECK(psio::detail::number_to_method(0x77e0000000000000ull) == "transfer");
 ```
 
 - `psio::name_to_number(text)` in `psio/name.hpp` returns an identifier's
@@ -2871,8 +2877,14 @@ CHECK(psio::detail::method_to_number("#a1373a280ea02e38") == 0xa1373a280ea02e38u
   accepts 1 through 256 ASCII letters, digits and underscores. It
   lowercases letters and preserves digits and underscores. When a full
   code exceeds 63 bits, the method ID uses SeaHash of the lowercase
-  spelling with bit 63 set. `number_to_method` returns a readable name
-  or `#` followed by the tagged ID's sixteen lowercase hex digits.
+  spelling with bit 63 set.
+- `number_to_method` gives every number one text that reads back as the
+  number. Zero gives the empty string. A number that is the code of a
+  name gives the name. Every other number, with bit 63 set or clear,
+  gives `#` followed by thirteen lowercase base32 digits (`a`-`z`,
+  `2`-`7`): the first is the top 4 bits, each of the others 5 bits.
+  `method_to_number` accepts that `#` form only for a number that has no
+  name. For zero and for a number that has a name it gives 0.
   Invalid input, including malformed hash text, gives 0.
 - `psio::hash_name` in `psio/get_type_name.hpp` calls the method encoder.
   `psio::is_compressed_name` checks whether the high bit is clear.
