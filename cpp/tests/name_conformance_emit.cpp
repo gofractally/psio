@@ -60,10 +60,9 @@ namespace
    }
    std::string fold(const std::string& s)
    {
-      using M = psio::detail::func_model;
       std::string o;
       for (unsigned char c : s)
-         o += M::symbol_to_char[M::char_to_symbol[c]];
+         o += char(c >= 'A' && c <= 'Z' ? c + 32 : c);
       return o;
    }
 
@@ -92,8 +91,8 @@ namespace
           // either case, with '_' and digits; hash texts, well-formed or not.
           "getSymbolType", "getsymboltype", "getsymboltyp", "checkFirstAuth", "removeCallback",
           "cpu_min_unit", "get_resources", "frozenAccounts", "regEvIdx", "rowsBySecondary",
-          "create_request", "set_paid_occ", "rfx", "esxkx", "qxgbfjzl", "#hmlnslheseoypnnp",
-          "#HMLNSLHESEOYPNNP", "#eeeeeeeeeeeeeeee", "#eeeeeeeeeeeeeeae", "#abc",
+          "create_request", "set_paid_occ", "rfx", "esxkx", "qxgbfjzl", "#8000000000000000",
+          "#ffffffffffffffff", "#eeeeeeeeeeeeeeee", "#80000000000000AB", "#abc",
           "#hmlnslheseoypnnpe", "#hmlnslheseoypnnz", "#hmlnslheseoypn-p"};
       std::mt19937_64   rng(12345);
       const std::string a1 = "abcdefghijklmnopqrstuvwxyz", a2 = "abcdefghijklmnopqrstuvwxyz0123456789-",
@@ -160,7 +159,7 @@ namespace
          if (i % 3 == 0)
             v >>= (rng() % 56);
          if (i % 5 == 0)
-            v &= ~(1ull << 56);
+            v &= ~(1ull << 63);
          nums.push_back(v);
       }
       for (auto v : nums)

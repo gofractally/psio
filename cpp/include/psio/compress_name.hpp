@@ -33,551 +33,285 @@ https://marknelson.us/posts/2014/10/19/data-compression-with-arithmetic-coding.h
 change based on the prior element.
 
 */
-#pragma once
-//
-// psio/compress_name.hpp — method-name compressor (port of
-// psio/compress_name.hpp).
-//
-// Encodes pure-letter (a-z) method-name strings into a 64-bit integer
-// via context-dependent arithmetic coding.  Distinct from psio::name
-// (which encodes general identifiers including digits and hyphen): the
-// alphabet is 27 symbols (lowercase a-z + terminator), the frequency
-// tables are tuned for method-name n-gram statistics, and the wire
-// format is **not** interchangeable with psio::name.
-//
-// Public API (psio::detail):
-//   method_to_number(string_view) → u64
-//   number_to_method(u64)         → std::string
-//   is_hash_name(u64)             → true when input did not compress
-//                                    (bit 56 set; the u64 carries a
-//                                    fallback hash, not arithmetic-
-//                                    coded bits).
-//
-// The frequency tables below are those of psio v1 and are the
-// authoritative source. A name is given its compressed number only when
-// that number decodes back to the name; v1 kept a cut-off code for names
-// whose code overflowed 64 bits (see method_to_number).
-
+#include <algorithm>
 #include <cstdint>
-#include <limits>
+#include <iterator>
+#include <psio/detail/method_model.hpp>
 #include <string>
+#include <string_view>
 
-namespace psio
+namespace psio::detail
 {
-   namespace detail
+   inline constexpr std::uint64_t seahash(std::string_view input)
    {
-      struct func_model
+      auto g = [](std::uint64_t x)
       {
-         typedef uint32_t           code_value;
-         static constexpr const int code_value_bits =
-             (std::numeric_limits<code_value>::digits + 3) / 2;
-         static constexpr const int FREQUENCY_BITS =
-             std::numeric_limits<code_value>::digits - code_value_bits;
-
-         static constexpr const int  PRECISION = std::numeric_limits<code_value>::digits;
-         static constexpr code_value MAX_CODE  = (code_value(1) << code_value_bits) - 1;
-         //  static constexpr code_value MAX_FREQ      = (code_value(1) <<
-         //  FREQUENCY_BITS) - 1;
-         static constexpr code_value ONE_FOURTH = code_value(1) << (code_value_bits - 2);
-         ;
-         static constexpr code_value ONE_HALF      = 2 * ONE_FOURTH;
-         static constexpr code_value THREE_FOURTHS = 3 * ONE_FOURTH;
-         static constexpr int        model_width   = 27;
-
-         struct prob
+         std::uint64_t p = 0x6eed0e9da4d94a4fu;
+         x *= p;
+         x = x ^ ((x >> 32) >> (x >> 60));
+         x *= p;
+         return x;
+      };
+      std::uint64_t state[4] = {0x16f11fe89b0d677cu, 0xb480a793d8e6c86cu, 0x6fe2e5aaf078ebc9u,
+                                0x14f994a4c5259381u};
+      for (std::size_t i = 0; i < input.size(); i += 8)
+      {
+         std::uint64_t n     = 0;
+         auto          bytes = std::min(input.size() - i, std::size_t{8});
+         for (std::size_t j = 0; j < bytes; ++j)
          {
-            code_value low;
-            code_value high;
-            code_value count;
+            n += static_cast<std::uint64_t>(static_cast<std::uint8_t>(input[i + j])) << (j * 8);
+         }
+         auto& item = state[(i / 8) % 4];
+         item       = g(item ^ n);
+      }
+      return g(state[0] ^ state[1] ^ state[2] ^ state[3] ^ input.size());
+   }
+
+   namespace methods
+   {
+      inline constexpr std::uint64_t    tag       = std::uint64_t{1} << 63;
+      inline constexpr unsigned         max_size  = 256;
+      inline constexpr unsigned         num_words = std::size(offsets) - 1;
+      inline constexpr unsigned         escape    = 38;
+      inline constexpr std::string_view alphabet  = "abcdefghijklmnopqrstuvwxyz0123456789_";
+      inline constexpr std::string_view hex       = "0123456789abcdef";
+
+      constexpr std::string_view word(unsigned index)
+      {
+         return {dictionary + offsets[index], std::size_t(offsets[index + 1] - offsets[index])};
+      }
+
+      // Every token has at least three bytes. Search only the bucket of
+      // words with the same two-byte prefix, keeping the longest match.
+      constexpr unsigned match(std::string_view input)
+      {
+         if (input.size() < 3)
+            return num_words;
+         unsigned key    = input[0] * 256 + input[1];
+         auto     prefix = [](unsigned i)
+         {
+            auto p = dictionary + offsets[i];
+            return unsigned(p[0] * 256 + p[1]);
          };
-
-         constexpr func_model() {}
-
-         constexpr inline prob getProbability(int c)
+         unsigned first = 0, last = num_words;
+         while (first < last)
          {
-            auto cumulative_frequency = model_cf[m_last_byte];
-            prob p                    = {cumulative_frequency[c], cumulative_frequency[c + 1],
-                                         cumulative_frequency[model_width]};
-            update(c);
-            return p;
+            auto mid = (first + last) / 2;
+            if (prefix(mid) < key)
+               first = mid + 1;
+            else
+               last = mid;
          }
+         unsigned best = num_words;
+         for (unsigned i = first; i < num_words && prefix(i) == key; ++i)
+            if (input.starts_with(word(i)))
+               best = i;  // Lexicographic order puts an extension after its prefix.
+         return best;
+      }
 
-         constexpr inline prob getChar(code_value scaled_value, int& c)
+      struct Row
+      {
+         const std::uint8_t* data;
+         constexpr unsigned  total() const { return data[20] + (data[21] << 8); }
+         constexpr unsigned  weight(unsigned i) const
          {
-            auto cumulative_frequency = model_cf[m_last_byte];
-
-            for (int i = 0; i < model_width; i++)
-               if (scaled_value < cumulative_frequency[i + 1])
-               {
-                  c      = i;
-                  prob p = {cumulative_frequency[i], cumulative_frequency[i + 1],
-                            cumulative_frequency[model_width]};
-                  if (p.count == 0)
-                  {
-                     c = char_to_symbol[0];
-                     update(c);
-                     return prob{0, 1, 1};
-                  }
-                  update(c);
-                  return p;
-               }
-            c = char_to_symbol[0];
-            return prob{0, 1, 1};
+            return 1u << ((data[i / 2] >> (4 * (i % 2))) & 15);
          }
-         constexpr code_value getCount() { return model_cf[m_last_byte][model_width]; }
-
-         static constexpr uint32_t symbol_count      = 27;
-         static constexpr char    symbol_to_char[27] = {0,   'e', 'a', 'i', 'o', 't', 'n', 'r', 's',
-                                                        'l', 'c', 'u', 'h', 'd', 'p', 'm', 'y', 'g',
-                                                        'b', 'f', 'w', 'v', 'k', 'z', 'x', 'q', 'j'};
-         static constexpr uint8_t char_to_symbol[256] = {
-             0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, 0,  0,  0,  0,
-             0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, 0,  0,  0,  0,
-             0,  0,  0,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 0,  0,  0,  0, 0,  0,  0,  2,
-             18, 10, 13, 1,  19, 17, 12, 3,  26, 22, 9,  15, 6,  4,  14, 25, 7,  8, 5,  11, 21, 20,
-             24, 16, 23, 0,  0,  0,  0,  25, 0,  2,  18, 10, 13, 1,  19, 17, 12, 3, 26, 22, 9,  15,
-             6,  4,  14, 25, 7,  8,  5,  11, 21, 20, 24, 16, 23, 0,  0,  0,  0,  0, 0,  0,  0,  0,
-             0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, 0,  0,  0,  0,
-             0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, 0,  0,  0,  0,
-             0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, 0,  0,  0,  0,
-             0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, 0,  0,  0,  0,
-             0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, 0,  0,  0,  0,
-             0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0};
-         static constexpr uint16_t model_cf[27][28] = {
-             {0,     0,     1956,  4146,  6063,  7423,  9305,  10276, 11226, 13687,
-              14907, 16131, 17056, 18369, 19922, 21644, 23210, 24604, 25065, 26398,
-              28475, 30408, 31395, 31725, 32367, 32402, 32623, 32767},
-             {0,     4880,  5243,  6669,  7714,  8472,  9634,  11619, 15233, 16738,
-              18031, 18650, 18993, 20913, 22653, 25217, 25802, 26404, 26589, 28244,
-              29312, 31398, 31845, 32080, 32183, 32478, 32695, 32767},
-             {0,     1737,  2901,  3020,  3666,  3734,  8543,  12634, 15523, 17208,
-              21367, 22949, 23407, 24602, 25562, 26470, 28001, 28323, 29045, 30727,
-              31040, 31251, 32084, 32387, 32496, 32598, 32745, 32767},
-             {0,     1420,  3454,  4922,  5132,  6751,  9959,  13993, 14547, 18653,
-              20482, 23055, 23598, 23956, 25067, 25566, 27966, 27973, 28483, 29334,
-              29844, 30620, 31685, 31882, 32375, 32425, 32757, 32767},
-             {0,     4209,  5209,  5503,  5994,  6779,  9809,  13734, 16394, 17728,
-              20734, 21636, 23733, 24071, 24785, 26194, 28482, 28566, 29403, 30186,
-              30894, 31383, 32100, 32294, 32382, 32531, 32744, 32767},
-             {0,     6157,  9213,  10380, 13294, 15931, 16600, 16829, 17987, 18142,
-              18574, 18667, 19055, 21787, 22406, 24449, 24772, 25604, 25663, 29173,
-              30781, 31791, 31995, 32219, 32350, 32610, 32748, 32767},
-             {0,     4891,  8913,  10772, 13035, 15218, 19118, 19893, 20080, 21202,
-              22114, 23568, 23895, 24392, 26546, 26760, 27744, 28021, 30534, 31037,
-              31376, 31650, 32250, 32490, 32548, 32565, 32709, 32767},
-             {0,     4689,  9532,  12839, 16144, 19335, 21427, 21880, 22583, 23728,
-              24811, 25404, 25957, 26777, 27443, 28035, 29213, 30179, 30481, 31447,
-              31666, 31782, 32303, 32484, 32510, 32511, 32751, 32767},
-             {0,     5750,  9495,  10402, 12127, 13082, 19468, 19684, 19710, 21681,
-              23775, 24600, 25576, 26982, 27084, 27953, 30214, 30492, 30515, 30947,
-              31019, 31446, 31709, 31847, 31884, 31884, 32761, 32767},
-             {0,     1827,  5418,  7243,  11598, 13806, 14484, 14972, 15432, 15532,
-              16785, 16863, 17441, 18465, 19298, 23066, 24626, 26449, 26523, 27067,
-              29601, 31460, 31683, 32257, 32266, 32312, 32318, 32767},
-             {0,     3085,  6902,  11386, 13498, 18692, 21202, 21246, 22818, 22950,
-              23980, 24484, 25962, 30168, 30176, 30181, 30391, 31287, 31288, 31293,
-              31294, 31297, 31592, 32703, 32712, 32712, 32767, 32767},
-             {0,     1460,  2488,  3382,  4190,  4382,  7997,  13589, 16710, 21209,
-              25118, 26178, 26204, 26432, 27181, 28387, 30216, 30257, 30864, 31867,
-              32177, 32219, 32374, 32455, 32551, 32617, 32754, 32767},
-             {0,     3497,  9469,  11581, 13649, 15750, 19606, 19858, 20362, 20409,
-              23728, 23738, 24110, 26020, 26170, 26284, 28241, 29240, 29247, 29296,
-              29442, 29819, 30442, 30559, 30604, 30604, 32763, 32767},
-             {0,     7725,  13656, 15552, 18212, 19436, 22322, 22566, 23251, 23443,
-              26247, 26267, 26704, 26809, 27460, 27622, 29567, 30839, 30969, 31225,
-              31379, 31448, 32114, 32127, 32143, 32143, 32739, 32767},
-             {0,     3654,  6677,  7904,  9941,  12843, 16232, 16550, 19915, 20300,
-              22842, 22898, 23406, 25127, 25246, 25931, 27743, 28101, 28153, 28321,
-              29252, 31975, 32243, 32396, 32480, 32494, 32721, 32767},
-             {0,     2259,  4242,  6358,  8676,  10453, 10663, 11361, 12343, 12503,
-              13022, 13049, 13568, 15061, 16673, 21204, 22114, 23775, 23801, 26743,
-              28089, 29382, 31518, 31992, 32482, 32634, 32711, 32767},
-             {0,     8569,  10926, 11269, 11458, 12219, 15419, 15811, 16168, 19632,
-              21864, 22233, 22272, 23584, 23897, 24563, 27086, 27677, 27838, 30347,
-              30897, 31720, 32305, 32316, 32374, 32410, 32766, 32767},
-             {0,     5421,  10228, 13261, 16435, 18453, 18538, 19596, 22477, 22749,
-              25180, 25189, 26615, 28325, 28370, 28391, 28704, 29610, 30232, 30341,
-              30376, 30446, 32750, 32760, 32764, 32764, 32765, 32767},
-             {0,     3536,  8233,  9248,  10667, 11916, 16198, 16366, 17262, 17620,
-              22341, 22384, 23103, 23432, 24178, 24653, 27955, 28446, 28462, 29156,
-              29914, 30860, 31440, 31618, 31718, 31718, 32711, 32767},
-             {0,     6957,  8777,  9282,  11114, 12083, 14679, 14746, 15172, 16789,
-              19423, 19431, 20076, 20456, 21353, 21603, 22831, 23934, 24047, 24077,
-              26986, 30996, 32258, 32271, 32421, 32421, 32764, 32767},
-             {0,     4391,  7270,  8148,  9018,  9499,  14426, 14654, 14752, 18571,
-              23671, 23681, 23696, 24591, 24714, 24801, 27775, 27825, 27830, 30016,
-              30215, 30862, 31659, 31682, 31823, 31824, 32740, 32767},
-             {0,     508,   5145,  6952,  9251,  10376, 10985, 11140, 11725, 11743,
-              12502, 12513, 12662, 15602, 17187, 22455, 22627, 23556, 23562, 26519,
-              30666, 32564, 32574, 32641, 32646, 32708, 32730, 32767},
-             {0,     2561,  9484,  10526, 12712, 13144, 24077, 24752, 24913, 25311,
-              29557, 29584, 29814, 30171, 30199, 30250, 31654, 31986, 32003, 32134,
-              32255, 32412, 32625, 32686, 32687, 32687, 32751, 32767},
-             {0,     1902,  10556, 12815, 13501, 14918, 18520, 18600, 18633, 21631,
-              26209, 26218, 26391, 26794, 26889, 27833, 30807, 31246, 31254, 31774,
-              32060, 32183, 32247, 32252, 32655, 32655, 32756, 32767},
-             {0,     3478,  6497,  8308,  12600, 13818, 17038, 17122, 17152, 17528,
-              20748, 21906, 22255, 22599, 22677, 24481, 25735, 28777, 28815, 28891,
-              29073, 31075, 31424, 31433, 31485, 31485, 32764, 32767},
-             {0,     17596, 18281, 18455, 19256, 19875, 20521, 20599, 20949, 21038,
-              21413, 21416, 23479, 24932, 25804, 26610, 28270, 29555, 29557, 30312,
-              31584, 32451, 32516, 32525, 32623, 32701, 32703, 32767},
-             {0,     392,   8308,  10995, 11504, 13348, 22180, 22194, 22231, 22248,
-              23981, 23981, 26646, 26978, 27000, 27014, 30409, 30435, 30435, 30457,
-              30474, 30503, 30697, 30704, 30818, 30818, 31861, 32767}};
-
-        private:
-         constexpr inline void update(int c) { m_last_byte = c; }
-         uint8_t               m_last_byte = char_to_symbol[0];
+         constexpr unsigned start(unsigned i) const
+         {
+            unsigned result = 0;
+            for (unsigned j = 0; j < i / 2; ++j)
+            {
+               auto pair = data[j];
+               result += (1u << (pair & 15)) + (1u << (pair >> 4));
+            }
+            if (i % 2)
+               result += 1u << (data[i / 2] & 15);
+            return result;
+         }
       };
 
-      inline constexpr std::uint64_t seahash(std::string_view input)
+      struct Range
       {
-         auto g = [](std::uint64_t x)
+         static constexpr std::uint32_t quarter = 1u << 30;
+         static constexpr std::uint32_t half    = 2 * quarter;
+         std::uint32_t                  low = 0, high = UINT32_MAX;
+         constexpr std::uint64_t        width() const { return std::uint64_t{high} - low + 1; }
+         constexpr void                 narrow(unsigned start, unsigned end, unsigned total)
          {
-            std::uint64_t p = 0x6eed0e9da4d94a4fu;
-            x *= p;
-            x = x ^ ((x >> 32) >> (x >> 60));
-            x *= p;
-            return x;
-         };
-         std::uint64_t state[4] = {0x16f11fe89b0d677cu, 0xb480a793d8e6c86cu, 0x6fe2e5aaf078ebc9u,
-                                   0x14f994a4c5259381u};
-         for (std::size_t i = 0; i < input.size(); i += 8)
-         {
-            std::uint64_t n     = 0;
-            auto          bytes = std::min(input.size() - i, std::size_t{8});
-            for (std::size_t j = 0; j < bytes; ++j)
-            {
-               n += static_cast<std::uint64_t>(static_cast<std::uint8_t>(input[i + j])) << (j * 8);
-            }
-            auto& item = state[(i / 8) % 4];
-            item       = g(item ^ n);
+            auto span = width();
+            high      = static_cast<std::uint32_t>(low + span * end / total - 1);
+            low       = static_cast<std::uint32_t>(low + span * start / total);
          }
-         return g(state[0] ^ state[1] ^ state[2] ^ state[3] ^ input.size());
-      }
+         constexpr bool ready() const
+         {
+            return high < half || low >= half || (low >= quarter && high < 3 * quarter);
+         }
+         constexpr bool middle() const { return low < half && high >= half; }
+         constexpr void shift()
+         {
+            if (middle())
+            {
+               low -= quarter;
+               high -= quarter;
+            }
+            low <<= 1;
+            high = (high << 1) | 1;
+         }
+      };
 
-      inline constexpr bool is_hash_name(uint64_t h);
-      constexpr bool        method_decodes_to(uint64_t number, std::string_view text);
-
-      // The number of a method name.
-      //
-      //   - a name the coder can represent exactly: its compressed number,
-      //     and number_to_method(number) is the name in canonical form
-      //     (lower case; a digit or '_' as the letter of its symbol);
-      //   - any other name made of the coder's characters: a hash of its
-      //     bytes with bit 56 set (is_hash_name), written "#" + 16 letters;
-      //   - "#" + 16 letters of a hash number: that number;
-      //   - the empty name, a name with a character outside the alphabet,
-      //     malformed "#" text: 0.
-      //
-      // So for every n = method_to_number(s) != 0:
-      //   method_to_number(number_to_method(n)) == n.
-      inline constexpr uint64_t method_to_number(std::string_view m_input)
+      // Encode canonical input, returning zero only if the code cannot fit.
+      constexpr std::uint64_t encode(std::string_view s)
       {
-         if (m_input.size() == 0)
-            return 0;
-
-         if (m_input[0] == '#')
+         Range         r;
+         std::uint64_t bits   = 0;
+         unsigned      shifts = 0, pending = 0, prev = 0;
+         auto          emit = [&](bool bit)
          {
-            // The text of a hash number: '#' and sixteen of the letters
-            // "eaiotnrslcuhdpmy", one per 4 bits. Anything else that starts
-            // with '#' is not a method name and has no number: 0. So is a
-            // well-formed text whose number is not a hash number (bit 56
-            // clear): number_to_method would not write it back.
-            if (m_input.size() != 17)
-               return 0;
-
-            uint64_t output = 0;
-            for (uint32_t i = 1; i < 17; ++i)
+            bits = (bits << 1) | bit;
+            while (pending)
             {
-               const uint8_t symbol = func_model::char_to_symbol[uint8_t(m_input[i])];
-               if (symbol < 1 || symbol > 16)
-                  return 0;
-               output |= uint64_t(symbol - 1) << (4 * (i - 1));
-            }
-            return (output & (uint64_t(0x01) << (64 - 8))) ? output : 0;
-         }
-
-         func_model                       m_model;
-         std::string_view::const_iterator m_in_itr(m_input.begin());
-         for (uint8_t i : m_input)
-            if (not func_model::char_to_symbol[i])
-               return 0;
-
-         typedef typename func_model::code_value code_value;
-         typedef typename func_model::prob       prob;
-         typedef func_model                      MODEL;
-
-         uint8_t       m_bit      = 0;
-         uint8_t       m_NextByte = 0;
-         unsigned char m_Mask     = 0x80;
-         uint64_t      m_output   = 0;
-         int           m_bitc     = 0;
-
-         auto put_bit = [&](bool b)
-         {
-            if (b and m_bitc == 63)
-            {
-               m_output = 0;
-               m_bit    = 64;
-            }
-            else
-            {
-               ++m_bitc;
-               if (b)
-                  m_NextByte |= m_Mask;
-               m_Mask >>= 1;
-               if (!m_Mask and m_bit < 64)
-               {
-                  m_output |= (uint64_t(m_NextByte) << m_bit);
-                  m_bit += 8;
-
-                  m_Mask     = 0x80;
-                  m_NextByte = 0;
-               }
+               bits = (bits << 1) | !bit;
+               --pending;
             }
          };
-
-         auto getByte = [&]()
+         auto write = [&](unsigned start, unsigned end, unsigned total)
          {
-            if (m_in_itr == m_input.end())
-               return 0;
-            int c = m_model.char_to_symbol[uint8_t(*m_in_itr)];
-            ++m_in_itr;
-            return c;
-         };
-
-         int        pending_bits = 0;
-         code_value low          = 0;
-         code_value high         = func_model::MAX_CODE;
-
-         auto put_bit_plus_pending = [&](bool bit)
-         {
-            put_bit(bit);
-            while (pending_bits)
+            r.narrow(start, end, total);
+            while (r.ready())
             {
-               put_bit(!bit);
-               --pending_bits;
-            }
-         };
-
-         int c = 1;
-         for (; c != '\0' and m_bit < 64;)
-         {
-            c = getByte();
-
-            prob       p     = m_model.getProbability(c);
-            code_value range = high - low + 1;
-
-            if (p.count == 0)
-               return 0;  /// logic error shouldn't happen
-
-            high = low + (range * p.high / p.count) - 1;
-            low  = low + (range * p.low / p.count);
-
-            // On each pass there are six possible configurations of high/low,
-            // each of which has its own set of actions. When high or low
-            // is converging, we output their MSB and upshift high and low.
-            // When they are in a near-convergent state, we upshift over the
-            // next-to-MSB, increment the pending count, leave the MSB intact,
-            // and don't output anything. If we are not converging, we do
-            // no shifting and no output.
-            // high: 0xxx, low anything : converging (output 0)
-            // low: 1xxx, high anything : converging (output 1)
-            // high: 10xxx, low: 01xxx : near converging
-            // high: 11xxx, low: 01xxx : not converging
-            // high: 11xxx, low: 00xxx : not converging
-            // high: 10xxx, low: 00xxx : not converging
-            for (; m_bit < 64;)
-            {
-               if (high < MODEL::ONE_HALF)
-                  put_bit_plus_pending(0);
-               else if (low >= MODEL::ONE_HALF)
-                  put_bit_plus_pending(1);
-               else if (low >= MODEL::ONE_FOURTH && high < MODEL::THREE_FOURTHS)
-               {
-                  pending_bits++;
-                  low -= MODEL::ONE_FOURTH;
-                  high -= MODEL::ONE_FOURTH;
-               }
+               if (++shifts > 61)  // two final bits, including the deferred bit
+                  return false;
+               if (r.middle())
+                  ++pending;
                else
-                  break;
-               high <<= 1;
-               high++;
-               low <<= 1;
-               high &= MODEL::MAX_CODE;
-               low &= MODEL::MAX_CODE;
+                  emit(r.low >= Range::half);
+               r.shift();
             }
-         }
-
-         pending_bits++;
-
-         if (low < MODEL::ONE_FOURTH)
-            put_bit_plus_pending(0);
-         else
-            put_bit_plus_pending(1);
-
-         if (m_Mask != 0x80 and m_bit < 64)
-            m_output |= (uint64_t(m_NextByte) << m_bit);
-
-         if (m_in_itr != m_input.end() || c != '\0')
-            m_output = 0;
-
-         // A compressed number is the name's only if it decodes back to the
-         // name (in its canonical form: method_decodes_to). The code of some
-         // names does not: its last bits run past 64 and are cut
-         // ("getSymbolType" read back as "getsymboltyp"), it lands on a hash
-         // number (bit 56), or it passes a pair of letters the model gives
-         // no frequency. Such a name takes the hash form, like any other
-         // name that does not fit.
-         if (m_output != 0 && (is_hash_name(m_output) || !method_decodes_to(m_output, m_input)))
-            m_output = 0;
-
-         // TODO: replace with hash function which has been ported to other languages
-         // TODO: why is this different from (and somewhat redundant with) the hashing
-         //       in hash_name()?
-         if (not m_output)
-         {
-            m_output = seahash(m_input);
-            m_output |= (uint64_t(0x01) << (64 - 8));
-         }
-
-         return m_output;
-      }  // name_to_number
-
-      // Whether a number is a hash number rather than a compressed name:
-      // bit 56. method_to_number never returns a compressed number with
-      // that bit set.
-      inline constexpr bool is_hash_name(uint64_t h)
-      {
-         return (h & (uint64_t(0x01) << (64 - 8))) > 0;
-      }
-
-      // The arithmetic decoder: emit(char) for every character the
-      // compressed number `input` decodes to. Not for hash numbers.
-      template <typename Emit>
-      constexpr bool decode_compressed_method(uint64_t input, Emit&& emit)
-      {
-         typedef typename func_model::code_value code_value;
-         typedef typename func_model::prob       prob;
-
-         func_model m_model;
-         int        current_byte = 0;
-         uint8_t    last_mask    = 1;
-         int not_eof = 64 + 16;  // allow extra bits to be brought in as helps improve accuracy
-
-         auto get_bit = [&]()
-         {
-            if (last_mask == 1)
-            {
-               current_byte = input & 0xff;
-               input >>= 8;
-               last_mask = 0x80;
-            }
-            else
-               last_mask >>= 1;
-            --not_eof;
-            return (current_byte & last_mask) != 0;
+            return true;
          };
-
-         code_value high  = func_model::MAX_CODE;
-         code_value low   = 0;
-         code_value value = 0;
-         for (int i = 0; (i < func_model::code_value_bits) and not_eof; i++)
+         for (;;)
          {
-            value <<= 1;
-            value += get_bit() ? 1 : 0;
-         }
-         while (not_eof)
-         {
-            code_value range = high - low + 1;
-
-            if (range == 0)
-               return false;
-
-            code_value scaled_value = ((value - low + 1) * m_model.getCount() - 1) / range;
-            int        c;
-            prob       p = m_model.getChar(scaled_value, c);
-            if (c == '\0')
+            auto     index  = match(s);
+            unsigned symbol = s.empty() ? 0
+                              : index < num_words
+                                  ? escape
+                                  : static_cast<unsigned>(alphabet.find(s.front()) + 1);
+            Row      row{model[prev]};
+            auto     start = row.start(symbol);
+            if (!write(start, start + row.weight(symbol), row.total()))
+               return 0;
+            if (!symbol)
                break;
-
-            emit(m_model.symbol_to_char[uint8_t(c)]);
-
-            if (p.count == 0)
-               return false;
-
-            high = low + (range * p.high) / p.count - 1;
-            low  = low + (range * p.low) / p.count;
-
-            while (not_eof)
-            {
-               if (high < func_model::ONE_HALF)
-               {
-                  // do nothing, bit is a zero
-               }
-               else if (low >= func_model::ONE_HALF)
-               {
-                  value -= func_model::ONE_HALF;  // subtract one half from all three
-                                                  // code values
-                  low -= func_model::ONE_HALF;
-                  high -= func_model::ONE_HALF;
-               }
-               else if (low >= func_model::ONE_FOURTH && high < func_model::THREE_FOURTHS)
-               {
-                  value -= func_model::ONE_FOURTH;
-                  low -= func_model::ONE_FOURTH;
-                  high -= func_model::ONE_FOURTH;
-               }
-               else
-                  break;
-               low <<= 1;
-               high <<= 1;
-               high++;
-               value <<= 1;
-               value += get_bit() ? 1 : 0;
-            }
+            if (symbol == escape && !write(index, index + 1, num_words))
+               return 0;
+            s.remove_prefix(symbol == escape ? word(index).size() : 1);
+            prev = symbol;
          }
-         return true;
+         ++pending;
+         emit(r.low >= Range::quarter);
+         return bits << (61 - shifts);
       }
 
-      // Whether the compressed `number` decodes to exactly the canonical
-      // form of `text`: each character as the letter of its symbol (the
-      // coding ignores case, and reads a digit or '_' as a letter's symbol).
-      constexpr bool method_decodes_to(uint64_t number, std::string_view text)
+      inline std::string decode(std::uint64_t number)
       {
-         std::size_t at   = 0;
-         bool        same = true;
-         const bool  ok   = decode_compressed_method(number, [&](char c) {
-            same = same && at < text.size() &&
-                   func_model::symbol_to_char[func_model::char_to_symbol[uint8_t(text[at])]] == c;
-            ++at;
-         });
-         return ok && same && at == text.size();
-      }
-
-      inline std::string number_to_method(uint64_t input)
-      {
-         if (not input)
-            return std::string();
-         if (is_hash_name(input))
+         Range         r;
+         std::uint32_t code = static_cast<std::uint32_t>(number >> 31);
+         std::uint64_t tail = number << 33;
+         std::string   result;
+         unsigned      prev   = 0;
+         auto          scaled = [&](unsigned total)
+         { return unsigned(((std::uint64_t{code} - r.low + 1) * total - 1) / r.width()); };
+         auto read = [&](unsigned start, unsigned end, unsigned total)
          {
-            std::string str = "#";
-            /// then it is a hash
-            uint64_t r = input;
-            for (uint32_t i = 0; i < 16; ++i)
+            r.narrow(start, end, total);
+            while (r.ready())
             {
-               str += func_model::symbol_to_char[uint8_t((r & 0x0f)) + 1];
-               r >>= 4;
+               if (r.middle())
+                  code -= Range::quarter;
+               r.shift();
+               code = (code << 1) | static_cast<std::uint32_t>(tail >> 63);
+               tail <<= 1;
             }
-            return str;
+         };
+         while (result.size() <= max_size)
+         {
+            Row      row{model[prev]};
+            unsigned point  = scaled(row.total());
+            unsigned symbol = 0, start = 0, end = row.weight(0);
+            while (end <= point)
+            {
+               start = end;
+               end += row.weight(++symbol);
+            }
+            if (!symbol)
+               return !result.empty() && encode(result) == number ? result : std::string{};
+            read(start, end, row.total());
+            if (symbol == escape)
+            {
+               unsigned index = scaled(num_words);
+               read(index, index + 1, num_words);
+               if (word(index).size() > max_size - result.size())
+                  return {};
+               result += word(index);
+            }
+            else
+               result += alphabet[symbol - 1];
+            prev = symbol;
          }
-         std::string out;
-         out.reserve(15);
-         if (!decode_compressed_method(input, [&](char c) { out += c; }))
-            return "RUNTIME LOGIC ERROR";
-         return out;
+         return {};
       }
+   }  // namespace methods
 
-   }  // namespace detail
-}  // namespace psio
+   inline constexpr bool is_hash_name(std::uint64_t number)
+   {
+      return (number & methods::tag) != 0;
+   }
+
+   inline constexpr std::uint64_t method_to_number(std::string_view input)
+   {
+      if (input.empty() || input.size() > methods::max_size)
+         return 0;
+      if (input.front() == '#')
+      {
+         if (input.size() != 17)
+            return 0;
+         std::uint64_t value = 0;
+         for (auto c : input.substr(1))
+         {
+            auto digit = methods::hex.find(c);
+            if (digit == std::string_view::npos)
+               return 0;
+            value = (value << 4) | digit;
+         }
+         return is_hash_name(value) ? value : 0;
+      }
+      char buf[methods::max_size];
+      for (std::size_t i = 0; i < input.size(); ++i)
+      {
+         char c = input[i];
+         if (c >= 'A' && c <= 'Z')
+            c = char(c - 'A' + 'a');
+         if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '_')
+            return 0;
+         buf[i] = c;
+      }
+      std::string_view canonical{buf, input.size()};
+      if (auto direct = methods::encode(canonical))
+         return direct;
+      return seahash(canonical) | methods::tag;
+   }
+
+   inline std::string number_to_method(std::uint64_t number)
+   {
+      if (!number)
+         return {};
+      if (!is_hash_name(number))
+         return methods::decode(number);
+      std::string result(17, '#');
+      for (unsigned i = 16; i; --i, number >>= 4)
+         result[i] = methods::hex[number & 15];
+      return result;
+   }
+}  // namespace psio::detail

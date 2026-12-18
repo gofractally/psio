@@ -3,20 +3,17 @@
 //!
 //! * **Method names** ([`method_to_number`], [`number_to_method`],
 //!   [`is_hash_name`]; C++ `psio::detail::method_to_number`, JS
-//!   `nameToNumber`): letters `a`-`z` (case is ignored; a digit or `_`
-//!   reads as a letter's symbol) of any length. A name the coder cannot
-//!   represent exactly — its number would not decode back to the name —
-//!   becomes a hash of its bytes with bit 56 set, written back as `#` and
-//!   sixteen letters.
+//!   `methodToNumber`): 1 to 256 ASCII letters, digits and underscores.
+//!   Readable codes preserve digits and underscores and fold ASCII case.
+//!   Overflow takes a tagged SeaHash of the same lowercase spelling, shown
+//!   as `#` and sixteen lowercase hexadecimal digits.
 //! * **Identifier names** ([`name_to_number`], [`number_to_name`],
 //!   [`NameId`]; C++ `psio::name_to_number`, `psio::name_id`): `a`-`z`,
 //!   `0`-`9` and `-`, at most 18 characters, not starting with a digit or
 //!   `-`. A text with no exact code (it does not fit, or it has a doubled
 //!   hyphen) is 0; there is no hash form.
 //!
-//! A number is a name's only if it decodes to the name: both encoders
-//! decode what they encoded. `conformance/name-vectors.json` pins both
-//! coders for every language.
+//! `conformance/name-vectors.json` pins both coders for every language.
 //!
 //! The two encodings are different tables and are not interchangeable.
 //! Both encoders are `const fn`, so a number can be a constant:
@@ -26,7 +23,7 @@
 //!
 //! const TRANSFER: u64 = method_to_number("transfer");
 //! assert_eq!(number_to_method(TRANSFER), "transfer");
-//! assert_eq!(method_to_number("spiderman"), 311625498215);
+//! assert_eq!(number_to_method(method_to_number("List_V2")), "list_v2");
 //!
 //! const ALICE: u64 = name_to_number("alice");
 //! assert_eq!(number_to_name(ALICE), "alice");
@@ -37,7 +34,11 @@
 //! 2014; "Data Compression With Arithmetic Coding"), modified by Daniel
 //! Larimer for short names, with tables that depend on the previous symbol.
 
+mod method;
+mod method_model;
 mod tables;
+
+pub use method::{is_hash_name, method_to_number, number_to_method};
 
 type CodeValue = u32;
 const CODE_VALUE_BITS: u32 = (u32::BITS + 3) / 2;
@@ -46,57 +47,31 @@ const ONE_FOURTH: CodeValue = 1 << (CODE_VALUE_BITS - 2);
 const ONE_HALF: CodeValue = 2 * ONE_FOURTH;
 const THREE_FOURTHS: CodeValue = 3 * ONE_FOURTH;
 
-/// The bit that marks a method number as a hash (C++ `is_hash_name`).
-const HASH_BIT: u64 = 1 << (64 - 8);
-
-/// The bit writer of both encoders: bits fill a byte from its high bit, bytes
-/// fill the number from its low byte.
+/// The identifier coder's bit writer: bits fill a byte from its high bit,
+/// bytes fill the number from its low byte.
 struct Bits {
     bit: u8,
     next_byte: u8,
     mask: u8,
     output: u64,
-    /// Bits written (the method coder's limit of 63).
-    count: u32,
-    /// The method coder's rule: a set bit at position 63 voids the number.
-    method: bool,
 }
 
 impl Bits {
-    const fn new(method: bool) -> Self {
-        Self { bit: 0, next_byte: 0, mask: 0x80, output: 0, count: 0, method }
+    const fn new() -> Self {
+        Self { bit: 0, next_byte: 0, mask: 0x80, output: 0 }
     }
     const fn put(mut self, b: bool) -> Self {
-        if self.method {
-            if b && self.count == 63 {
-                self.output = 0;
-                self.bit = 64;
-            } else {
-                self.count += 1;
-                if b {
-                    self.next_byte |= self.mask;
-                }
-                self.mask >>= 1;
-                if self.mask == 0 && self.bit < 64 {
-                    self.output |= (self.next_byte as u64) << self.bit;
-                    self.bit += 8;
-                    self.mask = 0x80;
-                    self.next_byte = 0;
-                }
+        if b {
+            self.next_byte |= self.mask;
+        }
+        self.mask >>= 1;
+        if self.mask == 0 {
+            if self.bit < 64 {
+                self.output |= (self.next_byte as u64) << self.bit;
             }
-        } else {
-            if b {
-                self.next_byte |= self.mask;
-            }
-            self.mask >>= 1;
-            if self.mask == 0 {
-                if self.bit < 64 {
-                    self.output |= (self.next_byte as u64) << self.bit;
-                }
-                self.bit = self.bit.wrapping_add(8);
-                self.mask = 0x80;
-                self.next_byte = 0;
-            }
+            self.bit = self.bit.wrapping_add(8);
+            self.mask = 0x80;
+            self.next_byte = 0;
         }
         self
     }
@@ -110,15 +85,14 @@ impl Bits {
     }
 }
 
-/// The arithmetic encoder shared by the two coders. Returns the writer and
+/// The identifier encoder. Returns the writer and
 /// whether the whole input, terminator included, was consumed.
 const fn encode<const W: usize, const W1: usize>(
     input: &[u8],
     char_to_symbol: &[u8; 256],
     model_cf: &[[u16; W1]; W],
-    method: bool,
 ) -> Option<(Bits, bool)> {
-    let mut bits = Bits::new(method);
+    let mut bits = Bits::new();
     let mut at = 0usize;
     let mut last = 0usize;
     let mut pending: u32 = 0;
@@ -168,7 +142,7 @@ const fn encode<const W: usize, const W1: usize>(
     Some((bits, at == input.len() && c == 0))
 }
 
-/// The arithmetic decoder shared by the two coders.
+/// The identifier decoder.
 fn decode<const W: usize, const W1: usize>(
     mut input: u64,
     symbol_to_char: &[u8; W],
@@ -280,16 +254,12 @@ impl BitSource {
 }
 
 /// Whether `number` decodes to exactly `text` ([`decode`], comparing
-/// instead of collecting, so that the encoders stay `const`). With
-/// `canonical`, each character of `text` is compared as the letter of its
-/// symbol: the method coder ignores case and reads a digit or `_` as a
-/// letter's symbol. (C++ `detail_name::decodes_to`, `method_decodes_to`.)
+/// instead of collecting, so that the encoder stays `const`).
 const fn decodes_to<const W: usize, const W1: usize>(
     number: u64,
     symbol_to_char: &[u8; W],
     model_cf: &[[u16; W1]; W],
     text: &[u8],
-    canonical: Option<&[u8; 256]>,
 ) -> bool {
     let mut bits = BitSource::new(number);
     let mut at = 0usize;
@@ -336,11 +306,7 @@ const fn decodes_to<const W: usize, const W1: usize>(
         if at >= text.len() {
             return false;
         }
-        let expected = match canonical {
-            Some(char_to_symbol) => symbol_to_char[char_to_symbol[text[at] as usize] as usize],
-            None => text[at],
-        };
-        if symbol_to_char[c] != expected {
+        if symbol_to_char[c] != text[at] {
             return false;
         }
         at += 1;
@@ -371,131 +337,6 @@ const fn decodes_to<const W: usize, const W1: usize>(
     at == text.len()
 }
 
-/// C++ `psio::detail::seahash`: the hash behind a method name that does not
-/// compress.
-const fn seahash(input: &[u8]) -> u64 {
-    const fn g(mut x: u64) -> u64 {
-        const P: u64 = 0x6eed_0e9d_a4d9_4a4f;
-        x = x.wrapping_mul(P);
-        x ^= (x >> 32) >> (x >> 60);
-        x.wrapping_mul(P)
-    }
-    let mut state: [u64; 4] =
-        [0x16f1_1fe8_9b0d_677c, 0xb480_a793_d8e6_c86c, 0x6fe2_e5aa_f078_ebc9, 0x14f9_94a4_c525_9381];
-    let mut i = 0;
-    while i < input.len() {
-        let mut n: u64 = 0;
-        let bytes = if input.len() - i < 8 { input.len() - i } else { 8 };
-        let mut j = 0;
-        while j < bytes {
-            n = n.wrapping_add((input[i + j] as u64) << (j * 8));
-            j += 1;
-        }
-        let slot = (i / 8) % 4;
-        state[slot] = g(state[slot] ^ n);
-        i += 8;
-    }
-    g(state[0] ^ state[1] ^ state[2] ^ state[3] ^ input.len() as u64)
-}
-
-/// The number of a method name (C++ `psio::detail::method_to_number`).
-///
-/// * A name the coder can represent exactly is its compressed number, and
-///   [`number_to_method`] of it is the name in canonical form (lower case;
-///   a digit or `_` as the letter of its symbol).
-/// * Any other name made of the coder's characters is a hash of its bytes
-///   with bit 56 set ([`is_hash_name`]), written `#` and sixteen letters:
-///   one whose code does not decode back to the name (its last bits ran
-///   past 64: `getSymbolType` read back as `getsymboltyp`), or lands on a
-///   hash number.
-/// * `#` and sixteen of the letters `eaiotnrslcuhdpmy` that spell a hash
-///   number is that number.
-/// * The empty name, a name with a character outside the alphabet and any
-///   other text that starts with `#` are 0.
-///
-/// So for every `n = method_to_number(s) != 0`:
-/// `method_to_number(&number_to_method(n)) == n`.
-pub const fn method_to_number(name: &str) -> u64 {
-    use tables::method::{CHAR_TO_SYMBOL, MODEL_CF};
-    let input = name.as_bytes();
-    if input.is_empty() {
-        return 0;
-    }
-    if input[0] == b'#' {
-        // The text of a hash number; anything else that starts with '#'
-        // is not a method name.
-        if input.len() != 17 {
-            return 0;
-        }
-        let mut output: u64 = 0;
-        let mut i = 1;
-        while i < 17 {
-            let symbol = CHAR_TO_SYMBOL[input[i] as usize];
-            if symbol < 1 || symbol > 16 {
-                return 0;
-            }
-            output |= ((symbol - 1) as u64) << (4 * (i - 1));
-            i += 1;
-        }
-        return if is_hash_name(output) { output } else { 0 };
-    }
-    let mut i = 0;
-    while i < input.len() {
-        if CHAR_TO_SYMBOL[input[i] as usize] == 0 {
-            return 0;
-        }
-        i += 1;
-    }
-    let Some((bits, consumed)) = encode(input, &CHAR_TO_SYMBOL, &MODEL_CF, true) else {
-        return 0;
-    };
-    let mut output = bits.output;
-    if bits.mask != 0x80 && bits.bit < 64 {
-        output |= (bits.next_byte as u64) << bits.bit;
-    }
-    if !consumed {
-        output = 0;
-    }
-    // A compressed number is the name's only if it decodes back to the
-    // name, in its canonical form.
-    if output != 0
-        && (is_hash_name(output)
-            || !decodes_to(output, &tables::method::SYMBOL_TO_CHAR, &MODEL_CF, input, Some(&CHAR_TO_SYMBOL)))
-    {
-        output = 0;
-    }
-    if output == 0 {
-        output = seahash(input) | HASH_BIT;
-    }
-    output
-}
-
-/// Whether a method number is a hash, not an arithmetic code (C++
-/// `psio::detail::is_hash_name`).
-pub const fn is_hash_name(number: u64) -> bool {
-    number & HASH_BIT != 0
-}
-
-/// The name of a method number (C++ `psio::detail::number_to_method`): the
-/// name that compressed to it, or `#` and sixteen letters for a hash.
-pub fn number_to_method(number: u64) -> String {
-    use tables::method::{MODEL_CF, SYMBOL_TO_CHAR};
-    if number == 0 {
-        return String::new();
-    }
-    if is_hash_name(number) {
-        let mut out = String::with_capacity(17);
-        out.push('#');
-        let mut rest = number;
-        for _ in 0..16 {
-            out.push(SYMBOL_TO_CHAR[(rest & 0x0f) as usize + 1] as char);
-            rest >>= 4;
-        }
-        return out;
-    }
-    decode(number, &SYMBOL_TO_CHAR, &MODEL_CF)
-}
-
 /// The number of an identifier name (C++ `psio::name_to_number`): 0 when
 /// the name is empty, longer than 18 characters, starts with a digit or
 /// `-`, holds a character outside `a`-`z`, `0`-`9`, `-`, or has no exact
@@ -522,7 +363,7 @@ pub const fn name_to_number(name: &str) -> u64 {
         }
         i += 1;
     }
-    let Some((bits, consumed)) = encode(input, &CHAR_TO_SYMBOL, &MODEL_CF, false) else {
+    let Some((bits, consumed)) = encode(input, &CHAR_TO_SYMBOL, &MODEL_CF) else {
         return 0;
     };
     let mut output = bits.output;
@@ -536,7 +377,7 @@ pub const fn name_to_number(name: &str) -> u64 {
     if !consumed {
         return 0;
     }
-    if output != 0 && !decodes_to(output, &tables::name::SYMBOL_TO_CHAR, &MODEL_CF, input, None) {
+    if output != 0 && !decodes_to(output, &tables::name::SYMBOL_TO_CHAR, &MODEL_CF, input) {
         return 0;
     }
     output

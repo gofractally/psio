@@ -7,7 +7,7 @@ A port of ``cpp/include/psio/name.hpp`` (``name_to_number`` / ``number_to_name``
 
 The rule both coders keep (conformance/README.md "Name coders"): **a number is a name's only if it
 decodes to the name.**  ``name_to_number`` gives 0 otherwise; ``method_to_number`` then takes the
-hash form (bit 56 set; text ``#`` and sixteen of the letters ``eaiotnrslcuhdpmy``).
+hash form (bit 63 set, text ``#`` and sixteen lowercase hexadecimal digits).
 
 The coder is the adaptive arithmetic coder of Mark Nelson's "Data Compression With Arithmetic
 Coding" (MIT licence, (c) 2014 Mark Thomas Nelson), modified by Daniel Larimer to use frequency
@@ -16,6 +16,8 @@ tables that depend on the previous symbol.  The tables below are those of the C+
 
 from __future__ import annotations
 
+from bisect import bisect_left
+from ._method_model import MODEL, WORDS
 from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 __all__ = ["method_to_number", "number_to_method", "is_hash_name", "name_to_number", "number_to_name"]
@@ -27,72 +29,8 @@ _MAX_CODE = (1 << _CODE_BITS) - 1
 _ONE_FOURTH = 1 << (_CODE_BITS - 2)
 _ONE_HALF = 2 * _ONE_FOURTH
 _THREE_FOURTHS = 3 * _ONE_FOURTH
-_HASH_BIT = 1 << 56
+_HASH_BIT = 1 << 63
 
-METHOD_SYMBOLS = '\x00eaiotnrslcuhdpmygbfwvkzxqj'
-METHOD_CHAR_TO_SYMBOL = bytes.fromhex(
-    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-    "0102030405060708090a0000000000000002120a0d0113110c031a16090f06040e190708050b15141810170000000019"
-    "0002120a0d0113110c031a16090f06040e190708050b1514181017000000000000000000000000000000000000000000"
-    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-    "00000000000000000000000000000000")
-METHOD_MODEL = (
-    (0, 0, 1956, 4146, 6063, 7423, 9305, 10276, 11226, 13687, 14907, 16131, 17056, 18369, 19922, 21644, 23210,
-     24604, 25065, 26398, 28475, 30408, 31395, 31725, 32367, 32402, 32623, 32767),
-    (0, 4880, 5243, 6669, 7714, 8472, 9634, 11619, 15233, 16738, 18031, 18650, 18993, 20913, 22653, 25217, 25802,
-     26404, 26589, 28244, 29312, 31398, 31845, 32080, 32183, 32478, 32695, 32767),
-    (0, 1737, 2901, 3020, 3666, 3734, 8543, 12634, 15523, 17208, 21367, 22949, 23407, 24602, 25562, 26470, 28001,
-     28323, 29045, 30727, 31040, 31251, 32084, 32387, 32496, 32598, 32745, 32767),
-    (0, 1420, 3454, 4922, 5132, 6751, 9959, 13993, 14547, 18653, 20482, 23055, 23598, 23956, 25067, 25566, 27966,
-     27973, 28483, 29334, 29844, 30620, 31685, 31882, 32375, 32425, 32757, 32767),
-    (0, 4209, 5209, 5503, 5994, 6779, 9809, 13734, 16394, 17728, 20734, 21636, 23733, 24071, 24785, 26194, 28482,
-     28566, 29403, 30186, 30894, 31383, 32100, 32294, 32382, 32531, 32744, 32767),
-    (0, 6157, 9213, 10380, 13294, 15931, 16600, 16829, 17987, 18142, 18574, 18667, 19055, 21787, 22406, 24449,
-     24772, 25604, 25663, 29173, 30781, 31791, 31995, 32219, 32350, 32610, 32748, 32767),
-    (0, 4891, 8913, 10772, 13035, 15218, 19118, 19893, 20080, 21202, 22114, 23568, 23895, 24392, 26546, 26760,
-     27744, 28021, 30534, 31037, 31376, 31650, 32250, 32490, 32548, 32565, 32709, 32767),
-    (0, 4689, 9532, 12839, 16144, 19335, 21427, 21880, 22583, 23728, 24811, 25404, 25957, 26777, 27443, 28035,
-     29213, 30179, 30481, 31447, 31666, 31782, 32303, 32484, 32510, 32511, 32751, 32767),
-    (0, 5750, 9495, 10402, 12127, 13082, 19468, 19684, 19710, 21681, 23775, 24600, 25576, 26982, 27084, 27953,
-     30214, 30492, 30515, 30947, 31019, 31446, 31709, 31847, 31884, 31884, 32761, 32767),
-    (0, 1827, 5418, 7243, 11598, 13806, 14484, 14972, 15432, 15532, 16785, 16863, 17441, 18465, 19298, 23066,
-     24626, 26449, 26523, 27067, 29601, 31460, 31683, 32257, 32266, 32312, 32318, 32767),
-    (0, 3085, 6902, 11386, 13498, 18692, 21202, 21246, 22818, 22950, 23980, 24484, 25962, 30168, 30176, 30181,
-     30391, 31287, 31288, 31293, 31294, 31297, 31592, 32703, 32712, 32712, 32767, 32767),
-    (0, 1460, 2488, 3382, 4190, 4382, 7997, 13589, 16710, 21209, 25118, 26178, 26204, 26432, 27181, 28387, 30216,
-     30257, 30864, 31867, 32177, 32219, 32374, 32455, 32551, 32617, 32754, 32767),
-    (0, 3497, 9469, 11581, 13649, 15750, 19606, 19858, 20362, 20409, 23728, 23738, 24110, 26020, 26170, 26284,
-     28241, 29240, 29247, 29296, 29442, 29819, 30442, 30559, 30604, 30604, 32763, 32767),
-    (0, 7725, 13656, 15552, 18212, 19436, 22322, 22566, 23251, 23443, 26247, 26267, 26704, 26809, 27460, 27622,
-     29567, 30839, 30969, 31225, 31379, 31448, 32114, 32127, 32143, 32143, 32739, 32767),
-    (0, 3654, 6677, 7904, 9941, 12843, 16232, 16550, 19915, 20300, 22842, 22898, 23406, 25127, 25246, 25931,
-     27743, 28101, 28153, 28321, 29252, 31975, 32243, 32396, 32480, 32494, 32721, 32767),
-    (0, 2259, 4242, 6358, 8676, 10453, 10663, 11361, 12343, 12503, 13022, 13049, 13568, 15061, 16673, 21204,
-     22114, 23775, 23801, 26743, 28089, 29382, 31518, 31992, 32482, 32634, 32711, 32767),
-    (0, 8569, 10926, 11269, 11458, 12219, 15419, 15811, 16168, 19632, 21864, 22233, 22272, 23584, 23897, 24563,
-     27086, 27677, 27838, 30347, 30897, 31720, 32305, 32316, 32374, 32410, 32766, 32767),
-    (0, 5421, 10228, 13261, 16435, 18453, 18538, 19596, 22477, 22749, 25180, 25189, 26615, 28325, 28370, 28391,
-     28704, 29610, 30232, 30341, 30376, 30446, 32750, 32760, 32764, 32764, 32765, 32767),
-    (0, 3536, 8233, 9248, 10667, 11916, 16198, 16366, 17262, 17620, 22341, 22384, 23103, 23432, 24178, 24653,
-     27955, 28446, 28462, 29156, 29914, 30860, 31440, 31618, 31718, 31718, 32711, 32767),
-    (0, 6957, 8777, 9282, 11114, 12083, 14679, 14746, 15172, 16789, 19423, 19431, 20076, 20456, 21353, 21603,
-     22831, 23934, 24047, 24077, 26986, 30996, 32258, 32271, 32421, 32421, 32764, 32767),
-    (0, 4391, 7270, 8148, 9018, 9499, 14426, 14654, 14752, 18571, 23671, 23681, 23696, 24591, 24714, 24801,
-     27775, 27825, 27830, 30016, 30215, 30862, 31659, 31682, 31823, 31824, 32740, 32767),
-    (0, 508, 5145, 6952, 9251, 10376, 10985, 11140, 11725, 11743, 12502, 12513, 12662, 15602, 17187, 22455,
-     22627, 23556, 23562, 26519, 30666, 32564, 32574, 32641, 32646, 32708, 32730, 32767),
-    (0, 2561, 9484, 10526, 12712, 13144, 24077, 24752, 24913, 25311, 29557, 29584, 29814, 30171, 30199, 30250,
-     31654, 31986, 32003, 32134, 32255, 32412, 32625, 32686, 32687, 32687, 32751, 32767),
-    (0, 1902, 10556, 12815, 13501, 14918, 18520, 18600, 18633, 21631, 26209, 26218, 26391, 26794, 26889, 27833,
-     30807, 31246, 31254, 31774, 32060, 32183, 32247, 32252, 32655, 32655, 32756, 32767),
-    (0, 3478, 6497, 8308, 12600, 13818, 17038, 17122, 17152, 17528, 20748, 21906, 22255, 22599, 22677, 24481,
-     25735, 28777, 28815, 28891, 29073, 31075, 31424, 31433, 31485, 31485, 32764, 32767),
-    (0, 17596, 18281, 18455, 19256, 19875, 20521, 20599, 20949, 21038, 21413, 21416, 23479, 24932, 25804, 26610,
-     28270, 29555, 29557, 30312, 31584, 32451, 32516, 32525, 32623, 32701, 32703, 32767),
-    (0, 392, 8308, 10995, 11504, 13348, 22180, 22194, 22231, 22248, 23981, 23981, 26646, 26978, 27000, 27014,
-     30409, 30435, 30435, 30457, 30474, 30503, 30697, 30704, 30818, 30818, 31861, 32767),
-)
 NAME_SYMBOLS = '\x00eaorintsldhmcuygbpkw-f12v0j3z9x47856q'
 NAME_CHAR_TO_SYMBOL = bytes.fromhex(
     "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000150000"
@@ -233,7 +171,7 @@ def _number(value: int) -> int:
     return value
 
 
-def _encode(data: bytes, symbols: bytes, model: Sequence[Sequence[int]], method: bool) -> Tuple[int, bool]:
+def _encode(data: bytes, symbols: bytes, model: Sequence[Sequence[int]]) -> Tuple[int, bool]:
     """The arithmetic code of ``data`` (every byte has a symbol), and whether all of it was consumed."""
     width = len(model)
     at = 0
@@ -242,26 +180,16 @@ def _encode(data: bytes, symbols: bytes, model: Sequence[Sequence[int]], method:
     next_byte = 0
     mask = 0x80
     output = 0
-    bit_count = 0    # (method coder) bits put so far
     pending = 0
     low, high = 0, _MAX_CODE
 
     def put_bit(b: int) -> None:
-        nonlocal bit, next_byte, mask, output, bit_count
-        if method and b and bit_count == 63:
-            output = 0
-            bit = 64
-            return
-        bit_count += 1
+        nonlocal bit, next_byte, mask, output
         if b:
             next_byte |= mask
         mask >>= 1
         if not mask:
-            if method:
-                if bit >= 64:
-                    return
-                output |= next_byte << bit
-            elif bit < 64:
+            if bit < 64:
                 output |= next_byte << bit
             bit = (bit + 8) & 0xFF
             mask = 0x80
@@ -307,7 +235,7 @@ def _encode(data: bytes, symbols: bytes, model: Sequence[Sequence[int]], method:
     if mask != 0x80:
         if bit < 64:
             output |= next_byte << bit
-        elif not method:
+        else:
             output = 0
     return output & _U64, at == len(data) and c == 0
 
@@ -397,7 +325,7 @@ def name_to_number(name: Union[str, bytes]) -> int:
     for b in data:
         if not symbols[b]:
             return 0
-    number, whole = _encode(data, symbols, NAME_MODEL, False)
+    number, whole = _encode(data, symbols, NAME_MODEL)
     if not whole:
         return 0
     if number != 0 and _decode(number, NAME_SYMBOLS, NAME_MODEL) != data.decode("ascii"):
@@ -417,7 +345,7 @@ def number_to_name(number: int) -> str:
 # ── Method names (psio/compress_name.hpp) ────────────────────────────────────
 
 def is_hash_name(number: int) -> bool:
-    """Whether a method number is the hash form (bit 56 set), not a compressed name."""
+    """Whether a method number is the hash form (bit 63 set), not a compressed name."""
     return bool(_number(number) & _HASH_BIT)
 
 
@@ -434,54 +362,140 @@ def _seahash(data: bytes) -> int:
     return g(state[0] ^ state[1] ^ state[2] ^ state[3] ^ len(data))
 
 
-def _canonical_method(data: bytes) -> str:
-    return "".join(METHOD_SYMBOLS[METHOD_CHAR_TO_SYMBOL[b]] for b in data)
+_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789_"
+_QUARTER = 1 << 30
+_HALF = 1 << 31
+
+
+def _row(previous: int):
+    at = 22 * previous
+    total = MODEL[at+20] | (MODEL[at+21] << 8)
+    return total, [1 << ((MODEL[at+i//2] >> (4*(i % 2))) & 15) for i in range(39)]
+
+
+def _word(name: str) -> int:
+    if len(name) < 3:
+        return -1
+    prefix = name[:2]
+    idx = bisect_left(WORDS, prefix)
+    result = -1
+    while idx < len(WORDS) and WORDS[idx].startswith(prefix):
+        if name.startswith(WORDS[idx]):
+            result = idx
+        idx += 1
+    return result
+
+
+def _intervals(name: str):
+    previous = 0
+    while True:
+        idx = _word(name)
+        symbol = 38 if idx >= 0 else _ALPHABET.index(name[0]) + 1 if name else 0
+        total, row = _row(previous)
+        start = sum(row[:symbol])
+        yield start, start + row[symbol], total
+        if symbol == 0:
+            return
+        if idx >= 0:
+            yield idx, idx + 1, len(WORDS)
+            name = name[len(WORDS[idx]):]
+        else:
+            name = name[1:]
+        previous = symbol
+
+
+def _compress_method(name: str) -> int:
+    low, high = 0, _U32
+    bits = pending = shifts = 0
+    for start, end, total in _intervals(name):
+        span = high - low + 1
+        high = low + span * end // total - 1
+        low += span * start // total
+        while True:
+            if low >= _HALF or high < _HALF:
+                bit = int(low >= _HALF)
+                bits = (bits << (1 + pending)) | ((1 << pending) - 1 + bit)
+                pending = 0
+                offset = bit * _HALF
+            elif low >= _QUARTER and high < 3 * _QUARTER:
+                pending += 1
+                offset = _QUARTER
+            else:
+                break
+            shifts += 1
+            if shifts > 61:
+                return 0
+            low, high = 2 * (low - offset), 2 * (high - offset) + 1
+    pending += 1
+    bits = (bits << (1 + pending)) | ((1 << pending) - 1 + int(low >= _QUARTER))
+    return bits << (61 - shifts)
 
 
 def method_to_number(name: Union[str, bytes]) -> int:
-    """The number of a method name.
-
-    The compressed code when it decodes back to the name in canonical form
-    (case ignored; a digit or ``_`` read as the letter of its symbol) and
-    does not have bit 56 set; otherwise the hash form: a hash of the bytes
-    as written, with bit 56 set (``getSymbolType`` is ``#hmlnslheseoypnnp``).
-    ``#`` and sixteen of the letters ``eaiotnrslcuhdpmy`` is the text of a
-    hash number.  0: the empty name, a character that is not a letter, a
-    digit or ``_``, and any other text that starts with ``#``.
-    """
+    """Encode a method identifier or a canonical hash literal. Invalid input gives 0."""
     data = _text(name)
-    if not data:
+    if not 1 <= len(data) <= 256:
         return 0
-    symbols = METHOD_CHAR_TO_SYMBOL
-    if data[0] == 0x23:  # '#'
-        if len(data) != 17:
+    if data.startswith(b"#"):
+        if len(data) != 17 or any(b not in b"0123456789abcdef" for b in data[1:]):
             return 0
-        number = 0
-        for i in range(1, 17):
-            symbol = symbols[data[i]]
-            if symbol < 1 or symbol > 16:
-                return 0
-            number |= (symbol - 1) << (4 * (i - 1))
-        return number if number & _HASH_BIT else 0
-    for b in data:
-        if not symbols[b]:
-            return 0
-    number, whole = _encode(data, symbols, METHOD_MODEL, True)
-    if not whole:
-        number = 0
-    if number != 0 and (number & _HASH_BIT or _decode(number, METHOD_SYMBOLS, METHOD_MODEL) != _canonical_method(data)):
-        number = 0
-    if not number:
-        number = _seahash(data) | _HASH_BIT
-    return number
+        value = int(data[1:], 16)
+        return value if value & _HASH_BIT else 0
+    data = data.lower()
+    if any(b not in b"abcdefghijklmnopqrstuvwxyz0123456789_" for b in data):
+        return 0
+    return _compress_method(data.decode("ascii")) or (_seahash(data) | _HASH_BIT)
 
 
 def number_to_method(number: int) -> str:
-    """The text of a method number: the lower-case name, or ``#`` and sixteen letters for a hash number."""
+    """Return the canonical spelling, hash literal or empty string for a malformed code."""
     number = _number(number)
+    if number & _HASH_BIT:
+        return f"#{number:016x}"
     if not number:
         return ""
-    if number & _HASH_BIT:
-        return "#" + "".join(METHOD_SYMBOLS[((number >> (4 * i)) & 0x0F) + 1] for i in range(16))
-    out = _decode(number, METHOD_SYMBOLS, METHOD_MODEL)
-    return _LOGIC_ERROR if out is None else out
+    low, high = 0, _U32
+    code, tail = number >> 31, (number << 33) & _U64
+
+    def point(total: int) -> int:
+        return ((code - low + 1) * total - 1) // (high - low + 1)
+
+    def read(start: int, end: int, total: int) -> None:
+        nonlocal low, high, code, tail
+        span = high - low + 1
+        high = low + span * end // total - 1
+        low += span * start // total
+        while True:
+            if high < _HALF:
+                offset = 0
+            elif low >= _HALF:
+                offset = _HALF
+            elif low >= _QUARTER and high < 3 * _QUARTER:
+                offset = _QUARTER
+            else:
+                return
+            low, high = 2 * (low - offset), 2 * (high - offset) + 1
+            code = 2 * (code - offset) + (tail >> 63)
+            tail = (tail << 1) & _U64
+
+    previous = 0
+    result = ""
+    while len(result) <= 256:
+        total, row = _row(previous)
+        target = point(total)
+        start = 0
+        for symbol, weight in enumerate(row):
+            if target < start + weight:
+                break
+            start += weight
+        if not symbol:
+            return result if result and _compress_method(result) == number else ""
+        read(start, start + weight, total)
+        if symbol == 38:
+            idx = point(len(WORDS))
+            read(idx, idx + 1, len(WORDS))
+            result += WORDS[idx]
+        else:
+            result += _ALPHABET[symbol - 1]
+        previous = symbol
+    return ""

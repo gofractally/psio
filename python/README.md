@@ -911,21 +911,27 @@ type of the old one must exist in the new one, by name —
 
 ### Step 9c — Names as numbers
 
-`psio.method_to_number` / `number_to_method` and `psio.name_to_number` /
-`number_to_name` are the two arithmetic name coders of C++
-(`psio/compress_name.hpp`, `psio/name.hpp`): a short method name or an
-identifier name (`a`-`z`, `0`-`9`, `-`; at most 18 characters) as a 64-bit
-number. A number is a name's only if it decodes back to the name: where the
-compressed code would not, `name_to_number` gives 0 and `method_to_number`
-takes the hash form (bit 56 set, text `#` and sixteen letters).
+PSIO encodes identifiers and method names as unsigned 64-bit integers.
+`psio.name_to_number` accepts identifiers of up to 18 characters using
+`a-z`, digits and single hyphens, starting with a letter. An invalid
+identifier or one without an exact code gives 0.
+
+`psio.method_to_number` accepts 1 through 256 ASCII letters, digits and
+underscores. It lowercases letters and preserves digits and underscores.
+When the complete code exceeds 63 bits, the ID uses SeaHash of the
+lowercase spelling with bit 63 set. Its text form is `#` followed by
+sixteen lowercase hex digits. Empty or invalid text gives 0. Zero and
+malformed arithmetic IDs decode to the empty string.
 
 ```python
 n = psio.method_to_number("transfer")
 assert psio.number_to_method(n) == "transfer" and not psio.is_hash_name(n)
-assert psio.method_to_number("Transfer") == n                          # case is ignored
-h = psio.method_to_number("getSymbolType")                             # its code would not decode back
-assert h == 0xD55DF3070B8758EB and psio.is_hash_name(h)
-assert psio.number_to_method(h) == "#hmlnslheseoypnnp" and psio.method_to_number("#hmlnslheseoypnnp") == h
+assert psio.method_to_number("Transfer") == n
+assert psio.number_to_method(psio.method_to_number("List_V2")) == "list_v2"
+h = psio.method_to_number("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+assert h == 0xA1373A280EA02E38 and psio.is_hash_name(h)
+assert psio.number_to_method(h) == "#a1373a280ea02e38"
+assert psio.method_to_number("#a1373a280ea02e38") == h
 alice = psio.name_to_number("alice")
 assert alice != 0 and psio.number_to_name(alice) == "alice"
 assert psio.name_to_number("x--b") == 0 and psio.name_to_number("Alice") == 0

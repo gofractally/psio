@@ -1470,9 +1470,9 @@ pjsonValidate(bytes);    // true
 pjsonDecode(bytes);      // PjsonObject { entries: [['id', 42n], ['name', 'Alice'], ['tags', ['a', 'b']]] }
 ```
 
-**Names.** Two coders pack a short name into a 64-bit number (a `bigint`),
-each giving a number only to a text it decodes back to; every row of
-`conformance/name-vectors.json` is checked.
+**Names.** Two coders pack names into unsigned 64-bit integers
+(`bigint`). Both use the shared cross-language test vectors in
+`conformance/name-vectors.json`.
 
 - `nameToNumber(name)` / `numberToName(number)` (C++ `psio::name_to_number` /
   `number_to_name`): identifiers — 1 to 18 characters of `a-z`, `0-9` and
@@ -1481,20 +1481,23 @@ each giving a number only to a text it decodes back to; every row of
   has no number, `0n`. `nameToNumber(numberToName(n)) === n` says whether a
   number is a name's.
 - `methodToNumber(name)` / `numberToMethod(number)` (C++
-  `psio::detail::method_to_number` / `number_to_method`): method names —
-  letters, digits and `_`, case ignored. A name the coder cannot represent
-  exactly (`getSymbolType`: its code runs past 64 bits) takes a hash of its
-  bytes with bit 56 set, written `#` + 16 letters (`#hmlnslheseoypnnp`);
-  `isHashName` / `isCompressedName` tell the two apart. The empty name, a
-  character outside the alphabet and malformed `#` text give `0n`.
+  `psio::detail::method_to_number` / `number_to_method`) accept 1 through
+  256 ASCII letters, digits and underscores. They preserve digits and
+  underscores and fold letters to lowercase. When the complete code exceeds
+  63 bits, the ID uses SeaHash of the lowercase spelling with bit 63 set.
+  The text form of a hash is `#` followed by sixteen lowercase hex digits.
+  `isHashName` and `isCompressedName` test the tag. Empty or invalid text
+  gives `0n`. Zero and malformed arithmetic IDs decode to the empty string.
 
 ```typescript
 import { nameToNumber, numberToName, methodToNumber, numberToMethod, isHashName } from 'psio';
 numberToName(nameToNumber('alice'));             // 'alice'
 nameToNumber('x--b');                            // 0n: not a name
 numberToMethod(methodToNumber('transfer'));      // 'transfer'
-isHashName(methodToNumber('getSymbolType'));     // true
-numberToMethod(methodToNumber('getSymbolType')); // '#hmlnslheseoypnnp'
+numberToMethod(methodToNumber('List_V2'));       // 'list_v2'
+const longName = '7Xy2_Qq9abcDef00'.repeat(16);
+isHashName(methodToNumber(longName));             // true
+numberToMethod(methodToNumber(longName));         // '#ae70f2b8c0859888'
 ```
 
 **Hex.** `toHex(bytes)` (lowercase) and `fromHex(text)` (either case).

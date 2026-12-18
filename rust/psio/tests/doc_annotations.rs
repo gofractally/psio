@@ -538,7 +538,8 @@ fn names_as_numbers() {
     use psio::compress_name::{method_to_number, number_to_method, number_to_name};
     assert_eq!(number_to_name(6697231), "alice");
     assert_eq!(number_to_method(method_to_number("Transfer")), "transfer");
-    // A hash number is shown as '#' and 16 letters, and reads back.
-    assert_eq!(number_to_method(0xd55d_f307_0b87_58eb), "#hmlnslheseoypnnp");
-    assert_eq!(method_to_number("#hmlnslheseoypnnp"), 0xd55d_f307_0b87_58eb);
+    assert_eq!(number_to_method(method_to_number("List_V2")), "list_v2");
+    // A tagged ID prints as '#' and sixteen lowercase hex digits.
+    assert_eq!(number_to_method(0xa137_3a28_0ea0_2e38), "#a1373a280ea02e38");
+    assert_eq!(method_to_number("#a1373a280ea02e38"), 0xa137_3a28_0ea0_2e38);
 }
