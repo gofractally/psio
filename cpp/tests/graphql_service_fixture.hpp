@@ -542,8 +542,8 @@ type AccountEdge {
 }
 
 type PageInfo {
-  hasNextPage: Boolean!
   hasPreviousPage: Boolean!
+  hasNextPage: Boolean!
   startCursor: String
   endCursor: String
 }

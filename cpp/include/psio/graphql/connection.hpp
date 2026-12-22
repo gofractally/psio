@@ -228,12 +228,12 @@ namespace psio::graphql
 
    struct page_info
    {
-      bool                       hasNextPage     = false;
       bool                       hasPreviousPage = false;
+      bool                       hasNextPage     = false;
       std::optional<page_cursor> startCursor;
       std::optional<page_cursor> endCursor;
    };
-   PSIO_REFLECT(page_info, hasNextPage, hasPreviousPage, startCursor, endCursor)
+   PSIO_REFLECT(page_info, hasPreviousPage, hasNextPage, startCursor, endCursor)
    template <>
    struct type_name<page_info>
    {

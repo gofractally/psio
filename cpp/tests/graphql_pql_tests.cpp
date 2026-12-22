@@ -281,6 +281,37 @@ TEST_CASE("pql: the service fixture's queries, as text and as pql", "[graphql][p
       });
 }
 
+// The twins case for PageInfo (gofractally/psibase#3105): the type as this
+// library publishes it is conformance/pql/page-info.graphql, member for
+// member and in that order. The Rust library is held to the same file
+// (rust/psio/tests/graphql_typed_cursors.rs), so the two cannot drift apart:
+// a member's place is its slot in a compiled query and part of the schema's
+// bytes. (PageInfo alone: the connection types are not yet the same in the
+// two libraries.)
+TEST_CASE("pql: PageInfo is the shared one", "[graphql][pql]")
+{
+   const std::vector<char> file = read(std::string{PSIO_PQL_CONFORMANCE} + "/page-info.graphql");
+   REQUIRE(!file.empty());
+   const std::string_view expected{file.data(), file.size()};
+
+   const auto        schema = psio::graphql::pql::service<gqls::Query>::schema();
+   const std::string sdl    = psio::graphql::pql::to_sdl(schema);
+   const std::size_t from   = sdl.find("type PageInfo {\n");
+   REQUIRE(from != std::string::npos);
+   const std::size_t end = sdl.find("}\n", from);
+   REQUIRE(end != std::string::npos);
+   CHECK(std::string_view{sdl}.substr(from, end + 2 - from) == expected);
+
+   // The same from the reflected type: its members, in order.
+   std::vector<std::string> names;
+   for (const auto& object : schema.objects)
+      if (object.name == "PageInfo")
+         for (const auto& slot : object.slots)
+            if (slot)
+               names.push_back(slot->name);
+   CHECK(names == std::vector<std::string>{"hasPreviousPage", "hasNextPage", "startCursor", "endCursor"});
+}
+
 // ── Tuples, maps, sets and ids ──────────────────────────────────────────
 //
 // The Rust test (graphql_shapes.rs) has this model too. Its client compiled

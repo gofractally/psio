@@ -464,7 +464,7 @@ PSIO_REFLECT(Query, method(accounts, range, page))
 ```graphql
 type AccountConnection { edges: [AccountEdge!]!  pageInfo: PageInfo! }
 type AccountEdge       { node: Account!  cursor: String! }
-type PageInfo          { hasNextPage: Boolean!  hasPreviousPage: Boolean!  startCursor: String  endCursor: String }
+type PageInfo          { hasPreviousPage: Boolean!  hasNextPage: Boolean!  startCursor: String  endCursor: String }
 ```
 
 ### The source

@@ -774,6 +774,13 @@ is, and takes it back as one); the C++ client
 is not yet (its corpus test reads `prepared.json` only), and the C++
 service's `psio::graphql::connection` builds `String` cursors only.
 
+`PageInfo` has one member order in every implementation: `hasPreviousPage`,
+`hasNextPage`, `startCursor`, `endCursor` (a member's place is its slot in a
+compiled query and part of the schema's bytes).
+`conformance/pql/page-info.graphql` is the type with a text cursor; the C++
+service (`cpp/tests/graphql_pql_tests.cpp`) and the Rust service
+(`rust/psio/tests/graphql_typed_cursors.rs`) are each held to it.
+
 ## 12. A page: prepare, send, read
 
 A page that shows a service's data has three moments: it is BUILT (the
