@@ -503,7 +503,7 @@ namespace psio {
             std::size_t slots = ::psio::is_dwnc_v<U> ? 0 : 1;
             bound       rest  = 0;
             [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-               auto field = [&]<std::size_t I>() {
+               [[maybe_unused]] auto field = [&]<std::size_t I>() {
                   // (As the type the member is encoded as: wire_type.hpp.)
                   using F = ::psio::wire_type_t<typename R::template member_type<I>>;
                   using eff = ::psio::effective_annotations_for<
