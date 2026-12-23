@@ -679,7 +679,7 @@ template <std::size_t W> class Codec
       {
          if (at)
          {
-            const schema_types::AnyType *type;
+            const schema_types::AnyType *type = nullptr;
             PSIO_PSSZ_IR_TRY(resolve(*at, type));
             at = nullptr;
             result = false;
@@ -705,7 +705,7 @@ template <std::size_t W> class Codec
                             result = true;
                          else if (byte_adapter_id(t.id))
                          {
-                            const schema_types::AnyType *child;
+                            const schema_types::AnyType *child = nullptr;
                             PSIO_PSSZ_IR_TRY(inner(t.type, child));
                             if (std::holds_alternative<schema_types::Array>(child->value))
                                below = child;
@@ -812,7 +812,7 @@ template <std::size_t W> class Codec
       {
          if (at)
          {
-            const schema_types::AnyType *type;
+            const schema_types::AnyType *type = nullptr;
             bool boxed = false;
             PSIO_PSSZ_IR_TRY(resolve(*at, type, &boxed));
             at = nullptr;
@@ -884,13 +884,13 @@ template <std::size_t W> class Codec
                       using T = std::decay_t<decltype(t)>;
                       if constexpr (std::is_same_v<T, schema_types::Int>)
                       {
-                         std::size_t size;
+                         std::size_t size = 0;
                          PSIO_PSSZ_IR_TRY(int_size(t, size));
                          result = size;
                       }
                       else if constexpr (std::is_same_v<T, schema_types::Float>)
                       {
-                         std::size_t size;
+                         std::size_t size = 0;
                          PSIO_PSSZ_IR_TRY(float_size(t, size));
                          result = size;
                       }
@@ -913,7 +913,7 @@ template <std::size_t W> class Codec
                             result = 1;
                          else if (byte_adapter_id(t.id))
                          {
-                            const schema_types::AnyType *child;
+                            const schema_types::AnyType *child = nullptr;
                             PSIO_PSSZ_IR_TRY(inner(t.type, child));
                             return sequence(*child);
                          }
@@ -927,8 +927,8 @@ template <std::size_t W> class Codec
                          else if (t.id == "bitvector" || t.id == "bitlist")
                          {
                             // ceil(N / 8) bytes; a bitlist one more for its delimiter.
-                            std::size_t count;
-                            bool list;
+                            std::size_t count = 0;
+                            bool list = false;
                             PSIO_PSSZ_IR_TRY(bit_shape(t, count, list));
                             result = bound_add(Bound{count / 8 + (count % 8 ? 1 : 0)},
                                                Bound{list ? 1u : 0u});
@@ -1003,7 +1003,7 @@ template <std::size_t W> class Codec
                break;
             case Frame::Kind::elements:
             {
-               bool fixed;
+               bool fixed = false;
                PSIO_PSSZ_IR_TRY(fixed_child(*frame.child, fixed));
                result = bound_multiply(frame.count, result);
                if (!fixed)
@@ -1015,7 +1015,7 @@ template <std::size_t W> class Codec
             {
                if (frame.next > 0)
                {
-                  bool fixed;
+                  bool fixed = false;
                   PSIO_PSSZ_IR_TRY(fixed_child(*frame.child, fixed));
                   if (!fixed)
                      ++frame.count;
@@ -1135,7 +1135,7 @@ template <std::size_t W> class Codec
    {
       if constexpr (!automatic)
       {
-         const schema_types::AnyType *type;
+         const schema_types::AnyType *type = nullptr;
          PSIO_PSSZ_IR_TRY(resolve(root, type));
          if (auto values = record_attributes(*type))
          {
@@ -1181,7 +1181,7 @@ template <std::size_t W> class Codec
    // dynamic value is the inner value).
    codec_status nested_member(const schema_types::AnyType &type, bool &out) const
    {
-      const schema_types::AnyType *at;
+      const schema_types::AnyType *at = nullptr;
       out = false;
       PSIO_PSSZ_IR_TRY(resolve(type, at));
       for (std::size_t hops = 0; hops <= kMaxValidationDepth; ++hops)
@@ -1201,12 +1201,12 @@ template <std::size_t W> class Codec
    codec_status nested_bound(const schema_types::AnyType &type, std::span<const char> wire,
                              const LengthBound &bound) const
    {
-      const schema_types::AnyType *at;
+      const schema_types::AnyType *at = nullptr;
       PSIO_PSSZ_IR_TRY(resolve(type, at));
       while (auto option = std::get_if<schema_types::Option>(&at->value))
       {
          PSIO_PSSZ_IR_TRY(inner(option->type, at));
-         bool selector;
+         bool selector = false;
          PSIO_PSSZ_IR_TRY(can_be_empty(*at, selector));
          if (wire.empty() || (selector && wire[0] == 0))
             return codec_ok();
@@ -1333,7 +1333,7 @@ template <std::size_t W> class Codec
    }
    codec_status enum_underlying(const schema_types::Enum &named) const
    {
-      const schema_types::AnyType *under;
+      const schema_types::AnyType *under = nullptr;
       PSIO_PSSZ_IR_TRY(direct(named.type, under));
       // Any integer the codec has; text needs 8 to 64 bits (pssz_ir_json.hpp).
       if (!std::holds_alternative<schema_types::Int>(under->value))
@@ -1366,7 +1366,7 @@ template <std::size_t W> class Codec
                *boxed = true;
             if (custom->id == "json")
             {
-               const schema_types::AnyType *text;
+               const schema_types::AnyType *text = nullptr;
                PSIO_PSSZ_IR_TRY(alias(*custom->type, text));
                auto string = std::get_if<schema_types::Custom>(&text->value);
                if (!string || string->id != "utf8")
@@ -1403,7 +1403,7 @@ template <std::size_t W> class Codec
    // malformed schema.
    codec_status time_ticks(const schema_types::AnyType &inner_type) const
    {
-      const schema_types::AnyType *ticks;
+      const schema_types::AnyType *ticks = nullptr;
       PSIO_PSSZ_IR_TRY(direct(inner_type, ticks));
       auto integer = std::get_if<schema_types::Int>(&ticks->value);
       if (!integer || (integer->bits != 8 && integer->bits != 16 && integer->bits != 32 &&
@@ -1538,7 +1538,7 @@ template <std::size_t W> class Codec
    }
    codec_status primitive_adapter(const schema_types::Custom &custom, std::uint32_t bits) const
    {
-      const schema_types::AnyType *type;
+      const schema_types::AnyType *type = nullptr;
       PSIO_PSSZ_IR_TRY(direct(custom.type, type));
       auto integer = std::get_if<schema_types::Int>(&type->value);
       return integer && integer->bits == bits && !integer->isSigned
@@ -1547,9 +1547,9 @@ template <std::size_t W> class Codec
    }
    codec_status bit_shape(const schema_types::Custom &custom, std::size_t &count, bool &list) const
    {
-      const schema_types::AnyType *container;
+      const schema_types::AnyType *container = nullptr;
       PSIO_PSSZ_IR_TRY(direct(custom.type, container));
-      const schema_types::AnyType *element;
+      const schema_types::AnyType *element = nullptr;
       std::uint64_t bound;
       if (custom.id == "bitvector")
       {
@@ -1622,7 +1622,7 @@ template <std::size_t W> class Codec
       };
       if (record)
       {
-         bool found;
+         bool found = false;
          PSIO_PSSZ_IR_TRY(known(record, n, out, found));
          if (found)
             return codec_ok();
@@ -1635,7 +1635,7 @@ template <std::size_t W> class Codec
          {
             PSIO_PSSZ_IR_TRY(depth(n));
             reached(n);
-            const schema_types::AnyType *type;
+            const schema_types::AnyType *type = nullptr;
             PSIO_PSSZ_IR_TRY(resolve(*at, type));
             at = nullptr;
             result = {};
@@ -1660,7 +1660,7 @@ template <std::size_t W> class Codec
                    }
                    else if constexpr (std::is_same_v<T, schema_types::Array>)
                    {
-                      bool found;
+                      bool found = false;
                       PSIO_PSSZ_IR_TRY(known(&t, n, result, found));
                       if (found)
                          return codec_ok();
@@ -1672,7 +1672,7 @@ template <std::size_t W> class Codec
                    }
                    else if constexpr (std::is_same_v<T, schema_types::Struct>)
                    {
-                      bool found;
+                      bool found = false;
                       PSIO_PSSZ_IR_TRY(known(&t.members, n, result, found));
                       if (!found)
                          frames.push_back({&t.members, nullptr, 0, {true, 0, false}, n, n, &t.members});
@@ -1682,7 +1682,7 @@ template <std::size_t W> class Codec
                    {
                       if (dwnc(t.attributes))
                       {
-                         bool found;
+                         bool found = false;
                          PSIO_PSSZ_IR_TRY(known(&t.members, n, result, found));
                          if (!found)
                             frames.push_back(
@@ -1707,8 +1707,8 @@ template <std::size_t W> class Codec
                       }
                       if (t.id == "bitvector" || t.id == "bitlist")
                       {
-                         std::size_t count;
-                         bool list;
+                         std::size_t count = 0;
+                         bool list = false;
                          PSIO_PSSZ_IR_TRY(bit_shape(t, count, list));
                          result = {!list, list ? 0 : packed_byte_count(count), false};
                          return codec_ok();
@@ -1796,7 +1796,7 @@ template <std::size_t W> class Codec
       while (at)
       {
          PSIO_PSSZ_IR_TRY(depth(n));
-         const schema_types::AnyType *type;
+         const schema_types::AnyType *type = nullptr;
          PSIO_PSSZ_IR_TRY(resolve(*at, type));
          at = nullptr;
          out = false;
@@ -1824,7 +1824,7 @@ template <std::size_t W> class Codec
                       out = true;
                       return codec_ok();
                    }
-                   const schema_types::AnyType *child;
+                   const schema_types::AnyType *child = nullptr;
                    PSIO_PSSZ_IR_TRY(inner(t.type, child));
                    Layout info;
                    PSIO_PSSZ_IR_TRY(layout(*child, info, n + 1));
@@ -1848,8 +1848,8 @@ template <std::size_t W> class Codec
                       return primitive_adapter(t, t.id == "bool" ? 1 : 8);
                    if (t.id == "bitvector" || t.id == "bitlist")
                    {
-                      std::size_t count;
-                      bool list;
+                      std::size_t count = 0;
+                      bool list = false;
                       PSIO_PSSZ_IR_TRY(bit_shape(t, count, list));
                       out = !list && !count;
                       return codec_ok();
@@ -1901,7 +1901,7 @@ template <std::size_t W> class Codec
    codec_status bound_bytes(const schema_types::AnyType &input, std::size_t count,
                             bool check_count = true) const
    {
-      const schema_types::AnyType *type;
+      const schema_types::AnyType *type = nullptr;
       PSIO_PSSZ_IR_TRY(direct(input, type));
       const schema_types::AnyType *element = nullptr;
       if (auto list = std::get_if<schema_types::List>(&type->value))
@@ -1989,7 +1989,7 @@ template <std::size_t W> class Codec
       std::size_t keep = 0;
       for (const auto &member : members)
       {
-         const schema_types::AnyType *type;
+         const schema_types::AnyType *type = nullptr;
          PSIO_PSSZ_IR_TRY(child_of(member.type, type));
          Layout info;
          PSIO_PSSZ_IR_TRY(layout(*type, info));
@@ -2062,7 +2062,7 @@ template <std::size_t W> class Codec
       std::vector<psio::detail::pssz_field_layout> fields;
       for (const auto &member : members)
       {
-         const schema_types::AnyType *type;
+         const schema_types::AnyType *type = nullptr;
          PSIO_PSSZ_IR_TRY(child_of(member.type, type));
          Layout info;
          PSIO_PSSZ_IR_TRY(layout(*type, info));
@@ -2130,7 +2130,7 @@ template <std::size_t W> class Codec
       }
       else
       {
-         std::size_t first;
+         std::size_t first = 0;
          PSIO_PSSZ_IR_TRY(read_offset(bytes, 0, w, first));
          if (!first || first % w || first > bytes.size())
             return fail("pssz IR: invalid list offset table");
@@ -2176,7 +2176,7 @@ template <std::size_t W> class Codec
          out.reserve(count);
          for (std::size_t i = 0; i < count; ++i)
          {
-            std::size_t begin, end = bytes.size();
+            std::size_t begin = 0, end = bytes.size();
             PSIO_PSSZ_IR_TRY(read_offset(bytes, i * w, w, begin));
             if (i + 1 < count)
                PSIO_PSSZ_IR_TRY(read_offset(bytes, (i + 1) * w, w, end));
@@ -2215,7 +2215,7 @@ template <std::size_t W> class Codec
    // The offset width `root` uses for its own header / slots / table.
    codec_status width(const schema_types::AnyType &root, std::size_t &out) const
    {
-      const schema_types::AnyType *type;
+      const schema_types::AnyType *type = nullptr;
       bool boxed = false;
       PSIO_PSSZ_IR_TRY(resolve(root, type, &boxed));
       // A box has no header of its own: the boxed type is encoded at its
@@ -2250,7 +2250,7 @@ template <std::size_t W> class Codec
       std::vector<const schema_types::AnyType *> pending{&root}, seen;
       while (!pending.empty())
       {
-         const schema_types::AnyType *type;
+         const schema_types::AnyType *type = nullptr;
          PSIO_PSSZ_IR_TRY(resolve(*pending.back(), type));
          pending.pop_back();
          if (std::find(seen.begin(), seen.end(), type) != seen.end())
@@ -2321,8 +2321,8 @@ template <std::size_t W> class Codec
                       PSIO_PSSZ_IR_TRY(primitive_adapter(t, t.id == "bool" ? 1 : 8));
                    else if (t.id == "bitvector" || t.id == "bitlist")
                    {
-                      std::size_t count;
-                      bool list;
+                      std::size_t count = 0;
+                      bool list = false;
                       PSIO_PSSZ_IR_TRY(bit_shape(t, count, list));
                    }
                    else if (byte_adapter_id(t.id))
@@ -2355,12 +2355,12 @@ template <std::size_t W> class Codec
                 }
                 else if constexpr (std::is_same_v<T, schema_types::Int>)
                 {
-                   std::size_t size;
+                   std::size_t size = 0;
                    PSIO_PSSZ_IR_TRY(int_size(t, size));
                 }
                 else if constexpr (std::is_same_v<T, schema_types::Float>)
                 {
-                   std::size_t size;
+                   std::size_t size = 0;
                    PSIO_PSSZ_IR_TRY(float_size(t, size));
                 }
                 else
@@ -2396,7 +2396,7 @@ template <std::size_t W> class Codec
       // position_count): it reaches a list through Option only.
       const auto member_count = std::exchange(position_count, std::nullopt);
       PSIO_PSSZ_IR_TRY(depth(n));
-      const schema_types::AnyType *type;
+      const schema_types::AnyType *type = nullptr;
       bool is_json = false;
       PSIO_PSSZ_IR_TRY(resolve(input, type, nullptr, &is_json));
       if (is_json)
@@ -2413,7 +2413,7 @@ template <std::size_t W> class Codec
              using T = std::decay_t<decltype(t)>;
              if constexpr (std::is_same_v<T, schema_types::Int>)
              {
-                std::size_t size;
+                std::size_t size = 0;
                 PSIO_PSSZ_IR_TRY(int_size(t, size));
                 if (t.bits == 256)
                 {
@@ -2450,7 +2450,7 @@ template <std::size_t W> class Codec
              }
              else if constexpr (std::is_same_v<T, schema_types::Float>)
              {
-                std::size_t size;
+                std::size_t size = 0;
                 PSIO_PSSZ_IR_TRY(float_size(t, size));
                 std::uint64_t raw;
                 if (size == 4)
@@ -2474,7 +2474,7 @@ template <std::size_t W> class Codec
              {
                 if (assoc_id(t.id))
                    return encode_assoc(t, value, out, n, member_count);
-                const schema_types::AnyType *child;
+                const schema_types::AnyType *child = nullptr;
                 PSIO_PSSZ_IR_TRY(inner(t.type, child));
                 if (t.id == "bool")
                 {
@@ -2519,8 +2519,8 @@ template <std::size_t W> class Codec
                    auto value_bits = std::get_if<Bits>(&value.value);
                    if (!value_bits)
                       return fail("pssz IR: explicit packed Bits value required");
-                   std::size_t bound;
-                   bool list;
+                   std::size_t bound = 0;
+                   bool list = false;
                    PSIO_PSSZ_IR_TRY(bit_shape(t, bound, list));
                    if (value_bits->bit_count > std::numeric_limits<std::size_t>::max())
                       return fail("pssz IR: bit count exceeds platform capacity");
@@ -2548,9 +2548,9 @@ template <std::size_t W> class Codec
                 auto v = std::get_if<Optional>(&value.value);
                 if (!v)
                    return fail("pssz IR: explicit optional value required");
-                const schema_types::AnyType *child;
+                const schema_types::AnyType *child = nullptr;
                 PSIO_PSSZ_IR_TRY(child_of(t.type, child));
-                bool selector;
+                bool selector = false;
                 PSIO_PSSZ_IR_TRY(can_be_empty(*child, selector));
                 if (selector)
                    out.push_back(v->some ? 1 : 0);
@@ -2571,7 +2571,7 @@ template <std::size_t W> class Codec
                 bool stable = true;
                 if constexpr (std::is_same_v<T, schema_types::Object>)
                    stable = dwnc(t.attributes);
-                std::size_t w;
+                std::size_t w = 0;
                 PSIO_PSSZ_IR_TRY(width_of(*type, w));
                 const std::size_t start = out.size();
                 // The members lie beneath this record's cap, or beneath none.
@@ -2590,7 +2590,7 @@ template <std::size_t W> class Codec
                 std::vector<const schema_types::AnyType *> types;
                 for (std::size_t i = 0; i < v->size(); ++i)
                 {
-                   const schema_types::AnyType *child;
+                   const schema_types::AnyType *child = nullptr;
                    PSIO_PSSZ_IR_TRY(child_of(t.members[i], child));
                    types.push_back(child);
                    Layout info;
@@ -2601,7 +2601,7 @@ template <std::size_t W> class Codec
                 std::vector<Field> fields(keep);
                 for (std::size_t i = 0; i < keep; ++i)
                    PSIO_PSSZ_IR_TRY(encode_field(*types[i], (*v)[i], n + 1, fields[i]));
-                std::size_t w;
+                std::size_t w = 0;
                 PSIO_PSSZ_IR_TRY(width_of(*type, w));
                 PSIO_PSSZ_IR_TRY(encode_fields(fields, false, w, out));
              }
@@ -2612,9 +2612,9 @@ template <std::size_t W> class Codec
                 auto v = std::get_if<Sequence>(&value.value);
                 if (!v)
                    return fail("pssz IR: sequence value required");
-                const schema_types::AnyType *child;
+                const schema_types::AnyType *child = nullptr;
                 PSIO_PSSZ_IR_TRY(child_of(t.type, child));
-                std::size_t w;
+                std::size_t w = 0;
                 PSIO_PSSZ_IR_TRY(width_of(*type, w, member_count));
                 if constexpr (std::is_same_v<T, schema_types::List>)
                    PSIO_PSSZ_IR_TRY(encode_sequence(*child, *v, false, 0, false, w, out, n));
@@ -2630,7 +2630,7 @@ template <std::size_t W> class Codec
                 if (!v || !v->payload || t.members.empty() || t.members.size() > 256 ||
                     v->selector >= t.members.size())
                    return fail("pssz IR: invalid explicit variant");
-                const schema_types::AnyType *child;
+                const schema_types::AnyType *child = nullptr;
                 PSIO_PSSZ_IR_TRY(child_of(t.members[v->selector].type, child));
                 out.push_back(static_cast<char>(v->selector));
                 PSIO_PSSZ_IR_TRY(encode_at(*child, *v->payload, out, n + 1));
@@ -2723,7 +2723,7 @@ codec_status Codec<W>::decode_shape(const schema_types::AnyType &input,
    // The lengthBound count of the member this value is (see position_count).
    const auto member_count = std::exchange(position_count, std::nullopt);
    PSIO_PSSZ_IR_TRY(depth(n));
-   const schema_types::AnyType *type;
+   const schema_types::AnyType *type = nullptr;
    bool is_json = false;
    PSIO_PSSZ_IR_TRY(resolve(input, type, nullptr, &is_json));
    // The string of a "json" node holds one JSON value.
@@ -2735,7 +2735,7 @@ codec_status Codec<W>::decode_shape(const schema_types::AnyType &input,
           using T = std::decay_t<decltype(t)>;
           if constexpr (std::is_same_v<T, schema_types::Int>)
           {
-             std::size_t size;
+             std::size_t size = 0;
              PSIO_PSSZ_IR_TRY(int_size(t, size));
              if (bytes.size() != size)
                 return fail("pssz IR: integer span mismatch");
@@ -2766,7 +2766,7 @@ codec_status Codec<W>::decode_shape(const schema_types::AnyType &input,
           }
           else if constexpr (std::is_same_v<T, schema_types::Float>)
           {
-             std::size_t size;
+             std::size_t size = 0;
              PSIO_PSSZ_IR_TRY(float_size(t, size));
              if (bytes.size() != size)
                 return fail("pssz IR: float span mismatch");
@@ -2782,7 +2782,7 @@ codec_status Codec<W>::decode_shape(const schema_types::AnyType &input,
           {
              if (assoc_id(t.id))
                 return decode_assoc(t, bytes, out, n, member_count);
-             const schema_types::AnyType *child;
+             const schema_types::AnyType *child = nullptr;
              PSIO_PSSZ_IR_TRY(inner(t.type, child));
              if (t.id == "bool")
              {
@@ -2814,8 +2814,8 @@ codec_status Codec<W>::decode_shape(const schema_types::AnyType &input,
              }
              else if (t.id == "bitvector" || t.id == "bitlist")
              {
-                std::size_t bound;
-                bool list;
+                std::size_t bound = 0;
+                bool list = false;
                 PSIO_PSSZ_IR_TRY(bit_shape(t, bound, list));
                 std::size_t count = bound;
                 if (list)
@@ -2838,9 +2838,9 @@ codec_status Codec<W>::decode_shape(const schema_types::AnyType &input,
           }
           else if constexpr (std::is_same_v<T, schema_types::Option>)
           {
-             const schema_types::AnyType *child;
+             const schema_types::AnyType *child = nullptr;
              PSIO_PSSZ_IR_TRY(child_of(t.type, child));
-             bool selector;
+             bool selector = false;
              PSIO_PSSZ_IR_TRY(can_be_empty(*child, selector));
              if (selector)
              {
@@ -2876,7 +2876,7 @@ codec_status Codec<W>::decode_shape(const schema_types::AnyType &input,
              if constexpr (std::is_same_v<T, schema_types::Object>)
                 stable = dwnc(t.attributes);
              PSIO_PSSZ_IR_TRY(check_cap(*type, bytes.size()));
-             std::size_t w;
+             std::size_t w = 0;
              PSIO_PSSZ_IR_TRY(width_of(*type, w));
              Record values;
              std::optional<std::uint64_t> own_cap;
@@ -2889,11 +2889,11 @@ codec_status Codec<W>::decode_shape(const schema_types::AnyType &input,
           {
              std::vector<psio::detail::pssz_field_layout> fields;
              std::vector<const schema_types::AnyType *> types;
-             std::size_t w;
+             std::size_t w = 0;
              PSIO_PSSZ_IR_TRY(width_of(*type, w));
              for (const auto &member : t.members)
              {
-                const schema_types::AnyType *child;
+                const schema_types::AnyType *child = nullptr;
                 PSIO_PSSZ_IR_TRY(child_of(member, child));
                 Layout info;
                 PSIO_PSSZ_IR_TRY(layout(*child, info));
@@ -2924,9 +2924,9 @@ codec_status Codec<W>::decode_shape(const schema_types::AnyType &input,
                              std::is_same_v<T, schema_types::BoundedList> ||
                              std::is_same_v<T, schema_types::Array>)
           {
-             const schema_types::AnyType *child;
+             const schema_types::AnyType *child = nullptr;
              PSIO_PSSZ_IR_TRY(child_of(t.type, child));
-             std::size_t w;
+             std::size_t w = 0;
              PSIO_PSSZ_IR_TRY(width_of(*type, w, member_count));
              Sequence values;
              if constexpr (std::is_same_v<T, schema_types::List>)
@@ -2945,7 +2945,7 @@ codec_status Codec<W>::decode_shape(const schema_types::AnyType &input,
              const std::size_t selector = static_cast<unsigned char>(bytes[0]);
              if (selector >= t.members.size())
                 return fail("pssz IR: variant selector out of range");
-             const schema_types::AnyType *child;
+             const schema_types::AnyType *child = nullptr;
              PSIO_PSSZ_IR_TRY(child_of(t.members[selector].type, child));
              Value value;
              PSIO_PSSZ_IR_TRY(decode_at(*child, bytes.subspan(1), value, n + 1));
