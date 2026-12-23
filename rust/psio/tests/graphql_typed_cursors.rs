@@ -396,6 +396,28 @@ const BEFORE_REQUEST: &str = "cb35a3eb6a29cb62700100021300000000300f000003018700
 const BEFORE_ANSWER: &str = "006c00000004000000040000000c0000000c0000003a0000004e000000080000001b00000008000000080000000a0000006332040200000008000000080000000a000000633304030000000a00000001010a0000000d000000016332016333080000000d00000004020000000403000000";
 const BEFORE_PAGE_INFO_KEY: u64 = 0x29ccad71bda18e2;
 
+/// The twins case for `PageInfo` (gofractally/psibase#3105): the type as
+/// this library publishes it for a text cursor is
+/// `conformance/pql/page-info.graphql`, member for member and in that
+/// order. The C++ library is held to the same file
+/// (`cpp/tests/graphql_pql_tests.cpp`), so the two cannot drift apart:
+/// a member's place is its slot in a compiled query and part of the
+/// schema's bytes. (`PageInfo` alone: the connection types are not yet the
+/// same in the two libraries.)
+#[test]
+fn page_info_is_the_shared_one() {
+    let sdl = to_sdl(&schema_of::<Paged>().unwrap());
+    let from = sdl.find("type PageInfo {\n").expect("PageInfo in the SDL");
+    let block = &sdl[from..];
+    let block = &block[..block.find("}\n").expect("the end of PageInfo") + 2];
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../conformance/pql/page-info.graphql");
+    assert_eq!(block, std::fs::read_to_string(path).expect("conformance/pql/page-info.graphql"));
+    // The same from the type itself: its slots, in order.
+    let schema = schema_of::<Paged>().unwrap();
+    let names: Vec<&str> = object(&schema, "PageInfo").slots.iter().flatten().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["hasPreviousPage", "hasNextPage", "startCursor", "endCursor"]);
+}
+
 const PAGE_TEXT: &str = "query($first: Int, $after: String) { page(first: $first, after: $after) { edges { cursor node { id } } pageInfo { hasPreviousPage hasNextPage startCursor endCursor } nodes { id } } }";
 
 /// A connection whose cursor is `String` is what it was: the same published

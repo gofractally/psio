@@ -1074,7 +1074,7 @@ TEST_CASE("graphql: SDL", "[graphql][introspection]")
            "type Tuple_Int_String {\n  _0: Int!\n  _1: String!\n}\n",
            "type ItemConnection {\n  edges: [ItemEdge!]!\n  pageInfo: PageInfo!\n}\n",
            "type ItemEdge {\n  node: Item!\n  cursor: String!\n}\n",
-           "type PageInfo {\n  hasNextPage: Boolean!\n  hasPreviousPage: Boolean!\n  startCursor: String\n  endCursor: String\n}",
+           "type PageInfo {\n  hasPreviousPage: Boolean!\n  hasNextPage: Boolean!\n  startCursor: String\n  endCursor: String\n}",
            "scalar AccountName\n", "scalar UInt64\n", "scalar Int64\n", "scalar Bytes\n", "scalar DateTimeSeconds\n",
            "scalar Milliseconds\n",
            "  range: [Int!]!\n  pair: Tuple_Int_String!\n  detail: Tag_or_Extra!\n  big: Int64!\n  small: Int!\n"

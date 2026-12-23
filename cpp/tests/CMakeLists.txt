@@ -1271,7 +1271,8 @@ psio_add_test(psio_schema_flat_tests schema_flat_tests.cpp)
 # library speaks (fixtures shared with rust/psio/tests).
 psio_add_test(psio_graphql_pql_tests graphql_pql_tests.cpp)
 target_compile_definitions(psio_graphql_pql_tests PRIVATE
-   PSIO_PQL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../../rust/psio/tests/fixtures")
+   PSIO_PQL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../../rust/psio/tests/fixtures"
+   PSIO_PQL_CONFORMANCE="${CMAKE_CURRENT_SOURCE_DIR}/../../conformance/pql")
 
 # What a pql request must not be able to do: argument values outside their
 # type, answers over the limit, a mutation run in part.
