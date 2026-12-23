@@ -237,11 +237,21 @@ namespace psio {
       // scope, in any namespace) makes `Impl` reachable from T alone. The
       // lookup does not depend on access, so the macro may sit in a private
       // section of the class it reflects.
+      // Meant: one plain function per argument, not a function template.
+      // One for a type with internal linkage is not always defined.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnon-template-friend"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
       template <typename T>
       struct reflect_slot
       {
          friend constexpr auto psio_reflect_lookup(reflect_slot);
       };
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
       template <typename T, typename Impl>
       struct reflect_bind
       {
@@ -1697,11 +1707,21 @@ namespace psio
       {
          static constexpr bool is_reflected = false;
       };
+      // Meant: one plain function per argument, not a function template.
+      // One for a type with internal linkage is not always defined.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnon-template-friend"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
       template <typename E>
       struct enum_slot
       {
          friend constexpr auto psio_enum_lookup(enum_slot);
       };
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
       template <typename E, typename Impl>
       struct enum_bind
       {

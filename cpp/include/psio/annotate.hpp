@@ -815,6 +815,13 @@ namespace psio {
       // Separate statements. `annotation_bind<X, Holder>` defines the
       // friend `annotation_slot<X>` declares; a second bind for one X
       // redefines it, which does not compile.
+      // Meant: one plain function per argument, not a function template.
+      // One for a type with internal linkage is not always defined.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnon-template-friend"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
       template <auto X>
       struct annotation_slot
       {
@@ -824,6 +831,9 @@ namespace psio {
          // silent no-op.
          friend constexpr auto psio_annotation_was_read(annotation_slot);
       };
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
       template <auto X, typename Holder>
       struct annotation_bind
       {
@@ -859,12 +869,22 @@ namespace psio {
 
       // The same pair once per class: "a separate statement annotates some
       // member of C", and "C's member annotations were read while none did".
+      // Meant: one plain function per argument, not a function template.
+      // One for a type with internal linkage is not always defined.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnon-template-friend"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
       template <typename C>
       struct member_attrs_slot
       {
          friend constexpr auto psio_member_attrs_declared(member_attrs_slot);
          friend constexpr auto psio_member_attrs_read(member_attrs_slot);
       };
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
       template <typename C>
       struct member_attrs_mark
       {

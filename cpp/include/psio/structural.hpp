@@ -220,11 +220,19 @@ namespace detail
 
    // Registration slots (see reflect.hpp's reflect_slot): a friend function
    // declared by the slot and defined by instantiating the binding.
+   // Meant: one plain function per argument, not a function template.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnon-template-friend"
+#endif
    template <typename Tag>
    struct interface_slot
    {
       friend constexpr auto psio_interface_lookup(interface_slot);
    };
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
    template <typename Tag, typename Impl>
    struct interface_bind
    {
@@ -244,11 +252,19 @@ namespace detail
       using type = decltype(psio_interface_lookup(interface_slot<Tag>{}));
    };
 
+   // Meant: one plain function per argument, not a function template.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnon-template-friend"
+#endif
    template <typename T>
    struct interface_of_slot
    {
       friend constexpr auto psio_interface_of_lookup(interface_of_slot);
    };
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
    template <typename T, typename Tag>
    struct interface_of_bind
    {
