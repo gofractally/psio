@@ -226,13 +226,12 @@ namespace psio {
 
    struct fast_buf_stream
    {
-      static inline char empty_storage{};
       char* begin;
       char* pos;
       char* end;
 
       fast_buf_stream(char* p, std::size_t size) noexcept
-         : begin(p ? p : &empty_storage), pos(begin), end(begin + size)
+         : begin(p), pos(p), end(p + size)
       {
       }
 
@@ -294,8 +293,12 @@ namespace psio {
 
       void write(const void* src, std::size_t n)
       {
-         const char* s = static_cast<const char*>(src);
-         data.insert(data.end(), s, s + n);
+         // Not insert(end(), ...): GCC warns (-Wnonnull) about the elements
+         // it would move up, of which there are none at the end.
+         if (n == 0) return;
+         const std::size_t at = data.size();
+         data.resize(at + n);
+         std::memcpy(data.data() + at, src, n);
       }
 
       void rewrite(std::size_t offset, const void* src, std::size_t n)

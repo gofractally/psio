@@ -46,7 +46,9 @@ TEST_CASE("fixed stream retains native overrun exceptions without mutation", "[s
       REQUIRE(stream.consumed() == consumed);
       REQUIRE(bytes == original);
    };
-   check_error([&] { stream.write("x", std::numeric_limits<std::size_t>::max()); });
+   // volatile: a constant this large draws a -Wstringop-overflow from GCC.
+   const volatile std::size_t huge = std::numeric_limits<std::size_t>::max();
+   check_error([&] { stream.write("x", huge); });
    check_error([&] { stream.skip(std::numeric_limits<std::int32_t>::min()); });
    check_error([&] { stream.skip(std::numeric_limits<std::int32_t>::max()); });
    stream.skip(4);

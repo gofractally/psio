@@ -80,7 +80,7 @@ codec_status Codec<W>::assoc_shape(const schema_types::Custom &custom, AssocShap
       out.key = out.element->get();
    else
    {
-      const schema_types::AnyType *entry;
+      const schema_types::AnyType *entry = nullptr;
       PSIO_PSSZ_IR_TRY(alias(**out.element, entry));
       auto tuple = std::get_if<schema_types::Tuple>(&entry->value);
       if (!tuple || tuple->members.size() != 2)
@@ -103,7 +103,7 @@ template <std::size_t W>
 codec_status Codec<W>::key_octet(const schema_types::AnyType &element, bool &octet,
                                  bool &is_signed) const
 {
-   const schema_types::AnyType *type;
+   const schema_types::AnyType *type = nullptr;
    PSIO_PSSZ_IR_TRY(alias(element, type));
    octet = is_signed = false;
    if (auto integer = std::get_if<schema_types::Int>(&type->value))
@@ -139,7 +139,7 @@ codec_status Codec<W>::has_key(const schema_types::AnyType &input,
    {
       if (at)
       {
-         const schema_types::AnyType *type;
+         const schema_types::AnyType *type = nullptr;
          bool boxed = false;
          PSIO_PSSZ_IR_TRY(resolve(*at, type, &boxed));
          at = nullptr;
@@ -156,13 +156,13 @@ codec_status Codec<W>::has_key(const schema_types::AnyType &input,
                    using T = std::decay_t<decltype(t)>;
                    if constexpr (std::is_same_v<T, schema_types::Int>)
                    {
-                      std::size_t size;
+                      std::size_t size = 0;
                       PSIO_PSSZ_IR_TRY(int_size(t, size));
                       return t.bits == 1 ? fail(none) : codec_ok();
                    }
                    else if constexpr (std::is_same_v<T, schema_types::Float>)
                    {
-                      std::size_t size;
+                      std::size_t size = 0;
                       return float_size(t, size);
                    }
                    else if constexpr (std::is_same_v<T, schema_types::Option> ||
@@ -258,7 +258,7 @@ codec_status Codec<W>::key_has_nested(const schema_types::AnyType &input,
                                       std::vector<const schema_types::AnyType *> &active,
                                       bool &out) const
 {
-   const schema_types::AnyType *type;
+   const schema_types::AnyType *type = nullptr;
    PSIO_PSSZ_IR_TRY(resolve(input, type));
    if (out || std::find(active.begin(), active.end(), type) != active.end())
       return codec_ok();
@@ -306,7 +306,7 @@ codec_status Codec<W>::key_at(const schema_types::AnyType &input, const Value &v
                               std::vector<char> &out, std::size_t n) const
 {
    PSIO_PSSZ_IR_TRY(depth(n));
-   const schema_types::AnyType *type;
+   const schema_types::AnyType *type = nullptr;
    bool boxed = false;
    PSIO_PSSZ_IR_TRY(resolve(input, type, &boxed));
    if (boxed)
@@ -322,7 +322,7 @@ codec_status Codec<W>::key_at(const schema_types::AnyType &input, const Value &v
    {
       if (!element.get())
          return fail("pssz IR: null schema box");
-      bool octet, is_signed;
+      bool octet = false, is_signed = false;
       PSIO_PSSZ_IR_TRY(key_octet(*element, octet, is_signed));
       std::vector<char> one;
       for (std::size_t i = 0; i < items.size(); ++i)
@@ -351,7 +351,7 @@ codec_status Codec<W>::key_at(const schema_types::AnyType &input, const Value &v
           using T = std::decay_t<decltype(t)>;
           if constexpr (std::is_same_v<T, schema_types::Int>)
           {
-             std::size_t size;
+             std::size_t size = 0;
              PSIO_PSSZ_IR_TRY(int_size(t, size));
              if (t.bits == 1)
                 return fail("pssz IR: a one-bit integer has no key encoding");
@@ -392,7 +392,7 @@ codec_status Codec<W>::key_at(const schema_types::AnyType &input, const Value &v
           else if constexpr (std::is_same_v<T, schema_types::Float>)
           {
              // -0 becomes +0; negative: every bit flipped; else the sign bit.
-             std::size_t size;
+             std::size_t size = 0;
              PSIO_PSSZ_IR_TRY(float_size(t, size));
              std::uint64_t bits;
              if (size == 4)
@@ -445,7 +445,7 @@ codec_status Codec<W>::key_at(const schema_types::AnyType &input, const Value &v
                 else
                    return fail(t.id == "hex" ? "pssz IR: bytes value required"
                                              : "pssz IR: string value required");
-                const schema_types::AnyType *container;
+                const schema_types::AnyType *container = nullptr;
                 PSIO_PSSZ_IR_TRY(inner(t.type, container));
                 PSIO_PSSZ_IR_TRY(bound_bytes(*t.type, bytes.size()));
                 if (std::holds_alternative<schema_types::Array>(container->value))
@@ -456,8 +456,8 @@ codec_status Codec<W>::key_at(const schema_types::AnyType &input, const Value &v
              else if (t.id == "bitvector")
              {
                 auto v = std::get_if<Bits>(&value.value);
-                std::size_t count;
-                bool is_list;
+                std::size_t count = 0;
+                bool is_list = false;
                 PSIO_PSSZ_IR_TRY(bit_shape(t, count, is_list));
                 if (!v || v->bit_count != count)
                    return fail("pssz IR: packed bit logical count mismatch");
@@ -541,7 +541,7 @@ codec_status Codec<W>::key_at(const schema_types::AnyType &input, const Value &v
              const Value absent = Value::none();
              for (const auto &member : t.members)
              {
-                const schema_types::AnyType *member_type;
+                const schema_types::AnyType *member_type = nullptr;
                 PSIO_PSSZ_IR_TRY(inner(member.type, member_type));
                 auto found = std::find_if(v->begin(), v->end(),
                                           [&](const auto &f) { return f.first == member.name; });
@@ -656,10 +656,10 @@ codec_status Codec<W>::encode_assoc(const schema_types::Custom &custom, const Va
    PSIO_PSSZ_IR_TRY(assoc_shape(custom, shape));
    std::vector<std::size_t> order;
    PSIO_PSSZ_IR_TRY(assoc_order(custom, *items, order));
-   const schema_types::AnyType *element;
+   const schema_types::AnyType *element = nullptr;
    // As written: the element codec sees the custom nodes on the way.
    PSIO_PSSZ_IR_TRY(child_of(*shape.element, element));
-   std::size_t w;
+   std::size_t w = 0;
    PSIO_PSSZ_IR_TRY(width_of(*shape.list, w, count));
    const std::uint64_t bound = shape.max ? *shape.max : 0;
    // Values that are already in canonical order (anything a decoder or a
@@ -680,10 +680,10 @@ codec_status Codec<W>::decode_assoc(const schema_types::Custom &custom,
 {
    AssocShape shape;
    PSIO_PSSZ_IR_TRY(assoc_shape(custom, shape));
-   const schema_types::AnyType *element;
+   const schema_types::AnyType *element = nullptr;
    // As written: the element codec sees the custom nodes on the way.
    PSIO_PSSZ_IR_TRY(child_of(*shape.element, element));
-   std::size_t w;
+   std::size_t w = 0;
    PSIO_PSSZ_IR_TRY(width_of(*shape.list, w, count));
    Sequence items;
    PSIO_PSSZ_IR_TRY(decode_sequence(*element, bytes, false, shape.max ? *shape.max : 0,

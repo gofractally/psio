@@ -825,7 +825,7 @@ namespace psio::schema_types
             Object o;
             [&]<std::size_t... I>(std::index_sequence<I...>)
             {
-               auto name = [](std::size_t i) -> std::string
+               [[maybe_unused]] auto name = [](std::size_t i) -> std::string
                {
                   if constexpr (::psio::annotated_tuple_named_v<U>)
                      return std::string{U::meta_type::names[i]};
@@ -1452,8 +1452,8 @@ namespace psio::schema_types
          // `tuple = "positional"` argument list (docs/json.md "Method
          // arguments"). Never an empty or a repeated name: the parameters
          // are the members of a record.
-         const bool named = pnames.size() == sizeof...(Is);
-         auto       it    = pnames.begin();
+         [[maybe_unused]] const bool named = pnames.size() == sizeof...(Is);
+         [[maybe_unused]] auto       it    = pnames.begin();
          ((out.push_back(Member{
               named ? std::string{*it++} : std::to_string(Is),
               Box<AnyType>{

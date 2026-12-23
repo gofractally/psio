@@ -96,6 +96,10 @@ endif()
 
 # Boost::headers is needed by the reflection macro machinery (preprocessor
 # seq/tuple helpers) once Phase 1 lands. Already on CI for psio/psio2.
+if(POLICY CMP0167)
+   # Boost's own package config: CMake no longer has a FindBoost module.
+   cmake_policy(SET CMP0167 NEW)
+endif()
 find_package(Boost REQUIRED)
 target_link_libraries(psio PUBLIC Boost::headers)
 
