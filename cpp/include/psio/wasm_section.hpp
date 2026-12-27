@@ -1,0 +1,192 @@
+#pragma once
+//
+// psio/wasm_section.hpp — bytes a wasm module carries outside its memory.
+//
+// A custom section is bytes of a wasm module file that no memory of the
+// module holds. PSIO_WASM_SECTION puts bytes a constant expression made
+// into one, from the compiler:
+//
+//    PSIO_WASM_SECTION("psio.schema", psio::interface_schema_constant<my_api>);
+//
+// at namespace scope, in ONE translation unit of the program. The bytes
+// become the text of a file-scope asm declaration that names the section
+// (`.section .custom_section.NAME`, `.ascii`): the compiler's assembler
+// writes the section into the object file and the linker copies it to the
+// module. They are in no data segment at any point, the module's memory
+// layout is what it is without them, and no step runs after linking.
+//
+// THE FRAME. The contents of the section are one frame and nothing else:
+//
+//    frame_magic   16 bytes
+//    size          u32, little-endian: the number of bytes that follow
+//    bytes
+//
+// A linker joins, without a word, the contents of sections of one name
+// from different object files: two declarations give a section that holds
+// two frames, one after the other. So a section is read with unframed(),
+// which takes it only if it is exactly one frame that covers the whole
+// section, and refuses anything else in words: a second frame, a section
+// cut short, bytes after the frame, another magic.
+//
+// The frame is stated in this header and nowhere else: framed() writes it
+// and unframed() reads it. A program in another language writes the same
+// frame as its section's contents.
+//
+// Targets. PSIO_WASM_SECTION places a section on a wasm target only, and
+// there needs a compiler that takes a constant expression as the text of
+// an asm declaration (clang 21). On any other target it is nothing.
+// framed(), assembler_text() and unframed() are constexpr functions on
+// every target.
+
+#include <psio/detail/decimal.hpp>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace psio::wasm_section
+{
+   inline constexpr std::array<unsigned char, 16> frame_magic = {
+       0x7f, 'p', 's', 'i', 'o', '.', 's', 'e', 'c', 't', 'i', 'o', 'n', 0xc3, 0x28, 0x01};
+
+   // The magic and the size: what a frame has before its bytes.
+   inline constexpr std::size_t frame_head_size = frame_magic.size() + 4;
+
+   inline constexpr std::size_t max_name_size = 128;
+
+   // A section name PSIO_WASM_SECTION takes: printable ASCII without a
+   // space, a quote or a backslash (it is written inside a quoted string of
+   // assembler text).
+   [[nodiscard]] constexpr bool name_ok(std::string_view name) noexcept
+   {
+      if (name.empty() || name.size() > max_name_size)
+         return false;
+      for (const char c : name)
+         if (c < 0x21 || c > 0x7e || c == '"' || c == '\\')
+            return false;
+      return true;
+   }
+
+   namespace detail
+   {
+      // Reached in a constant expression by a section name that name_ok
+      // refuses, or by bytes whose number does not fit the frame's size:
+      // not constexpr, so the compiler names them.
+      void section_name_is_not_usable();
+      void section_bytes_do_not_fit_a_frame();
+   }  // namespace detail
+
+   // `bytes` as the one frame of a section.
+   template <std::size_t Size>
+   [[nodiscard]] constexpr std::array<char, frame_head_size + Size> framed(
+       const std::array<char, Size>& bytes)
+   {
+      if (Size > 0xffffffffu)
+         detail::section_bytes_do_not_fit_a_frame();
+      std::array<char, frame_head_size + Size> out{};
+      std::size_t                              at = 0;
+      for (const unsigned char byte : frame_magic)
+         out[at++] = static_cast<char>(byte);
+      for (int shift = 0; shift < 32; shift += 8)
+         out[at++] = static_cast<char>(static_cast<unsigned char>((Size >> shift) & 0xff));
+      for (const char c : bytes)
+         out[at++] = c;
+      return out;
+   }
+
+   // The bytes of a section that is exactly one frame; otherwise, in
+   // words, why it is not taken. The bytes are a view into `section`.
+   template <typename Byte>
+      requires(sizeof(Byte) == 1)
+   [[nodiscard]] constexpr std::expected<std::span<const Byte>, std::string> unframed(
+       std::span<const Byte> section)
+   {
+      using ::psio::detail::decimal;
+      const auto refuse = [](std::string why) { return std::unexpected(std::move(why)); };
+      const auto begins_with_magic = [](std::span<const Byte> at)
+      {
+         if (at.size() < frame_magic.size())
+            return false;
+         for (std::size_t i = 0; i < frame_magic.size(); ++i)
+            if (static_cast<unsigned char>(at[i]) != frame_magic[i])
+               return false;
+         return true;
+      };
+
+      if (section.size() < frame_head_size)
+         return refuse("the section is " + decimal(section.size()) +
+                       " bytes: too short to be a frame, whose magic and size are " +
+                       decimal(frame_head_size));
+      if (!begins_with_magic(section))
+         return refuse("the section does not begin with the frame's magic");
+
+      std::size_t size = 0;
+      for (std::size_t i = 0; i < 4; ++i)
+         size |= std::size_t{static_cast<unsigned char>(section[frame_magic.size() + i])} << (8 * i);
+
+      const std::size_t after = section.size() - frame_head_size;
+      if (size > after)
+         return refuse("the frame says " + decimal(size) + " bytes follow and the section has " +
+                       decimal(after) + ": it is cut short");
+      if (size < after)
+      {
+         if (begins_with_magic(section.subspan(frame_head_size + size)))
+            return refuse("a second frame follows the first: the section was declared more "
+                          "than once in the program, and the linker joined the declarations");
+         return refuse("the frame says " + decimal(size) + " bytes follow and the section has " +
+                       decimal(after) + ": there are bytes after the frame");
+      }
+      return section.subspan(frame_head_size);
+   }
+
+   // The assembler text that makes `contents` the contents of the custom
+   // section `name` of the object file being compiled.
+   template <std::size_t NameSize, std::size_t Size>
+   [[nodiscard]] constexpr auto assembler_text(const char (&name)[NameSize],
+                                               const std::array<char, Size>& contents)
+   {
+      constexpr std::string_view open  = ".section \".custom_section.";
+      constexpr std::string_view begin = "\",\"\",@\n.ascii \"";
+      constexpr std::string_view close = "\"\n";
+
+      const std::string_view section{name, NameSize - 1};
+      if (!name_ok(section))
+         detail::section_name_is_not_usable();
+
+      // every byte as a backslash and three octal digits
+      std::array<char, open.size() + (NameSize - 1) + begin.size() + 4 * Size + close.size()> out{};
+      std::size_t at = 0;
+      for (const char c : open)
+         out[at++] = c;
+      for (const char c : section)
+         out[at++] = c;
+      for (const char c : begin)
+         out[at++] = c;
+      for (const char c : contents)
+      {
+         const auto byte = static_cast<unsigned char>(c);
+         out[at++]       = '\\';
+         out[at++]       = static_cast<char>('0' + ((byte >> 6) & 7));
+         out[at++]       = static_cast<char>('0' + ((byte >> 3) & 7));
+         out[at++]       = static_cast<char>('0' + (byte & 7));
+      }
+      for (const char c : close)
+         out[at++] = c;
+      return out;
+   }
+}  // namespace psio::wasm_section
+
+// The custom section NAME (a string literal) of this program, holding
+// BYTES (a std::array<char, N> a constant expression made) as one frame.
+// At namespace scope, once in a program.
+#if defined(__wasm__)
+#define PSIO_WASM_SECTION(NAME, BYTES)                                                    \
+   asm((::psio::wasm_section::assembler_text(NAME, ::psio::wasm_section::framed(BYTES))))
+#else
+#define PSIO_WASM_SECTION(NAME, BYTES)                                                    \
+   static_assert(true, "a wasm custom section: nothing on this target")
+#endif
