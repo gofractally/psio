@@ -77,6 +77,7 @@
 
 #include <psio/adapter.hpp>
 #include <psio/annotate.hpp>
+#include <psio/detail/decimal.hpp>
 #include <psio/detail/nested_fwd.hpp>
 #include <psio/detail/assoc.hpp>
 #include <psio/ext_int.hpp>
@@ -96,6 +97,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <tuple>
@@ -106,7 +108,6 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
-#include <unordered_map>
 #include <vector>
 
 namespace psio
@@ -147,6 +148,42 @@ namespace psio::schema_types
       {
       };
       template<typename T> inline unsigned char type_token = 0;
+
+      // std::uint8_t, named through a template parameter of the function
+      // that asks for its node. Named directly, `insert<std::uint8_t>()`
+      // inside a member template does not depend on a template parameter, so
+      // the compiler instantiates it where it reads the call: while it is
+      // still reading the bodies of the class, before build_plain has one.
+      // A constexpr function that was not defined at that point is not
+      // defined until the end of the file, too late for a constant
+      // expression before it.
+      template <typename> struct dependent_byte
+      {
+         using type = std::uint8_t;
+      };
+      template <typename T> using byte_of = typename dependent_byte<T>::type;
+
+      // The name each type of a schema was given, by the type's identity
+      // (the address of its type_token). A list searched in order, not a
+      // hash map: addresses compare for equality in a constant expression
+      // and do not hash there, and the builder must run in one.
+      struct type_names
+      {
+         std::vector<std::pair<const void*, std::string>> entries;
+
+         constexpr const std::string* find(const void* type) const
+         {
+            for (const auto& entry : entries)
+               if (entry.first == type)
+                  return &entry.second;
+            return nullptr;
+         }
+         constexpr void add(const void* type, std::string name)
+         {
+            entries.emplace_back(type, std::move(name));
+         }
+         constexpr std::size_t size() const { return entries.size(); }
+      };
       // ── Std-container detectors (v3-local) ──────────────────────────
       template <typename T>
       struct sb_is_vector : std::false_type
@@ -245,7 +282,7 @@ namespace psio::schema_types
    class SchemaBuilder
    {
     public:
-      SchemaBuilder() = default;
+      constexpr SchemaBuilder() = default;
 
       // Insert a type under a chosen name and return *this for chaining.
       //
@@ -259,14 +296,14 @@ namespace psio::schema_types
       // automatically: the record gives the name up and is named by its
       // qualified name instead (see psio::schema_type_name).
       template <typename T>
-      SchemaBuilder& insert(std::string name) &
+      constexpr SchemaBuilder& insert(std::string name) &
       {
          insert_as<T>(std::move(name));
          return *this;
       }
 
       template <typename T>
-      SchemaBuilder&& insert(std::string name) &&
+      constexpr SchemaBuilder&& insert(std::string name) &&
       {
          insert_as<T>(std::move(name));
          return std::move(*this);
@@ -289,21 +326,21 @@ namespace psio::schema_types
       //     resolve those inline at the use site rather than emit
       //     them as standalone aliases.
       template <typename T>
-      AnyType insert()
+      constexpr AnyType insert()
       {
          using U = std::remove_cvref_t<T>;
 
          const void* idx = &sb_detail::type_token<U>;
-         if (auto it = id_to_name_.find(idx); it != id_to_name_.end())
-            return Type{it->second};
+         if (const std::string* known = id_to_name_.find(idx))
+            return Type{*known};
 
          std::string name;
          if constexpr (Reflected<U>)
             name = record_name<U>();
          else
-            name = "@" + std::to_string(id_to_name_.size());
+            name = "@" + ::psio::detail::decimal(id_to_name_.size());
 
-         id_to_name_[idx] = name;
+         id_to_name_.add(idx, name);
          schema_.insert(name, AnyType{});  // placeholder; overwritten below
          schema_.insert(name, build_anytype<U>());
          return Type{name};
@@ -314,14 +351,14 @@ namespace psio::schema_types
       // into the schema and their auto-generated names captured into
       // Interface::type_names; all funcs(...) become Funcs.
       template <typename Tag>
-      SchemaBuilder& insert_interface() &
+      constexpr SchemaBuilder& insert_interface() &
       {
          schema_.interfaces.push_back(build_interface<Tag>());
          return *this;
       }
 
       template <typename Tag>
-      SchemaBuilder&& insert_interface() &&
+      constexpr SchemaBuilder&& insert_interface() &&
       {
          schema_.interfaces.push_back(build_interface<Tag>());
          return std::move(*this);
@@ -333,14 +370,14 @@ namespace psio::schema_types
       // Schema::interfaces; use tags become Schema::uses entries plus
       // an UseRef on World::imports.
       template <typename WorldTag>
-      SchemaBuilder& insert_world() &
+      constexpr SchemaBuilder& insert_world() &
       {
          schema_.worlds.push_back(build_world<WorldTag>());
          return *this;
       }
 
       template <typename WorldTag>
-      SchemaBuilder&& insert_world() &&
+      constexpr SchemaBuilder&& insert_world() &&
       {
          schema_.worlds.push_back(build_world<WorldTag>());
          return std::move(*this);
@@ -376,13 +413,13 @@ namespace psio::schema_types
       // one is an error (status()) rather than a schema that says less than
       // the declaration.
       template <typename T, std::size_t I>
-      AnyType insert_method_args()
+      constexpr AnyType insert_method_args()
       {
          return insert<typename reflect<T>::template method_arg_tuple<I>>();
       }
 
       template <typename T, std::size_t I>
-      std::optional<AnyType> insert_method_result()
+      constexpr std::optional<AnyType> insert_method_result()
       {
          using R        = reflect<T>;
          using Declared = typename R::template method_result<I>;
@@ -405,7 +442,7 @@ namespace psio::schema_types
       }
 
       template <typename T, std::size_t I>
-      FunctionType insert_method()
+      constexpr FunctionType insert_method()
       {
          FunctionType type{Box<AnyType>{insert_method_args<T, I>()}, std::nullopt};
          if (auto result = insert_method_result<T, I>())
@@ -433,7 +470,7 @@ namespace psio::schema_types
          std::string              name;
          std::vector<std::string> types;
       };
-      std::vector<Collision> collisions() const
+      constexpr std::vector<Collision> collisions() const
       {
          std::vector<Collision> out;
          for (const auto& name : collided_)
@@ -454,12 +491,12 @@ namespace psio::schema_types
       // A naming error (status()) fails through codec_abort: a
       // codec_exception, or abort in a build without exceptions — check
       // status() first there.
-      Schema build() &&
+      constexpr Schema build() &&
       {
          return finish(std::move(schema_));
       }
 
-      Schema build() const&
+      constexpr Schema build() const&
       {
          return finish(Schema{schema_});
       }
@@ -468,11 +505,11 @@ namespace psio::schema_types
       //     once that hook lands; today the only paths are the
       //     if-constexpr ladder and the interface/world walkers) ─────
 
-      const Schema& peek() const noexcept { return schema_; }
+      constexpr const Schema& peek() const noexcept { return schema_; }
 
     private:
       Schema                                   schema_;
-      std::unordered_map<const void*, std::string> id_to_name_;
+      sb_detail::type_names                    id_to_name_;
       std::string                              package_name_;
       std::string                              package_version_;
 
@@ -495,11 +532,11 @@ namespace psio::schema_types
       std::vector<std::pair<std::string, AnyType>> deferred_;  // insert<T>(name) of a freed name
       std::vector<std::string>                    errors_;
 
-      bool collided(std::string_view plain) const
+      constexpr bool collided(std::string_view plain) const
       {
          return std::find(collided_.begin(), collided_.end(), plain) != collided_.end();
       }
-      const RecordName* plain_owner(std::string_view name) const
+      constexpr const RecordName* plain_owner(std::string_view name) const
       {
          for (const auto& record : records_)
             if (!record.chosen && record.plain == name)
@@ -508,7 +545,7 @@ namespace psio::schema_types
       }
 
       template <typename U>
-      std::string record_name()
+      constexpr std::string record_name()
       {
          const void*       type      = &sb_detail::type_token<U>;
          const std::string qualified{::psio::detail::pretty_type_name<U>()};
@@ -540,14 +577,14 @@ namespace psio::schema_types
          }
       }
       // A record other than `type` that has the plain name `name`.
-      bool plain_owner_before(std::string_view name, const void* type) const
+      constexpr bool plain_owner_before(std::string_view name, const void* type) const
       {
          for (const auto& record : records_)
             if (!record.chosen && record.plain == name && record.type != type)
                return true;
          return false;
       }
-      std::string other_owner(std::string_view name) const
+      constexpr std::string other_owner(std::string_view name) const
       {
          for (const auto& record : records_)
             if (record.plain == name)
@@ -556,7 +593,7 @@ namespace psio::schema_types
       }
 
       template <typename T>
-      void insert_as(std::string name)
+      constexpr void insert_as(std::string name)
       {
          AnyType ref = insert<T>();
          // The type's own automatic name: its definition is the root.
@@ -589,7 +626,7 @@ namespace psio::schema_types
          }
          schema_.insert(std::move(name), std::move(ref));
       }
-      const AnyType* deferred_named(std::string_view name) const
+      constexpr const AnyType* deferred_named(std::string_view name) const
       {
          for (const auto& [taken, type] : deferred_)
             if (taken == name)
@@ -598,32 +635,49 @@ namespace psio::schema_types
       }
 
       // Rewrites the references to renamed types in `type`.
-      using Renames = std::unordered_map<std::string, std::string>;
-      static void rename(Box<AnyType>& box, const Renames& renames)
+      struct Renames
+      {
+         std::vector<std::pair<std::string, std::string>> entries;
+
+         constexpr const std::string* find(std::string_view from) const
+         {
+            for (const auto& entry : entries)
+               if (entry.first == from)
+                  return &entry.second;
+            return nullptr;
+         }
+         // The first name given for `from` stays, as with a map's emplace.
+         constexpr void emplace(const std::string& from, const std::string& to)
+         {
+            if (!find(from))
+               entries.emplace_back(from, to);
+         }
+      };
+      static constexpr void rename(Box<AnyType>& box, const Renames& renames)
       {
          if (box.get())
             rename(*box, renames);
       }
-      static void rename(std::vector<Member>& members, const Renames& renames)
+      static constexpr void rename(std::vector<Member>& members, const Renames& renames)
       {
          for (auto& member : members)
             rename(member.type, renames);
       }
-      static void rename(Func& f, const Renames& renames)
+      static constexpr void rename(Func& f, const Renames& renames)
       {
          rename(f.params, renames);
          if (f.result)
             rename(*f.result, renames);
       }
-      static void rename(AnyType& type, const Renames& renames)
+      static constexpr void rename(AnyType& type, const Renames& renames)
       {
          std::visit(
             [&](auto& t) {
                using N = std::decay_t<decltype(t)>;
                if constexpr (std::is_same_v<N, Type>)
                {
-                  if (auto to = renames.find(t.type); to != renames.end())
-                     t.type = to->second;
+                  if (const std::string* to = renames.find(t.type))
+                     t.type = *to;
                }
                else if constexpr (std::is_same_v<N, Struct> || std::is_same_v<N, Object> ||
                                   std::is_same_v<N, Variant>)
@@ -640,10 +694,12 @@ namespace psio::schema_types
             type.value);
       }
 
-      Schema finish(Schema schema) const
+      constexpr Schema finish(Schema schema) const
       {
-         if (auto st = status(); !st.ok())
-            ::psio::codec_abort(st.error());
+         // (errors_ is tested first: a schema without a naming error is
+         // finished in a constant expression, where no status is made)
+         if (!errors_.empty())
+            ::psio::codec_abort(status().error());
          if (!package_name_.empty())
          {
             schema.package.name    = package_name_;
@@ -656,20 +712,20 @@ namespace psio::schema_types
          Renames renames;
          for (const auto& record : records_)
             if (!record.chosen && collided(record.plain))
-               if (auto at = id_to_name_.find(record.type);
-                   at != id_to_name_.end() && at->second == record.plain)
+               if (const std::string* at = id_to_name_.find(record.type);
+                   at && *at == record.plain)
                   renames.emplace(record.plain, record.qualified);
          for (auto& named : schema.types)
          {
-            if (auto to = renames.find(named.name); to != renames.end())
-               named.name = to->second;
+            if (const std::string* to = renames.find(named.name))
+               named.name = *to;
             rename(named.type, renames);
          }
          for (auto& in : schema.interfaces)
          {
             for (auto& name : in.type_names)
-               if (auto to = renames.find(name); to != renames.end())
-                  name = to->second;
+               if (const std::string* to = renames.find(name))
+                  name = *to;
             for (auto& f : in.funcs)
                rename(f, renames);
          }
@@ -688,7 +744,7 @@ namespace psio::schema_types
       // an invariant, a declared schema id) is Custom{its wire type, id},
       // whatever its shape; everything else is its wire type.
       template <typename U>
-      AnyType build_anytype()
+      constexpr AnyType build_anytype()
       {
          if constexpr (::psio::schema_custom_v<U>)
             return Custom{Box<AnyType>{build_plain<U>()},
@@ -704,25 +760,25 @@ namespace psio::schema_types
       // node, the one Rust's Vec<u8> and the JS / Python byte lists build.
       // A lone `char` member is still the "char" custom.
       template <typename E>
-      AnyType sequence_element()
+      constexpr AnyType sequence_element()
       {
          if constexpr (sb_detail::sb_is_byte_v<E>)
-            return insert<std::uint8_t>();
+            return insert<sb_detail::byte_of<E>>();
          else
             return insert<E>();
       }
       template <typename E, typename Annots>
-      AnyType annotated_element(const Annots& annots)
+      constexpr AnyType annotated_element(const Annots& annots)
       {
          if constexpr (sb_detail::sb_is_byte_v<E>)
-            return insert<std::uint8_t>();
+            return insert<sb_detail::byte_of<E>>();
          else
             return annotated_type<E>(annots);
       }
 
       // The wire type of T: the if-constexpr ladder.
       template <typename U>
-      AnyType build_plain()
+      constexpr AnyType build_plain()
       {
          if constexpr (std::is_same_v<U, bool>)
             return Custom{Box<AnyType>{Int{1, false}}, "bool"};
@@ -733,7 +789,7 @@ namespace psio::schema_types
             // text; the id says its text form is that value, inline.
             return Custom{
                 Box<AnyType>{AnyType{Custom{
-                    Box<AnyType>{List{Box<AnyType>{insert<std::uint8_t>()}}}, "utf8"}}},
+                    Box<AnyType>{List{Box<AnyType>{insert<sb_detail::byte_of<U>>()}}}, "utf8"}}},
                 "json"};
          else if constexpr (std::is_integral_v<U>)
             return Int{static_cast<std::uint32_t>(8 * sizeof(U)),
@@ -789,7 +845,7 @@ namespace psio::schema_types
                           ::psio::time_schema_id<U>()};
          else if constexpr (std::is_same_v<U, std::string> ||
                             std::is_same_v<U, std::string_view>)
-            return Custom{Box<AnyType>{List{Box<AnyType>{insert<std::uint8_t>()}}},
+            return Custom{Box<AnyType>{List{Box<AnyType>{insert<sb_detail::byte_of<U>>()}}},
                           "string"};
          else if constexpr (sb_detail::sb_is_box<U>::value)
             // The inner type on the wire, marked: a boxed value has no
@@ -830,7 +886,7 @@ namespace psio::schema_types
                   if constexpr (::psio::annotated_tuple_named_v<U>)
                      return std::string{U::meta_type::names[i]};
                   else
-                     return std::to_string(i);
+                     return ::psio::detail::decimal(i);
                };
                (o.members.push_back(
                    Member{name(I),
@@ -843,10 +899,10 @@ namespace psio::schema_types
                "tuple", ::psio::annotated_tuple_named_v<U> ? "named" : "positional"});
             if constexpr (::psio::max_fields_v<U>.has_value())
                o.attributes.push_back(
-                  Attribute{"maxFields", std::to_string(::psio::max_fields_v<U>.value())});
+                  Attribute{"maxFields", ::psio::detail::decimal(::psio::max_fields_v<U>.value())});
             if constexpr (::psio::max_dynamic_data_v<U>.has_value())
                o.attributes.push_back(Attribute{
-                  "maxDynamicData", std::to_string(::psio::max_dynamic_data_v<U>.value())});
+                  "maxDynamicData", ::psio::detail::decimal(::psio::max_dynamic_data_v<U>.value())});
             return o;
          }
          else if constexpr (sb_detail::sb_is_tuple<U>::value)
@@ -873,10 +929,10 @@ namespace psio::schema_types
          else if constexpr (sb_detail::sb_is_utf8<U>::unbounded)
             // Unbounded UTF-8: over an unbounded byte list, with no
             // fabricated maximum.
-            return Custom{Box<AnyType>{List{Box<AnyType>{insert<std::uint8_t>()}}},
+            return Custom{Box<AnyType>{List{Box<AnyType>{insert<sb_detail::byte_of<U>>()}}},
                           "utf8"};
          else if constexpr (sb_detail::sb_is_utf8<U>::value)
-            return Custom{Box<AnyType>{AnyType{BoundedList{Box<AnyType>{insert<std::uint8_t>()},
+            return Custom{Box<AnyType>{AnyType{BoundedList{Box<AnyType>{insert<sb_detail::byte_of<U>>()},
                                                            sb_detail::sb_is_utf8<U>::limit}}},
                           "utf8"};
          else if constexpr (sb_detail::sb_is_bitvector<U>::value)
@@ -918,10 +974,10 @@ namespace psio::schema_types
             if constexpr (::psio::transparent_member_checked_v<U>)
             {
                const void* idx = &sb_detail::type_token<sb_detail::transparent_member_of<U>>;
-               if (auto it = id_to_name_.find(idx); it != id_to_name_.end())
-                  return Type{it->second};
-               std::string name = "@" + std::to_string(id_to_name_.size());
-               id_to_name_[idx] = name;
+               if (const std::string* known = id_to_name_.find(idx))
+                  return Type{*known};
+               std::string name = "@" + ::psio::detail::decimal(id_to_name_.size());
+               id_to_name_.add(idx, name);
                schema_.insert(name, AnyType{});  // placeholder, as in insert()
                schema_.insert(name, annotated_type<::psio::transparent_inner_t<U>>(
                                        ::psio::transparent_member_annotations<U>::value));
@@ -953,11 +1009,11 @@ namespace psio::schema_types
             if constexpr (::psio::max_fields_v<U>.has_value())
                o.attributes.push_back(Attribute{
                   "maxFields",
-                  std::to_string(::psio::max_fields_v<U>.value())});
+                  ::psio::detail::decimal(::psio::max_fields_v<U>.value())});
             if constexpr (::psio::max_dynamic_data_v<U>.has_value())
                o.attributes.push_back(Attribute{
                   "maxDynamicData",
-                  std::to_string(
+                  ::psio::detail::decimal(
                      ::psio::max_dynamic_data_v<U>.value())});
             return o;
          }
@@ -975,7 +1031,7 @@ namespace psio::schema_types
 
       // A variant: `alternative<I>()` gives the type of alternative I.
       template <typename U, typename Alternative>
-      AnyType build_variant(Alternative&& alternative)
+      constexpr AnyType build_variant(Alternative&& alternative)
       {
          constexpr auto count = std::variant_size_v<U>;
          static_assert(count <= 256, "schema variant exceeds u8 selector capacity");
@@ -1008,7 +1064,7 @@ namespace psio::schema_types
       // `use_bound` false: the position's own length bound is carried
       // elsewhere (the member attribute lengthBound).
       template <typename F, typename Annots>
-      AnyType annotated_type(const Annots& annots, bool use_bound = true)
+      constexpr AnyType annotated_type(const Annots& annots, bool use_bound = true)
       {
          namespace ann = ::psio::detail::ann;
          using A = std::remove_cvref_t<Annots>;
@@ -1039,7 +1095,7 @@ namespace psio::schema_types
                const bool utf8 = ann::enforces_utf8(annots);
                if (!max && !utf8)
                   return insert<F>();
-               return Custom{Box<AnyType>{list_of(insert<std::uint8_t>())},
+               return Custom{Box<AnyType>{list_of(insert<sb_detail::byte_of<F>>())},
                              utf8 ? "utf8" : "string"};
             }
             else if constexpr (::psio::detail::is_map_v<F>)
@@ -1165,7 +1221,7 @@ namespace psio::schema_types
       // and method parameters): the annotated type, and the attributes that
       // have no type form.
       template <typename F, typename Annots>
-      void apply_member_annotations(Member& member, const Annots& annots)
+      constexpr void apply_member_annotations(Member& member, const Annots& annots)
       {
          using eff_t = std::remove_cvref_t<Annots>;
          if constexpr (::psio::detail::ann::has_tree_specs_v<eff_t> &&
@@ -1186,7 +1242,7 @@ namespace psio::schema_types
                         if (!text.empty()) text += ',';
                         text += key;
                         text += '=';
-                        text += std::to_string(*v);
+                        text += ::psio::detail::decimal(*v);
                      };
                      item("exact", lb.exact);
                      item("min", lb.min);
@@ -1215,7 +1271,7 @@ namespace psio::schema_types
       }
 
       template <typename U, std::size_t I>
-      Member build_record_member()
+      constexpr Member build_record_member()
       {
          using R   = reflect<U>;
          using F   = typename R::template member_type<I>;
@@ -1230,7 +1286,7 @@ namespace psio::schema_types
          using eff_t = std::remove_cvref_t<decltype(eff::value)>;
          if constexpr (::psio::has_spec_v<::psio::field_num_spec, eff_t>)
             member.attributes.push_back(Attribute{
-                "field", std::to_string(std::get<::psio::field_num_spec>(eff::value).value)});
+                "field", ::psio::detail::decimal(std::get<::psio::field_num_spec>(eff::value).value)});
          if constexpr (::psio::has_spec_v<::psio::deprecated_spec, eff_t>)
             member.attributes.push_back(Attribute{
                 "deprecated",
@@ -1258,7 +1314,7 @@ namespace psio::schema_types
       // enum is its value), or the shortest decimal text that reads back as
       // the same float (`nan`, `inf`, `-inf`, `-0` for those values).
       template <typename V>
-      static std::string schema_scalar_text(V value)
+      static constexpr std::string schema_scalar_text(V value)
       {
          if constexpr (std::is_same_v<V, bool>)
             return value ? "true" : "";
@@ -1273,19 +1329,29 @@ namespace psio::schema_types
             if (value == -std::numeric_limits<V>::infinity())
                return "-inf";
             if (value == 0)
-               return std::signbit(value) ? "-0" : "";
+            {
+               // -0 is the zero with a bit set. (Not std::signbit: it is
+               // not constexpr in every standard library, and a schema is
+               // built in a constant expression too.)
+               if constexpr (sizeof(V) == sizeof(std::uint32_t))
+                  return std::bit_cast<std::uint32_t>(value) != 0 ? "-0" : "";
+               else if constexpr (sizeof(V) == sizeof(std::uint64_t))
+                  return std::bit_cast<std::uint64_t>(value) != 0 ? "-0" : "";
+               else
+                  return std::signbit(value) ? "-0" : "";
+            }
             char       buffer[64];
             const auto r = std::to_chars(buffer, buffer + sizeof(buffer), value);
             return std::string(buffer, r.ptr);
          }
          else if constexpr (std::is_signed_v<V>)
-            return value == 0 ? "" : std::to_string(static_cast<long long>(value));
+            return value == 0 ? "" : ::psio::detail::decimal(static_cast<long long>(value));
          else
-            return value == 0 ? "" : std::to_string(static_cast<unsigned long long>(value));
+            return value == 0 ? "" : ::psio::detail::decimal(static_cast<unsigned long long>(value));
       }
 
       template <typename U, std::size_t... Is>
-      void build_record_members(std::vector<Member>& out,
+      constexpr void build_record_members(std::vector<Member>& out,
                                 std::index_sequence<Is...>)
       {
          (out.push_back(build_record_member<U, Is>()), ...);
@@ -1293,7 +1359,7 @@ namespace psio::schema_types
 
       // ── interface_info<Tag> walk → Interface ──────────────────────
       template <typename Tag>
-      Interface build_interface()
+      constexpr Interface build_interface()
       {
          using info       = ::psio::detail::interface_info<Tag>;
          using types_t    = typename info::types;
@@ -1326,7 +1392,7 @@ namespace psio::schema_types
       }
 
       template <typename TypesTuple, std::size_t... Is>
-      void add_interface_types(Interface& iface, std::index_sequence<Is...>)
+      constexpr void add_interface_types(Interface& iface, std::index_sequence<Is...>)
       {
          (iface.type_names.push_back(
              type_name_for<std::tuple_element_t<Is, TypesTuple>>()),
@@ -1337,7 +1403,7 @@ namespace psio::schema_types
       // assigned name; Interface::type_names carries names, not
       // AnyType payloads.
       template <typename T>
-      std::string type_name_for()
+      constexpr std::string type_name_for()
       {
          auto a = insert<T>();
          if (auto* t = std::get_if<Type>(&a.value))
@@ -1348,7 +1414,7 @@ namespace psio::schema_types
       }
 
       template <typename Tag, std::size_t... Is>
-      void add_interface_funcs(Interface& iface, std::index_sequence<Is...>)
+      constexpr void add_interface_funcs(Interface& iface, std::index_sequence<Is...>)
       {
          (iface.funcs.push_back(build_interface_func<Tag, Is>()), ...);
       }
@@ -1357,7 +1423,7 @@ namespace psio::schema_types
       // methods carries what method(...) lists: parameter annotations (the
       // bounded parameter types), returns(...) and the argument cap.
       template <typename Tag, std::size_t I>
-      Func build_interface_func()
+      constexpr Func build_interface_func()
       {
          using info       = ::psio::detail::interface_info<Tag>;
          using func_types = typename info::func_types;
@@ -1390,10 +1456,10 @@ namespace psio::schema_types
             // The cap of the argument tuple: its encoded size limit and its
             // offset width.
             if (meta.max_fields)
-               f.attributes.push_back(Attribute{"maxFields", std::to_string(*meta.max_fields)});
+               f.attributes.push_back(Attribute{"maxFields", ::psio::detail::decimal(*meta.max_fields)});
             if (meta.max_dynamic_data)
                f.attributes.push_back(
-                  Attribute{"maxDynamicData", std::to_string(*meta.max_dynamic_data)});
+                  Attribute{"maxDynamicData", ::psio::detail::decimal(*meta.max_dynamic_data)});
          }
          return f;
       }
@@ -1401,7 +1467,7 @@ namespace psio::schema_types
       // Build a Resource's methods (same shape as a free interface's
       // funcs, but reached through the resource's PSIO_INTERFACE).
       template <typename Resource_T>
-      std::vector<Func> build_funcs()
+      constexpr std::vector<Func> build_funcs()
       {
          using info       = ::psio::detail::interface_info<Resource_T>;
          using func_types = typename info::func_types;
@@ -1413,7 +1479,7 @@ namespace psio::schema_types
       }
 
       template <typename Resource_T, std::size_t... Is>
-      void add_resource_funcs(std::vector<Func>& out,
+      constexpr void add_resource_funcs(std::vector<Func>& out,
                               std::index_sequence<Is...>)
       {
          using info       = ::psio::detail::interface_info<Resource_T>;
@@ -1428,7 +1494,7 @@ namespace psio::schema_types
       // A static member (function pointer) or an instance member function:
       // the implicit object is not a parameter.
       template <typename FnPtr>
-      Func build_func(std::string_view                       name,
+      constexpr Func build_func(std::string_view                       name,
                       const std::initializer_list<const char*>& pnames)
       {
          using D = ::psio::method_traits<FnPtr>;
@@ -1442,7 +1508,7 @@ namespace psio::schema_types
       }
 
       template <typename ArgsTuple, std::size_t... Is>
-      void build_params(std::vector<Member>&                       out,
+      constexpr void build_params(std::vector<Member>&                       out,
                         const std::initializer_list<const char*>& pnames,
                         std::index_sequence<Is...>)
       {
@@ -1455,7 +1521,7 @@ namespace psio::schema_types
          [[maybe_unused]] const bool named = pnames.size() == sizeof...(Is);
          [[maybe_unused]] auto       it    = pnames.begin();
          ((out.push_back(Member{
-              named ? std::string{*it++} : std::to_string(Is),
+              named ? std::string{*it++} : ::psio::detail::decimal(Is),
               Box<AnyType>{
                  insert<std::remove_cvref_t<std::tuple_element_t<Is, ArgsTuple>>>()},
               {}})),
@@ -1464,7 +1530,7 @@ namespace psio::schema_types
 
       // ── world_info<Tag> walk → World ──────────────────────────────
       template <typename WorldTag>
-      World build_world()
+      constexpr World build_world()
       {
          using winfo   = ::psio::detail::world_info<WorldTag>;
          using imports = typename winfo::imports;
@@ -1488,14 +1554,14 @@ namespace psio::schema_types
       }
 
       template <typename ImportsTuple, std::size_t... Is>
-      void add_world_imports(World& w, std::index_sequence<Is...>)
+      constexpr void add_world_imports(World& w, std::index_sequence<Is...>)
       {
          (handle_world_import<std::tuple_element_t<Is, ImportsTuple>>(w),
           ...);
       }
 
       template <typename ExportsTuple, std::size_t... Is>
-      void add_world_exports(World& w, std::index_sequence<Is...>)
+      constexpr void add_world_exports(World& w, std::index_sequence<Is...>)
       {
          (handle_world_export<std::tuple_element_t<Is, ExportsTuple>>(w),
           ...);
@@ -1504,7 +1570,7 @@ namespace psio::schema_types
       // Imports: a use-tag → Use entry + UseRef; an interface tag →
       // walk it as a free interface.
       template <typename T>
-      void handle_world_import(World& w)
+      constexpr void handle_world_import(World& w)
       {
          if constexpr (requires { ::psio::detail::use_info<T>::package; })
          {
@@ -1526,7 +1592,7 @@ namespace psio::schema_types
       }
 
       template <typename T>
-      void handle_world_export(World& w)
+      constexpr void handle_world_export(World& w)
       {
          if constexpr (requires { ::psio::detail::interface_info<T>::name; })
          {

@@ -53,6 +53,8 @@
 //
 // No time zone database, no locale, no allocation, no exceptions.
 
+#include <psio/detail/decimal.hpp>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -184,7 +186,7 @@ namespace psio {
       return p == den ? k : -1;
    }
 
-   inline std::string time_schema_id(const time_kind& k)
+   constexpr std::string time_schema_id(const time_kind& k)
    {
       std::string out = k.point ? "time-point-" : k.monotonic ? "monotonic-" : "duration-";
       if (k.num == 1 && k.den == 1)
@@ -197,15 +199,15 @@ namespace psio {
          out += "nanos";
       else
       {
-         out += std::to_string(k.num);
+         out += detail::decimal(k.num);
          out += '/';
-         out += std::to_string(k.den);
+         out += detail::decimal(k.den);
       }
       return out;
    }
 
    template <TimeValue T>
-   std::string time_schema_id()
+   constexpr std::string time_schema_id()
    {
       using Tr = time_traits<std::remove_cvref_t<T>>;
       return time_schema_id(time_kind{Tr::is_point, Tr::num, Tr::den, Tr::is_monotonic});
