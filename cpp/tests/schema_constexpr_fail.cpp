@@ -2,8 +2,9 @@
 //
 // The names for a constant expression (psio::ConstexprSchemaBuilder,
 // psio::to_pssz_constexpr) given a type that is not reflected where they
-// are named. Each is a compile error that names the type. None may build a
-// schema of an "unknown" type or pack other bytes.
+// are named, or an enum whose names are given further down. Each is a
+// compile error that names the type. None may build a schema of an
+// "unknown" type, leave an enum's names out, or pack other bytes.
 
 #include <psio/schema_constexpr.hpp>
 
@@ -11,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <variant>
 
 // ─── The control: a reflected record, through both names ─────────────
 
@@ -24,6 +26,39 @@ PSIO_REFLECT(Known, a)
 static_assert(psio::ConstexprSchemaBuilder{}.insert<Known>("known").build().types.size() == 3);
 // one byte for the size of the fixed part, then a
 static_assert(psio::to_pssz_constexpr(Known{}).size() == 5);
+
+// An enum without names is a shape of a schema (its integer), and so is one
+// whose names are given above the builder (an Enum that holds them).
+enum class Plain : std::uint8_t
+{
+   one = 1
+};
+enum class Named : std::uint8_t
+{
+   first  = 1,
+   second = 2
+};
+PSIO_REFLECT_ENUM(Named, first, second)
+struct Enums
+{
+   Plain p{};
+   Named n{};
+};
+PSIO_REFLECT(Enums, p, n)
+
+static_assert(
+   []
+   {
+      const psio::Schema schema = psio::ConstexprSchemaBuilder{}.insert<Enums>("enums").build();
+      std::size_t        enums = 0, names = 0;
+      for (const auto& type : schema.types)
+         if (const auto* e = std::get_if<psio::schema_types::Enum>(&type.type->value))
+         {
+            ++enums;
+            names += e->members.size();
+         }
+      return enums == 1 && names == 2;
+   }());
 
 // ─── A type that is not reflected at all ─────────────────────────────
 
@@ -64,6 +99,54 @@ struct EarlyPack
    constexpr std::size_t packed() const { return psio::to_pssz_constexpr(*this).size(); }
 };
 PSIO_REFLECT(EarlyPack, a)
+#endif
+
+// ─── An enum whose names are given below the place it is named ───────
+//
+// Without its PSIO_REFLECT_ENUM an enum is its integer, which is a schema
+// too: the builder cannot tell, where it runs, that the names follow. The
+// compiler must refuse the file all the same, and name the enum: its names
+// would be missing from the constant, and from every later use in the
+// file, with nothing said.
+
+// a schema constant named above the PSIO_REFLECT_ENUM of an enum it holds
+#ifdef SCX_FAIL_ENUM_BELOW_CONSTANT
+enum class Late : std::uint8_t
+{
+   first  = 1,
+   second = 2
+};
+struct HoldsLate
+{
+   Late          k{};
+   std::uint32_t n = 0;
+};
+PSIO_REFLECT(HoldsLate, k, n)
+struct late_api
+{
+   static HoldsLate get(std::uint32_t id);
+};
+PSIO_INTERFACE(late_api, types(HoldsLate), funcs(func(get, id)))
+static constexpr auto& late_schema = psio::interface_schema_constant<late_api>;
+PSIO_REFLECT_ENUM(Late, first, second)
+#endif
+
+// the builder named in a function that is never called, between an enum
+// and its PSIO_REFLECT_ENUM (a compiler that instantiates it there)
+#ifdef SCX_FAIL_ENUM_BELOW_BUILDER
+enum class LateColor : std::uint8_t
+{
+   red   = 1,
+   green = 2
+};
+struct NamesLateColor
+{
+   static constexpr std::size_t types()
+   {
+      return psio::ConstexprSchemaBuilder{}.insert<LateColor>("color").build().types.size();
+   }
+};
+PSIO_REFLECT_ENUM(LateColor, red, green)
 #endif
 
 // ─── The class of the rules, as the run-time builder holds it ────────

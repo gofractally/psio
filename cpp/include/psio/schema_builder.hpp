@@ -278,6 +278,26 @@ namespace psio::schema_types
       // names it, and the type.
       template <typename T> inline constexpr bool known_to_the_schema_builder = false;
       template <typename T> void unreflected_type_in_a_constant_schema();
+
+      // An enum the constant builder wrote as its integer: it had no
+      // PSIO_REFLECT_ENUM where the builder was named. That is what a plain
+      // enum is in a schema, and it is an error only if the enum's
+      // PSIO_REFLECT_ENUM comes further down the file: the constant would
+      // be without the names, and for the rest of the file the enum would
+      // be held to have none. The builder cannot see what follows it. This
+      // can: it is not constexpr, so it is instantiated at the end of the
+      // file, and it asks there, of the declaration PSIO_REFLECT_ENUM
+      // makes and not of psio::reflect_enum<E>, whose answer was fixed
+      // where the builder asked.
+      template <typename E>
+      void enum_written_as_its_integer()
+      {
+         static_assert(!requires { psio_enum_lookup(::psio::detail::enum_slot<E>{}); },
+                       "psio::ConstexprSchemaBuilder: an enum of the schema has its "
+                       "PSIO_REFLECT_ENUM below the place the builder (or a schema "
+                       "constant) is named; it was written as its integer. Move the "
+                       "PSIO_REFLECT_ENUM above that place");
+      }
    }  // namespace sb_detail
 
    // ─────────────────────────────────────────────────────────────────────
@@ -312,6 +332,15 @@ namespace psio::schema_types
    //     record named before its PSIO_REFLECT is such a type under clang:
    //     name psio::ConstexprSchemaBuilder only where the types are
    //     reflected already. It never writes "unknown".
+   //
+   // An enum is a shape the builder knows with its PSIO_REFLECT_ENUM (an
+   // Enum, with the names) and without (its integer). Given an enum above
+   // its PSIO_REFLECT_ENUM, psio::ConstexprSchemaBuilder would write the
+   // integer, and the names would be gone for the rest of the file: that
+   // is a compile error too, raised at the end of the file, and it names
+   // the enum (sb_detail::enum_written_as_its_integer). psio::SchemaBuilder
+   // is instantiated at the end of the file and sees the names wherever
+   // the PSIO_REFLECT_ENUM is.
 
    template <bool KnownTypesOnly>
    class BasicSchemaBuilder
@@ -865,7 +894,12 @@ namespace psio::schema_types
                return e;
             }
             else
+            {
+               // Named, not called: see the function.
+               if constexpr (KnownTypesOnly)
+                  static_cast<void>(&sb_detail::enum_written_as_its_integer<U>);
                return build_anytype<std::underlying_type_t<U>>();
+            }
          }
          else if constexpr (::psio::TimeValue<U>)
             // A duration / time point is its tick-count integer carrying the

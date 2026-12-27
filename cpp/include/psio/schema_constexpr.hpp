@@ -32,10 +32,14 @@
 //    psio::constant_bytes<my_schema>      // std::array<char, N>
 //
 // The two names for a constant expression are named where the types are
-// reflected already: after their PSIO_REFLECT, not in a member function of
-// a record that is reflected below it (schema_builder.hpp "The builder",
-// pssz.hpp psio::to_pssz_constexpr say why). A type that is not reflected
-// there is a compile error that names it.
+// reflected already: below their PSIO_REFLECT and PSIO_REFLECT_ENUM, not
+// in a member function of a record that is reflected below it
+// (schema_builder.hpp "The builder", pssz.hpp psio::to_pssz_constexpr say
+// why). A record that is not reflected there is a compile error that
+// names it. So is an enum whose PSIO_REFLECT_ENUM comes further down the
+// file: the schema would hold it as its integer, without its names. (An
+// enum with no PSIO_REFLECT_ENUM in the file is its integer, as at run
+// time.)
 //
 // The maker is evaluated once: its bytes are held in a buffer of fixed
 // capacity (constant_capacity) and the array of their exact size is cut

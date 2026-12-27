@@ -928,14 +928,24 @@ psio_schema_constexpr_compile_fail(not_reflected SCX_FAIL_NOT_REFLECTED
    "known_to_the_schema_builder<Stranger>': ${PSIO_SCX_NOT_REFLECTED}|U = Stranger.*static assertion failed: ${PSIO_SCX_NOT_REFLECTED}")
 psio_schema_constexpr_compile_fail(unknown_in_constant SCX_FAIL_UNKNOWN_IN_CONSTANT
    "unreflected_type_in_a_constant_schema<Unlisted>|unreflected_type_in_a_constant_schema\\(\\) \\[with T = Unlisted\\]")
-# A record named in its own function, before its PSIO_REFLECT: an error
-# under a compiler that instantiates a constexpr function template where
-# it is first named. GCC instantiates it later and has no fault to refuse.
+# An enum whose PSIO_REFLECT_ENUM is below the place a schema constant is
+# named: the constant would hold the enum as its integer, without its
+# names. An error that names the enum, raised at the end of the file.
+set(PSIO_SCX_ENUM_BELOW "psio::ConstexprSchemaBuilder: an enum of the schema has its PSIO_REFLECT_ENUM below")
+psio_schema_constexpr_compile_fail(enum_below_constant SCX_FAIL_ENUM_BELOW_CONSTANT
+   "${PSIO_SCX_ENUM_BELOW}.*enum_written_as_its_integer<Late>|E = Late\\].*static assertion failed: ${PSIO_SCX_ENUM_BELOW}")
+# A record named in its own function, before its PSIO_REFLECT, and the
+# builder named in a function between an enum and its PSIO_REFLECT_ENUM:
+# errors under a compiler that instantiates a constexpr function template
+# where it is first named. GCC instantiates it later and has no fault to
+# refuse.
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
    psio_schema_constexpr_compile_fail(schema_before_reflect SCX_FAIL_SCHEMA_BEFORE_REFLECT
       "known_to_the_schema_builder<EarlySchema>': ${PSIO_SCX_NOT_REFLECTED}")
    psio_schema_constexpr_compile_fail(pack_before_reflect SCX_FAIL_PACK_BEFORE_REFLECT
       "sizeof\\(EarlyPack\\) == 0': psio::pssz: unsupported type")
+   psio_schema_constexpr_compile_fail(enum_below_builder SCX_FAIL_ENUM_BELOW_BUILDER
+      "${PSIO_SCX_ENUM_BELOW}.*enum_written_as_its_integer<LateColor>")
 endif()
 # Bytes a wasm module carries outside its memory (wasm_section.hpp): the
 # one frame a custom section holds, the reader that takes a section only
