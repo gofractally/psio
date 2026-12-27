@@ -66,12 +66,16 @@ namespace psio::wasm_section
    // a program declared under one are joined to the toolchain's or read as
    // its own: the link fails with a message about something else
    // ("name", "linking", "target_features", "dylink", "dylink.0",
-   // "reloc.*"), the linker stops ("producers"), or the debug information
-   // is spoiled without a word (".debug_*").
+   // "reloc.*"), the linker stops ("producers"), the debug information is
+   // spoiled without a word (".debug_*"), the linker drops the section
+   // without a word (".llvmbc", ".llvmcmd"), or the module has two
+   // sections of the name, the linker's own after the program's
+   // ("build_id", in a link that asks for one).
    [[nodiscard]] constexpr bool name_reserved(std::string_view name) noexcept
    {
       for (const std::string_view own :
-           {"name", "linking", "producers", "target_features", "dylink", "dylink.0"})
+           {"name", "linking", "producers", "target_features", "dylink", "dylink.0", ".llvmbc",
+            ".llvmcmd", "build_id"})
          if (name == own)
             return true;
       return name.starts_with("reloc.") || name.starts_with(".debug_");

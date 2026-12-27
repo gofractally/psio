@@ -177,7 +177,8 @@ TEST_CASE("wasm section: the names the toolchain owns are refused", "[wasm_secti
    // sections the compiler and the linker write, and the linker reads
    for (const std::string_view name :
         {"name", "linking", "producers", "target_features", "dylink", "dylink.0", "reloc.CODE",
-         "reloc.DATA", "reloc..debug_info", "reloc.", ".debug_info", ".debug_line", ".debug_"})
+         "reloc.DATA", "reloc..debug_info", "reloc.", ".debug_info", ".debug_line", ".debug_",
+         ".llvmbc", ".llvmcmd", "build_id"})
    {
       INFO(name);
       CHECK(name_reserved(name));
@@ -186,7 +187,8 @@ TEST_CASE("wasm section: the names the toolchain owns are refused", "[wasm_secti
    // names that only look like them
    for (const std::string_view name :
         {"names", "name.x", "my.name", "linking2", "producer", "target-features", "dylink.1",
-         "reloc", "relocation", "debug_info", "x.debug_info", "psio.schema"})
+         "reloc", "relocation", "debug_info", "x.debug_info", "psio.schema", "llvmbc",
+         ".llvmbc2", ".llvm", "build_id.x", "build-id", "my.build_id"})
    {
       INFO(name);
       CHECK(!name_reserved(name));
