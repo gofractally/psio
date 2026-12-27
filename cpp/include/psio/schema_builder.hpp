@@ -11,6 +11,10 @@
 //                .insert_world<MyWorld>()
 //                .build();
 //
+// That is the builder at run time. In a constant expression the same
+// builder is psio::ConstexprSchemaBuilder (see "The builder" below for
+// why it has a name of its own).
+//
 // The IR (psio/schema_ir.hpp) is the multi-format pivot; this
 // builder is one of the canonical entry points.  Format emitters
 // (emit_wit, emit_pssz, emit_gql, …) consume the produced Schema;
@@ -149,20 +153,6 @@ namespace psio::schema_types
       };
       template<typename T> inline unsigned char type_token = 0;
 
-      // std::uint8_t, named through a template parameter of the function
-      // that asks for its node. Named directly, `insert<std::uint8_t>()`
-      // inside a member template does not depend on a template parameter, so
-      // the compiler instantiates it where it reads the call: while it is
-      // still reading the bodies of the class, before build_plain has one.
-      // A constexpr function that was not defined at that point is not
-      // defined until the end of the file, too late for a constant
-      // expression before it.
-      template <typename> struct dependent_byte
-      {
-         using type = std::uint8_t;
-      };
-      template <typename T> using byte_of = typename dependent_byte<T>::type;
-
       // The name each type of a schema was given, by the type's identity
       // (the address of its type_token). A list searched in order, not a
       // hash map: addresses compare for equality in a constant expression
@@ -273,16 +263,61 @@ namespace psio::schema_types
       {
          static constexpr auto limit = N;
       };
+
+      // SchemaBuilder::Collision: one type for both names of the builder.
+      struct collision
+      {
+         std::string              name;
+         std::vector<std::string> types;
+      };
+
+      // A type the builder knows nothing of, for the two errors that name
+      // one. The first is the condition of a static_assert: false for
+      // every type, so the compiler prints it with the type. The second is
+      // reached in a constant expression: not constexpr, so the compiler
+      // names it, and the type.
+      template <typename T> inline constexpr bool known_to_the_schema_builder = false;
+      template <typename T> void unreflected_type_in_a_constant_schema();
    }  // namespace sb_detail
 
    // ─────────────────────────────────────────────────────────────────────
-   // SchemaBuilder
+   // The builder
    // ─────────────────────────────────────────────────────────────────────
+   //
+   // One class holds every rule of the builder, and every member of it is
+   // constexpr. It has two names, below it, because of when a function
+   // template is instantiated:
+   //
+   //    psio::SchemaBuilder            the builder at run time. Its members
+   //                                   are not constexpr.
+   //    psio::ConstexprSchemaBuilder   the builder for a constant
+   //                                   expression: this class itself.
+   //
+   // clang instantiates a constexpr function template where it is first
+   // named; a function template that is not constexpr, at the end of the
+   // file. PSIO_REFLECT follows a record, so a member function of a record
+   // that builds its schema names the builder before the record is
+   // reflected. Instantiated there, the builder would find a type it knows
+   // nothing of and write it as one ("unknown"), without an error, and the
+   // compiler would hold the record to be unreflected for the rest of the
+   // file. So the members of psio::SchemaBuilder are not constexpr: they
+   // are instantiated at the end of the file, and what they call is
+   // instantiated with them.
+   //
+   // KnownTypesOnly is the one thing the two names differ in. A type that
+   // is neither reflected nor one of the shapes the builder knows is
+   //   - false (psio::SchemaBuilder): Custom{u32, "unknown"}, as ever;
+   //   - true (psio::ConstexprSchemaBuilder): a compile error that names
+   //     the type, raised where the builder is instantiated for it. A
+   //     record named before its PSIO_REFLECT is such a type under clang:
+   //     name psio::ConstexprSchemaBuilder only where the types are
+   //     reflected already. It never writes "unknown".
 
-   class SchemaBuilder
+   template <bool KnownTypesOnly>
+   class BasicSchemaBuilder
    {
     public:
-      constexpr SchemaBuilder() = default;
+      constexpr BasicSchemaBuilder() = default;
 
       // Insert a type under a chosen name and return *this for chaining.
       //
@@ -296,14 +331,14 @@ namespace psio::schema_types
       // automatically: the record gives the name up and is named by its
       // qualified name instead (see psio::schema_type_name).
       template <typename T>
-      constexpr SchemaBuilder& insert(std::string name) &
+      constexpr BasicSchemaBuilder& insert(std::string name) &
       {
          insert_as<T>(std::move(name));
          return *this;
       }
 
       template <typename T>
-      constexpr SchemaBuilder&& insert(std::string name) &&
+      constexpr BasicSchemaBuilder&& insert(std::string name) &&
       {
          insert_as<T>(std::move(name));
          return std::move(*this);
@@ -351,14 +386,14 @@ namespace psio::schema_types
       // into the schema and their auto-generated names captured into
       // Interface::type_names; all funcs(...) become Funcs.
       template <typename Tag>
-      constexpr SchemaBuilder& insert_interface() &
+      constexpr BasicSchemaBuilder& insert_interface() &
       {
          schema_.interfaces.push_back(build_interface<Tag>());
          return *this;
       }
 
       template <typename Tag>
-      constexpr SchemaBuilder&& insert_interface() &&
+      constexpr BasicSchemaBuilder&& insert_interface() &&
       {
          schema_.interfaces.push_back(build_interface<Tag>());
          return std::move(*this);
@@ -370,14 +405,14 @@ namespace psio::schema_types
       // Schema::interfaces; use tags become Schema::uses entries plus
       // an UseRef on World::imports.
       template <typename WorldTag>
-      constexpr SchemaBuilder& insert_world() &
+      constexpr BasicSchemaBuilder& insert_world() &
       {
          schema_.worlds.push_back(build_world<WorldTag>());
          return *this;
       }
 
       template <typename WorldTag>
-      constexpr SchemaBuilder&& insert_world() &&
+      constexpr BasicSchemaBuilder&& insert_world() &&
       {
          schema_.worlds.push_back(build_world<WorldTag>());
          return std::move(*this);
@@ -465,11 +500,7 @@ namespace psio::schema_types
       // of this schema have, each with the names the types got instead:
       // {"Config", {"a::Config", "b::Config"}}. Not an error: for a caller
       // that wants to know (or to refuse) it.
-      struct Collision
-      {
-         std::string              name;
-         std::vector<std::string> types;
-      };
+      using Collision = sb_detail::collision;
       constexpr std::vector<Collision> collisions() const
       {
          std::vector<Collision> out;
@@ -763,7 +794,7 @@ namespace psio::schema_types
       constexpr AnyType sequence_element()
       {
          if constexpr (sb_detail::sb_is_byte_v<E>)
-            return insert<sb_detail::byte_of<E>>();
+            return insert<std::uint8_t>();
          else
             return insert<E>();
       }
@@ -771,7 +802,7 @@ namespace psio::schema_types
       constexpr AnyType annotated_element(const Annots& annots)
       {
          if constexpr (sb_detail::sb_is_byte_v<E>)
-            return insert<sb_detail::byte_of<E>>();
+            return insert<std::uint8_t>();
          else
             return annotated_type<E>(annots);
       }
@@ -789,7 +820,7 @@ namespace psio::schema_types
             // text; the id says its text form is that value, inline.
             return Custom{
                 Box<AnyType>{AnyType{Custom{
-                    Box<AnyType>{List{Box<AnyType>{insert<sb_detail::byte_of<U>>()}}}, "utf8"}}},
+                    Box<AnyType>{List{Box<AnyType>{insert<std::uint8_t>()}}}, "utf8"}}},
                 "json"};
          else if constexpr (std::is_integral_v<U>)
             return Int{static_cast<std::uint32_t>(8 * sizeof(U)),
@@ -845,7 +876,7 @@ namespace psio::schema_types
                           ::psio::time_schema_id<U>()};
          else if constexpr (std::is_same_v<U, std::string> ||
                             std::is_same_v<U, std::string_view>)
-            return Custom{Box<AnyType>{List{Box<AnyType>{insert<sb_detail::byte_of<U>>()}}},
+            return Custom{Box<AnyType>{List{Box<AnyType>{insert<std::uint8_t>()}}},
                           "string"};
          else if constexpr (sb_detail::sb_is_box<U>::value)
             // The inner type on the wire, marked: a boxed value has no
@@ -929,10 +960,10 @@ namespace psio::schema_types
          else if constexpr (sb_detail::sb_is_utf8<U>::unbounded)
             // Unbounded UTF-8: over an unbounded byte list, with no
             // fabricated maximum.
-            return Custom{Box<AnyType>{List{Box<AnyType>{insert<sb_detail::byte_of<U>>()}}},
+            return Custom{Box<AnyType>{List{Box<AnyType>{insert<std::uint8_t>()}}},
                           "utf8"};
          else if constexpr (sb_detail::sb_is_utf8<U>::value)
-            return Custom{Box<AnyType>{AnyType{BoundedList{Box<AnyType>{insert<sb_detail::byte_of<U>>()},
+            return Custom{Box<AnyType>{AnyType{BoundedList{Box<AnyType>{insert<std::uint8_t>()},
                                                            sb_detail::sb_is_utf8<U>::limit}}},
                           "utf8"};
          else if constexpr (sb_detail::sb_is_bitvector<U>::value)
@@ -1023,6 +1054,20 @@ namespace psio::schema_types
             return Tuple{};
          else
          {
+            // A type the builder knows nothing of (see KnownTypesOnly,
+            // above the class).
+            if constexpr (KnownTypesOnly)
+               static_assert(sb_detail::known_to_the_schema_builder<U>,
+                             "psio::ConstexprSchemaBuilder: a type of the schema is not "
+                             "reflected (PSIO_REFLECT) where the builder is named, and is "
+                             "none of the shapes the builder knows");
+            // The run-time builder cannot run in a constant expression;
+            // the class that holds its rules can, and there this is an
+            // error too.
+            if consteval
+            {
+               sb_detail::unreflected_type_in_a_constant_schema<U>();
+            }
             // Fall back to Custom-tagged "unknown" so the IR keeps the
             // type slot but downstream emitters can flag it.
             return Custom{Box<AnyType>{Int{32, false}}, "unknown"};
@@ -1095,7 +1140,7 @@ namespace psio::schema_types
                const bool utf8 = ann::enforces_utf8(annots);
                if (!max && !utf8)
                   return insert<F>();
-               return Custom{Box<AnyType>{list_of(insert<sb_detail::byte_of<F>>())},
+               return Custom{Box<AnyType>{list_of(insert<std::uint8_t>())},
                              utf8 ? "utf8" : "string"};
             }
             else if constexpr (::psio::detail::is_map_v<F>)
@@ -1603,9 +1648,112 @@ namespace psio::schema_types
       }
    };
 
+   // ─────────────────────────────────────────────────────────────────────
+   // ConstexprSchemaBuilder — the builder for a constant expression
+   // ─────────────────────────────────────────────────────────────────────
+   //
+   // The class above with KnownTypesOnly: every member is constexpr, and a
+   // type it knows nothing of does not compile.
+
+   using ConstexprSchemaBuilder = BasicSchemaBuilder<true>;
+
+   // ─────────────────────────────────────────────────────────────────────
+   // SchemaBuilder — the builder at run time
+   // ─────────────────────────────────────────────────────────────────────
+   //
+   // Each member is the member of the same name of the class above, where
+   // it is described, and none is constexpr (see "The builder").
+
+   class SchemaBuilder
+   {
+    public:
+      SchemaBuilder() = default;
+
+      template <typename T>
+      SchemaBuilder& insert(std::string name) &
+      {
+         rules_.template insert<T>(std::move(name));
+         return *this;
+      }
+
+      template <typename T>
+      SchemaBuilder&& insert(std::string name) &&
+      {
+         rules_.template insert<T>(std::move(name));
+         return std::move(*this);
+      }
+
+      template <typename T>
+      AnyType insert()
+      {
+         return rules_.template insert<T>();
+      }
+
+      template <typename Tag>
+      SchemaBuilder& insert_interface() &
+      {
+         rules_.template insert_interface<Tag>();
+         return *this;
+      }
+
+      template <typename Tag>
+      SchemaBuilder&& insert_interface() &&
+      {
+         rules_.template insert_interface<Tag>();
+         return std::move(*this);
+      }
+
+      template <typename WorldTag>
+      SchemaBuilder& insert_world() &
+      {
+         rules_.template insert_world<WorldTag>();
+         return *this;
+      }
+
+      template <typename WorldTag>
+      SchemaBuilder&& insert_world() &&
+      {
+         rules_.template insert_world<WorldTag>();
+         return std::move(*this);
+      }
+
+      template <typename T, std::size_t I>
+      AnyType insert_method_args()
+      {
+         return rules_.template insert_method_args<T, I>();
+      }
+
+      template <typename T, std::size_t I>
+      std::optional<AnyType> insert_method_result()
+      {
+         return rules_.template insert_method_result<T, I>();
+      }
+
+      template <typename T, std::size_t I>
+      FunctionType insert_method()
+      {
+         return rules_.template insert_method<T, I>();
+      }
+
+      codec_status status() const { return rules_.status(); }
+
+      using Collision = sb_detail::collision;
+      std::vector<Collision> collisions() const { return rules_.collisions(); }
+
+      Schema build() && { return std::move(rules_).build(); }
+
+      Schema build() const& { return rules_.build(); }
+
+      const Schema& peek() const noexcept { return rules_.peek(); }
+
+    private:
+      BasicSchemaBuilder<false> rules_;
+   };
+
 }  // namespace psio::schema_types
 
 namespace psio
 {
+   using schema_types::ConstexprSchemaBuilder;
    using schema_types::SchemaBuilder;
 }

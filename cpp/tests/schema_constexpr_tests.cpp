@@ -175,17 +175,21 @@ TEST_CASE("schema constant: reads back as the schema the builder builds", "[sche
    CHECK(schema.get("Widths") != nullptr);
 }
 
-// ─── The run-time writer in a constant expression ────────────────────
+// ─── The constant is what the two compile-time calls make ────────────
 //
-// The same comparison made by the compiler: the writer's two calls, as the
-// tests above make them at run time, evaluated in a constant expression.
+// constant_bytes cuts the array from a buffer of fixed capacity: these
+// hold that the cut loses nothing and adds nothing. Both sides are made by
+// the compiler, so they say nothing of the run-time writer; the cases
+// above run it.
 
 static_assert(std::ranges::equal(
    psio::interface_schema_constant<scx_api>,
-   psio::to_pssz(psio::SchemaBuilder{}.insert_interface<scx_api>().build())));
+   psio::to_pssz_constexpr(
+      psio::ConstexprSchemaBuilder{}.insert_interface<scx_api>().build())));
 static_assert(std::ranges::equal(
    psio::interface_schema_constant<scx_wide_api>,
-   psio::to_pssz(psio::SchemaBuilder{}.insert_interface<scx_wide_api>().build())));
+   psio::to_pssz_constexpr(
+      psio::ConstexprSchemaBuilder{}.insert_interface<scx_wide_api>().build())));
 
 // ─── Any bytes a constant expression makes ───────────────────────────
 

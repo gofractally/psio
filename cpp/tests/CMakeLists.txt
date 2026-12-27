@@ -888,10 +888,47 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
    target_compile_options(psio_schema_builder_identity_test PRIVATE -fno-exceptions -fno-rtti)
 endif()
 add_test(NAME psio_schema_builder_identity_test COMMAND psio_schema_builder_identity_test)
+# PSIO named inside a record, before the PSIO_REFLECT that follows it: a
+# function of the record that builds its schema or packs it gets what a
+# use after PSIO_REFLECT gets, and leaves the record a reflected type for
+# the rest of the file. One file each: two of them are held by compiling.
+psio_add_test(psio_before_reflect_schema_tests before_reflect_schema_tests.cpp)
+psio_add_test(psio_before_reflect_pack_tests before_reflect_pack_tests.cpp)
+psio_add_test(psio_before_reflect_json_tests before_reflect_json_tests.cpp)
 
 # A schema as a compile-time constant (schema_constexpr.hpp): the bytes the
 # run-time writer packs, made by it in a constant expression.
 psio_add_test(psio_schema_constexpr_tests schema_constexpr_tests.cpp)
+# The names for a constant expression (psio::ConstexprSchemaBuilder,
+# psio::to_pssz_constexpr) given a type that is not reflected where they are
+# named: a compile error that names the type, never an "unknown" type.
+set(PSIO_SCX_FAIL_COMMAND
+    ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -DPSIO_EXCEPTIONS_ENABLED=1
+    -I${CMAKE_CURRENT_SOURCE_DIR}/../include -I${PSIO_BOOST_INCLUDES})
+add_test(NAME psio_schema_constexpr_control_compiles
+         COMMAND ${PSIO_SCX_FAIL_COMMAND} ${CMAKE_CURRENT_SOURCE_DIR}/schema_constexpr_fail.cpp)
+function(psio_schema_constexpr_compile_fail NAME DEFINE MESSAGE)
+   add_test(NAME psio_schema_constexpr_${NAME}_compile_fail
+            COMMAND ${PSIO_SCX_FAIL_COMMAND} -D${DEFINE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/schema_constexpr_fail.cpp)
+   set_tests_properties(psio_schema_constexpr_${NAME}_compile_fail PROPERTIES
+      PASS_REGULAR_EXPRESSION "${MESSAGE}")
+endfunction()
+# (the first spelling of each is clang's, the second GCC's)
+set(PSIO_SCX_NOT_REFLECTED "psio::ConstexprSchemaBuilder: a type of the schema is not reflected")
+psio_schema_constexpr_compile_fail(not_reflected SCX_FAIL_NOT_REFLECTED
+   "known_to_the_schema_builder<Stranger>': ${PSIO_SCX_NOT_REFLECTED}|U = Stranger.*static assertion failed: ${PSIO_SCX_NOT_REFLECTED}")
+psio_schema_constexpr_compile_fail(unknown_in_constant SCX_FAIL_UNKNOWN_IN_CONSTANT
+   "unreflected_type_in_a_constant_schema<Unlisted>|unreflected_type_in_a_constant_schema\\(\\) \\[with T = Unlisted\\]")
+# A record named in its own function, before its PSIO_REFLECT: an error
+# under a compiler that instantiates a constexpr function template where
+# it is first named. GCC instantiates it later and has no fault to refuse.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+   psio_schema_constexpr_compile_fail(schema_before_reflect SCX_FAIL_SCHEMA_BEFORE_REFLECT
+      "known_to_the_schema_builder<EarlySchema>': ${PSIO_SCX_NOT_REFLECTED}")
+   psio_schema_constexpr_compile_fail(pack_before_reflect SCX_FAIL_PACK_BEFORE_REFLECT
+      "sizeof\\(EarlyPack\\) == 0': psio::pssz: unsupported type")
+endif()
 # Bytes a wasm module carries outside its memory (wasm_section.hpp): the
 # one frame a custom section holds, the reader that takes a section only
 # if it is exactly that frame, and the assembler text that places it.

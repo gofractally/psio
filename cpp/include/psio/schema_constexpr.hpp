@@ -3,11 +3,13 @@
 // psio/schema_constexpr.hpp — a schema as a compile-time constant.
 //
 // The Schema IR of an interface is built by psio::SchemaBuilder
-// (schema_builder.hpp) and packed by psio::to_pssz (pssz.hpp). Both run in
-// a constant expression, so the packed schema of a program's interface can
-// be a constant of the program: made when the program is compiled, by the
-// code that makes it at run time. There is one writer. Nothing in this
-// header walks a type or writes a byte of a schema.
+// (schema_builder.hpp) and packed by psio::to_pssz (pssz.hpp). The code of
+// both runs in a constant expression too, under the names
+// psio::ConstexprSchemaBuilder and psio::to_pssz_constexpr, so the packed
+// schema of a program's interface can be a constant of the program: made
+// when the program is compiled, by the code that makes it at run time.
+// There is one writer. Nothing in this header walks a type or writes a
+// byte of a schema.
 //
 //    constexpr auto& bytes = psio::interface_schema_constant<my_api>;
 //    // std::array<char, N>, the bytes of
@@ -22,9 +24,18 @@
 //
 //    struct my_schema
 //    {
-//       static constexpr std::vector<char> make() { return psio::to_pssz(...); }
+//       static constexpr std::vector<char> make()
+//       {
+//          return psio::to_pssz_constexpr(/* a value */);
+//       }
 //    };
 //    psio::constant_bytes<my_schema>      // std::array<char, N>
+//
+// The two names for a constant expression are named where the types are
+// reflected already: after their PSIO_REFLECT, not in a member function of
+// a record that is reflected below it (schema_builder.hpp "The builder",
+// pssz.hpp psio::to_pssz_constexpr say why). A type that is not reflected
+// there is a compile error that names it.
 //
 // The maker is evaluated once: its bytes are held in a buffer of fixed
 // capacity (constant_capacity) and the array of their exact size is cut
@@ -56,12 +67,14 @@
 namespace psio
 {
    // The packed Schema IR of the interface `Tag` (PSIO_INTERFACE): what the
-   // builder builds for it, as PSSZ. The same call at run time and in a
-   // constant expression.
+   // builder builds for it, as PSSZ, for a constant expression. At run time
+   // the same bytes are
+   // psio::to_pssz(psio::SchemaBuilder{}.insert_interface<Tag>().build()).
    template <typename Tag>
    [[nodiscard]] constexpr std::vector<char> interface_schema_bytes()
    {
-      return ::psio::to_pssz(SchemaBuilder{}.template insert_interface<Tag>().build());
+      return to_pssz_constexpr(
+         ConstexprSchemaBuilder{}.template insert_interface<Tag>().build());
    }
 
    // The most bytes one constant may hold.

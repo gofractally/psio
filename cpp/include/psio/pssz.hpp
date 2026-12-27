@@ -4787,6 +4787,26 @@ namespace psio {
    using pssz16 = pssz_<2>;
    using pssz32 = pssz_<4>;
 
+   namespace detail::pssz_impl
+   {
+      // The bytes of `v` under the automatic profile, in a buffer of their
+      // size: the one body of psio::to_pssz(v), which runs it at run time,
+      // and of psio::to_pssz_constexpr(v), which runs it in a constant
+      // expression.
+      template <typename T>
+      constexpr std::vector<char> fresh_bytes(const T& v)
+      {
+         constexpr std::size_t W = auto_pssz_width_v<T>;
+         enforce_encodable(v);
+         const std::size_t total = size_of_v<W, true>(v);
+         enforce_max_dynamic<T>(total);
+         std::vector<char> out(total);
+         ::psio::fast_buf_stream fbs(out.data(), total);
+         encode_value<W, true>(v, fbs);
+         return out;
+      }
+   }  // namespace detail::pssz_impl
+
    struct pssz : format_tag_base<pssz>
    {
       static constexpr const char*       name         = "pssz";
@@ -4852,18 +4872,12 @@ namespace psio {
          detail::pssz_impl::encode_value<W, true>(v, fbs);
       }
 
+      // (Not constexpr, and it must stay so: see psio::to_pssz_constexpr.)
       template <typename T>
-      friend constexpr std::vector<char> tag_invoke(decltype(::psio::encode),
+      friend std::vector<char> tag_invoke(decltype(::psio::encode),
                                           pssz, const T& v)
       {
-         constexpr std::size_t W = auto_pssz_width_v<T>;
-         detail::pssz_impl::enforce_encodable(v);
-         const std::size_t total = detail::pssz_impl::size_of_v<W, true>(v);
-         detail::pssz_impl::enforce_max_dynamic<T>(total);
-         std::vector<char> out(total);
-         ::psio::fast_buf_stream fbs(out.data(), total);
-         detail::pssz_impl::encode_value<W, true>(v, fbs);
-         return out;
+         return detail::pssz_impl::fresh_bytes(v);
       }
 
       template <typename T>
@@ -4925,6 +4939,32 @@ namespace psio {
    };
 
    PSIO_FORMAT_HELPERS(pssz)
+
+   // psio::to_pssz(v) for a constant expression: the same bytes, written by
+   // the same code.
+   //
+   // It is a second name, not `constexpr` on psio::to_pssz, because of when
+   // a function template is instantiated. clang instantiates a constexpr
+   // one where it is first named, and psio::to_pssz is named inside
+   // records, in a member function that packs `*this`, before the
+   // PSIO_REFLECT that follows the record: instantiated there, it would
+   // find a type that is not reflected. psio::to_pssz is instantiated at
+   // the end of the file, as every function that is not constexpr is.
+   //
+   // So name this one only where the types of `v` are reflected already.
+   // Named earlier, under a compiler that instantiates it there, it does
+   // not compile ("unsupported type"); it never writes other bytes.
+   //
+   // In a constant expression an object cannot be read as bytes, so each
+   // scalar is written from its value (stream.hpp, detail::constant_bytes):
+   // integers and enums of up to 64 bits, bool, the character types,
+   // std::byte, float and double. A wider integer is a compile error there.
+   template <typename T>
+      requires detail::helpers::encodes<pssz, T>
+   [[nodiscard]] constexpr std::vector<char> to_pssz_constexpr(const T& v)
+   {
+      return detail::pssz_impl::fresh_bytes(v);
+   }
 
    // Decoding a type that borrows from its input (a record with
    // std::string_view / byte-span / view members: "Borrowing decode" above)
