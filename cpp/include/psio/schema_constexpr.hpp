@@ -35,11 +35,24 @@
 // reflected already: below their PSIO_REFLECT and PSIO_REFLECT_ENUM, not
 // in a member function of a record that is reflected below it
 // (schema_builder.hpp "The builder", pssz.hpp psio::to_pssz_constexpr say
-// why). A record that is not reflected there is a compile error that
-// names it. So is an enum whose PSIO_REFLECT_ENUM comes further down the
-// file: the schema would hold it as its integer, without its names. (An
-// enum with no PSIO_REFLECT_ENUM in the file is its integer, as at run
-// time.)
+// why). A record that is not reflected where the builder is instantiated
+// for it is a compile error that names it. So is an enum whose
+// PSIO_REFLECT_ENUM comes further down the file than that: the schema
+// would hold it as its integer, without its names. (An enum with no
+// PSIO_REFLECT_ENUM in the file is its integer, as at run time.)
+//
+// Where the builder is instantiated is the compiler's choice, so which
+// compiler refuses a type named too early depends on how it was named:
+//   - A schema constant (interface_schema_constant, constant_bytes), or
+//     any constant made with the builder, is made where it is named.
+//     Above the reflection of a type it holds it is refused by clang and
+//     by GCC.
+//   - The builder named in a function above the reflection, with no
+//     constant made of it there, is instantiated there by clang, which
+//     refuses it. GCC instantiates it when the file has been read to its
+//     end: it finds the reflection and writes the record's members and
+//     the enum's names. No error, and the right schema.
+// Neither writes other bytes.
 //
 // The maker is evaluated once: its bytes are held in a buffer of fixed
 // capacity (constant_capacity) and the array of their exact size is cut
