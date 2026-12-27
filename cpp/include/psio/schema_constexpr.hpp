@@ -52,7 +52,8 @@
 //     attribute of a float member whose initialiser is not zero
 //     (std::to_chars); a record with a scalar member whose default
 //     construction is not a constant expression (the builder reads the
-//     member's initialiser from a default-constructed record); a naming
+//     member's initialiser from a default-constructed record: one that
+//     holds a std::map, say, or a schema_types::Box by value); a naming
 //     error (SchemaBuilder::status()).
 //   - More than constant_capacity bytes
 //     (constant_bytes_exceed_constant_capacity). Under clang only a build

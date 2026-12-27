@@ -53,31 +53,68 @@ namespace psio::schema_types
    // Custom, Nested — all hold an inner AnyType).  unique_ptr-backed
    // for value semantics; copy is deep so Schema instances are
    // value-typed all the way down.
+   //
+   // No member of Box<T> is constexpr, and none may become so: a Box holds
+   // a type that is not complete yet where the Box is used, and clang
+   // instantiates a constexpr member of a class template where it is
+   // first named, not at the end of the file, where the type is complete.
+   // (tests/incomplete_type_tests.cpp.)
    template <typename T>
    struct Box
    {
       std::unique_ptr<T> value;
 
-      constexpr Box() : value(new T()) {}
-      constexpr Box(T v) : value(new T(std::move(v))) {}
-      constexpr Box(const Box& o) : value(new T(*o.value)) {}
-      constexpr Box(Box&&) noexcept            = default;
-      constexpr Box& operator=(Box&&) noexcept = default;
-      constexpr Box& operator=(const Box& o)
+      Box() : value(new T()) {}
+      Box(T v) : value(new T(std::move(v))) {}
+      Box(const Box& o) : value(new T(*o.value)) {}
+      Box(Box&&) noexcept            = default;
+      Box& operator=(Box&&) noexcept = default;
+      Box& operator=(const Box& o)
       {
          *value = *o.value;
          return *this;
       }
-      constexpr ~Box() = default;
 
-      constexpr T&       operator*() noexcept { return *value; }
-      constexpr const T& operator*() const noexcept { return *value; }
-      constexpr T*       operator->() noexcept { return value.get(); }
-      constexpr const T* operator->() const noexcept { return value.get(); }
-      constexpr T*       get() noexcept { return value.get(); }
-      constexpr const T* get() const noexcept { return value.get(); }
+      T&       operator*() noexcept { return *value; }
+      const T& operator*() const noexcept { return *value; }
+      T*       operator->() noexcept { return value.get(); }
+      const T* operator->() const noexcept { return value.get(); }
+      T*       get() noexcept { return value.get(); }
+      const T* get() const noexcept { return value.get(); }
 
-      friend constexpr bool operator==(const Box& a, const Box& b) { return *a == *b; }
+      friend bool operator==(const Box& a, const Box& b) { return *a == *b; }
+   };
+
+   struct AnyType;
+
+   // Box<AnyType>, the Box of the IR itself: the same members, constexpr,
+   // so that a Schema is a value of a constant expression. It is an
+   // explicit specialization, so none of its members is a template, and
+   // those that need AnyType complete are defined below it.
+   template <>
+   struct Box<AnyType>
+   {
+      std::unique_ptr<AnyType> value;
+
+      constexpr Box();
+      constexpr Box(AnyType v);
+      constexpr Box(const Box& o);
+      constexpr Box(Box&&) noexcept            = default;
+      constexpr Box& operator=(Box&&) noexcept = default;
+      constexpr Box& operator=(const Box& o);
+      constexpr ~Box();
+
+      constexpr AnyType&       operator*() noexcept { return *value; }
+      constexpr const AnyType& operator*() const noexcept { return *value; }
+      constexpr AnyType*       operator->() noexcept { return value.get(); }
+      constexpr const AnyType* operator->() const noexcept { return value.get(); }
+      constexpr AnyType*       get() noexcept { return value.get(); }
+      constexpr const AnyType* get() const noexcept { return value.get(); }
+
+      friend constexpr bool operator==(const Box& a, const Box& b) { return a.same(b); }
+
+    private:
+      constexpr bool same(const Box& o) const;
    };
 
    // Forward declarations for the cyclic graph.
@@ -396,6 +433,17 @@ namespace psio::schema_types
       constexpr const AnyType* resolve(const Schema& schema) const;
    };
    PSIO_REFLECT(AnyType, value)
+
+   constexpr Box<AnyType>::Box() : value(new AnyType()) {}
+   constexpr Box<AnyType>::Box(AnyType v) : value(new AnyType(std::move(v))) {}
+   constexpr Box<AnyType>::Box(const Box& o) : value(new AnyType(*o.value)) {}
+   constexpr Box<AnyType>& Box<AnyType>::operator=(const Box& o)
+   {
+      *value = *o.value;
+      return *this;
+   }
+   constexpr Box<AnyType>::~Box() = default;
+   constexpr bool Box<AnyType>::same(const Box& o) const { return *value == *o.value; }
 
    // ── FunctionType — pre-Member form used by reflection-walkers ──────
    //

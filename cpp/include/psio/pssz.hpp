@@ -1830,7 +1830,7 @@ namespace psio {
             s.write(&raw, sizeof(raw));
          }
          else if constexpr (std::is_arithmetic_v<T>)
-            s.put(v);
+            s.write(&v, sizeof(v));
          else if constexpr (is_std_array_v<T>)
          {
             using E                 = typename T::value_type;
@@ -4959,6 +4959,9 @@ namespace psio {
    // scalar is written from its value (stream.hpp, detail::constant_bytes):
    // integers and enums of up to 64 bits, bool, the character types,
    // std::byte, float and double. A wider integer is a compile error there.
+   // So is a value that holds a schema_types::Box of a type of the
+   // program's own: only the Box of the schema IR is made in a constant
+   // expression (schema_ir.hpp, Box).
    template <typename T>
       requires detail::helpers::encodes<pssz, T>
    [[nodiscard]] constexpr std::vector<char> to_pssz_constexpr(const T& v)

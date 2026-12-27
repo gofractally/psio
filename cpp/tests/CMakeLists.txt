@@ -895,6 +895,10 @@ add_test(NAME psio_schema_builder_identity_test COMMAND psio_schema_builder_iden
 psio_add_test(psio_before_reflect_schema_tests before_reflect_schema_tests.cpp)
 psio_add_test(psio_before_reflect_pack_tests before_reflect_pack_tests.cpp)
 psio_add_test(psio_before_reflect_json_tests before_reflect_json_tests.cpp)
+# A type that is not complete yet where the library is given it: a Box of
+# it assigned, compared and allocated, and a fast_buf_stream told to put
+# it, in functions written above the type's definition. Held by compiling.
+psio_add_test(psio_incomplete_type_tests incomplete_type_tests.cpp)
 
 # A schema as a compile-time constant (schema_constexpr.hpp): the bytes the
 # run-time writer packs, made by it in a constant expression.

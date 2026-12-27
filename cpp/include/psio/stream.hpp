@@ -341,19 +341,20 @@ namespace psio {
       }
 
       template <typename T>
-      constexpr void put(const T& v) noexcept
+      void put(const T& v) noexcept
       {
-         write(&v, sizeof(T));
+         std::memcpy(pos, &v, sizeof(T));
+         pos += sizeof(T);
       }
       template <typename T>
-      constexpr void write_raw(const T& v) noexcept
+      void write_raw(const T& v) noexcept
       {
          put(v);
       }
       template <typename T>
-      constexpr void rewrite_raw(std::size_t offset, const T& v) noexcept
+      void rewrite_raw(std::size_t offset, const T& v) noexcept
       {
-         rewrite(offset, &v, sizeof(T));
+         std::memcpy(begin + offset, &v, sizeof(T));
       }
 
       constexpr void skip(std::int32_t s) noexcept { pos += s; }
