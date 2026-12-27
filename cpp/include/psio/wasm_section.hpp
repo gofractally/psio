@@ -37,8 +37,9 @@
 // an asm declaration (clang 21). On any other target it is nothing.
 // The declaration leaves the assembler in the text section, where it is
 // when a file begins.
-// framed(), assembler_text() and unframed() are constexpr functions on
-// every target.
+// framed() and unframed() are constexpr functions on every target, for a
+// program to call when it runs too. assembler_text() is consteval on
+// every target: the compiler alone calls it.
 
 #include <psio/detail/decimal.hpp>
 
@@ -165,9 +166,11 @@ namespace psio::wasm_section
    }
 
    // The assembler text that makes `contents` the contents of the custom
-   // section `name` of the object file being compiled.
+   // section `name` of the object file being compiled. For the compiler
+   // only (consteval): it is the text of an asm declaration, and a name
+   // that cannot be used stops the compilation there.
    template <std::size_t NameSize, std::size_t Size>
-   [[nodiscard]] constexpr auto assembler_text(const char (&name)[NameSize],
+   [[nodiscard]] consteval auto assembler_text(const char (&name)[NameSize],
                                                const std::array<char, Size>& contents)
    {
       constexpr std::string_view open  = ".section \".custom_section.";

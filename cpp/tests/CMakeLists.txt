@@ -953,6 +953,10 @@ psio_wasm_section_compile_fail(name_of_the_toolchain WS_FAIL_NAME_OF_THE_TOOLCHA
    "section_name_belongs_to_the_toolchain")
 psio_wasm_section_compile_fail(reloc_name WS_FAIL_RELOC_NAME
    "section_name_belongs_to_the_toolchain")
+# assembler_text is consteval: called when the program runs, it is refused
+# by the compiler (it was an undefined symbol at link time without -O).
+psio_wasm_section_compile_fail(text_at_run_time WS_FAIL_TEXT_AT_RUN_TIME
+   "call to consteval function '[^']*assembler_text")
 
 # emit_wit (emit_wit.hpp) — Schema IR → WIT text emitter.
 psio_add_test(psio_emit_wit_tests emit_wit_tests.cpp)

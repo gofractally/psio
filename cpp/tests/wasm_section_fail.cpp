@@ -27,3 +27,12 @@ inline constexpr auto bad = psio::wasm_section::assembler_text("producers", byte
 #ifdef WS_FAIL_RELOC_NAME
 inline constexpr auto bad = psio::wasm_section::assembler_text("reloc.CODE", bytes);
 #endif
+
+// The text is made by the compiler, for the compiler: it is not a function
+// a program can call when it runs.
+#ifdef WS_FAIL_TEXT_AT_RUN_TIME
+auto text_at_run_time(const std::array<char, 2>& contents)
+{
+   return psio::wasm_section::assembler_text("psio.test", contents);
+}
+#endif
