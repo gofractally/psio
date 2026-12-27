@@ -1,0 +1,124 @@
+#pragma once
+//
+// psio/schema_constexpr.hpp — a schema as a compile-time constant.
+//
+// The Schema IR of an interface is built by psio::SchemaBuilder
+// (schema_builder.hpp) and packed by psio::to_pssz (pssz.hpp). Both run in
+// a constant expression, so the packed schema of a program's interface can
+// be a constant of the program: made when the program is compiled, by the
+// code that makes it at run time. There is one writer. Nothing in this
+// header walks a type or writes a byte of a schema.
+//
+//    constexpr auto& bytes = psio::interface_schema_constant<my_api>;
+//    // std::array<char, N>, the bytes of
+//    // psio::to_pssz(psio::SchemaBuilder{}.insert_interface<my_api>().build())
+//
+// To carry such a constant in a wasm module outside linear memory, see
+// psio/wasm_section.hpp.
+//
+// Any bytes a constant expression makes become an array the same way. A
+// schema that is more than one interface (a record with the Schema among
+// its members, say) is a maker of its own:
+//
+//    struct my_schema
+//    {
+//       static constexpr std::vector<char> make() { return psio::to_pssz(...); }
+//    };
+//    psio::constant_bytes<my_schema>      // std::array<char, N>
+//
+// The maker is evaluated once: its bytes are held in a buffer of fixed
+// capacity (constant_capacity) and the array of their exact size is cut
+// from that, because the size of an array must be known before the bytes
+// are made, and making them twice costs twice the compile time.
+//
+// Limits. Each is a compile error that names its cause, never other bytes:
+//
+//   - What the writer cannot do in a constant expression: the `default`
+//     attribute of a float member whose initialiser is not zero
+//     (std::to_chars); a record with a scalar member whose default
+//     construction is not a constant expression (the builder reads the
+//     member's initialiser from a default-constructed record); a naming
+//     error (SchemaBuilder::status()).
+//   - More than constant_capacity bytes.
+//   - The compiler's own limits on one constant expression. clang counts
+//     steps (-fconstexpr-steps=, 1048576 unless given: enough for a schema
+//     of a few kilobytes; a 66 KB schema of 209 types took between 8 and 16
+//     million) and call depth (-fconstexpr-depth=, 512 unless given: types
+//     nested about a hundred deep).
+
+#include <psio/pssz.hpp>
+#include <psio/schema_builder.hpp>
+
+#include <array>
+#include <cstddef>
+#include <vector>
+
+namespace psio
+{
+   // The packed Schema IR of the interface `Tag` (PSIO_INTERFACE): what the
+   // builder builds for it, as PSSZ. The same call at run time and in a
+   // constant expression.
+   template <typename Tag>
+   [[nodiscard]] constexpr std::vector<char> interface_schema_bytes()
+   {
+      return ::psio::to_pssz(SchemaBuilder{}.template insert_interface<Tag>().build());
+   }
+
+   // The most bytes one constant may hold.
+   inline constexpr std::size_t constant_capacity = std::size_t{1} << 20;
+
+   namespace detail
+   {
+      // Reached in a constant expression by bytes that do not fit
+      // constant_capacity: not constexpr, so the compiler names it.
+      void constant_bytes_exceed_constant_capacity();
+
+      struct held_bytes
+      {
+         std::array<char, constant_capacity> data{};
+         std::size_t                         size = 0;
+      };
+
+      template <typename Bytes>
+      consteval held_bytes hold_bytes(const Bytes& bytes)
+      {
+         held_bytes held;
+         if (bytes.size() > constant_capacity)
+            constant_bytes_exceed_constant_capacity();
+         for (std::size_t i = 0; i < bytes.size(); ++i)
+            held.data[i] = bytes[i];
+         held.size = bytes.size();
+         return held;
+      }
+
+      template <typename Maker>
+      struct constant_storage
+      {
+         // The one evaluation of the maker.
+         static constexpr held_bytes held = hold_bytes(Maker::make());
+         // Its bytes, in an array of their size.
+         static constexpr std::array<char, held.size> value = [] {
+            std::array<char, held.size> out{};
+            for (std::size_t i = 0; i < held.size; ++i)
+               out[i] = held.data[i];
+            return out;
+         }();
+      };
+
+      template <typename Tag>
+      struct interface_schema_maker
+      {
+         static constexpr std::vector<char> make() { return interface_schema_bytes<Tag>(); }
+      };
+   }  // namespace detail
+
+   // The bytes `Maker::make()` returns in a constant expression, as a
+   // std::array<char, N> of exactly their size.
+   template <typename Maker>
+   inline constexpr const auto& constant_bytes = detail::constant_storage<Maker>::value;
+
+   // interface_schema_bytes<Tag>() as a constant: std::array<char, N>.
+   template <typename Tag>
+   inline constexpr const auto& interface_schema_constant =
+      constant_bytes<detail::interface_schema_maker<Tag>>;
+}  // namespace psio

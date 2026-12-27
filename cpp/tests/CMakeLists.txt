@@ -889,6 +889,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 add_test(NAME psio_schema_builder_identity_test COMMAND psio_schema_builder_identity_test)
 
+# A schema as a compile-time constant (schema_constexpr.hpp): the bytes the
+# run-time writer packs, made by it in a constant expression.
+psio_add_test(psio_schema_constexpr_tests schema_constexpr_tests.cpp)
+
 # emit_wit (emit_wit.hpp) — Schema IR → WIT text emitter.
 psio_add_test(psio_emit_wit_tests emit_wit_tests.cpp)
 # The WIT text of the interface fixture's schema, pinned (the reference for
