@@ -61,6 +61,29 @@ static_assert(
       return enums == 1 && names == 2;
    }());
 
+// A resource that is reflected above the builder is a Resource of the
+// schema, under the name its PSIO_REFLECT gives it.
+struct KnownHandle : psio::wit_resource
+{
+   std::uint32_t id = 0;
+};
+PSIO_REFLECT(KnownHandle, id)
+
+static_assert(
+   []
+   {
+      const psio::Schema schema =
+         psio::ConstexprSchemaBuilder{}.insert<KnownHandle>("handle").build();
+      std::size_t resources = 0, named = 0;
+      for (const auto& type : schema.types)
+         if (const auto* r = std::get_if<psio::schema_types::Resource>(&type.type->value))
+         {
+            ++resources;
+            named += r->name == "KnownHandle";
+         }
+      return resources == 1 && named == 1;
+   }());
+
 // ─── A type that is not reflected at all ─────────────────────────────
 
 #ifdef SCX_FAIL_NOT_REFLECTED
