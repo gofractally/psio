@@ -286,20 +286,20 @@ namespace psio
 
     public:
       // Default → OK (null pointer, no allocation).
-      codec_status() noexcept = default;
+      constexpr codec_status() noexcept = default;
 
       // Error path. Allocates the payload. Use `codec_fail()` factory
       // for readability; this constructor is the implementation hook.
       explicit codec_status(codec_error e)
          : err_(std::make_unique<codec_error>(std::move(e))) {}
 
-      codec_status(codec_status&&) noexcept            = default;
-      codec_status& operator=(codec_status&&) noexcept = default;
+      constexpr codec_status(codec_status&&) noexcept            = default;
+      constexpr codec_status& operator=(codec_status&&) noexcept = default;
       codec_status(const codec_status&)                = delete;
       codec_status& operator=(const codec_status&)     = delete;
 
-      bool ok() const noexcept { return err_ == nullptr; }
-      explicit operator bool() const noexcept { return ok(); }
+      constexpr bool ok() const noexcept { return err_ == nullptr; }
+      constexpr explicit operator bool() const noexcept { return ok(); }
 
       // Valid only when !ok(). UB to call otherwise — callers gate on
       // ok() / operator bool first.
@@ -338,6 +338,6 @@ namespace psio
 
    // Factory for success. Returns a default-constructed (null) status —
    // one register-sized return.
-   inline codec_status codec_ok() noexcept { return codec_status{}; }
+   constexpr codec_status codec_ok() noexcept { return codec_status{}; }
 
 }  // namespace psio

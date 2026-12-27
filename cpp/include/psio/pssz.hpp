@@ -116,7 +116,7 @@ namespace psio {
       // P is the failure policy of a sizing pass (see size_fail below):
       // std::nullptr_t fails fast, size_check* records the first failure.
       template <typename T, typename P = std::nullptr_t>
-      inline void enforce_max_dynamic(std::size_t total, P check = nullptr)
+      constexpr void enforce_max_dynamic(std::size_t total, P check = nullptr)
       {
          constexpr auto cap = ::psio::max_dynamic_data_v<T>;
          if constexpr (cap.has_value())
@@ -620,7 +620,7 @@ namespace psio {
       consteval std::size_t width_for() noexcept;
 
       template <std::size_t I, typename T>
-      decltype(auto) record_member(T&& value) noexcept
+      constexpr decltype(auto) record_member(T&& value) noexcept
       {
          using U = std::remove_cvref_t<T>;
          if constexpr (is_std_tuple_v<U>)
@@ -943,7 +943,7 @@ namespace psio {
             }(std::make_index_sequence<R::member_count>{});
       }
       template <Record T, typename S>
-      std::size_t emitted_field_count(const S& value) noexcept
+      constexpr std::size_t emitted_field_count(const S& value) noexcept
       {
          constexpr std::size_t N = record_traits<T>::member_count;
          constexpr std::size_t F = required_field_count<T>();
@@ -1076,17 +1076,17 @@ namespace psio {
 
       // T: the wire type; value: a source of it (see "Sources").
       template <typename T, typename S>
-      codec_status check_encode_shape_as(const S& value, std::size_t depth,
+      constexpr codec_status check_encode_shape_as(const S& value, std::size_t depth,
                                          encode_preflight bounds);
       template <typename S>
-      codec_status check_encode_shape(const S& value, std::size_t depth, encode_preflight bounds)
+      constexpr codec_status check_encode_shape(const S& value, std::size_t depth, encode_preflight bounds)
       {
          return check_encode_shape_as<::psio::wire_type_t<S>>(value, depth, bounds);
       }
 
       // The preflight of `value` encoded as T.
       template <typename T, typename S>
-      codec_status check_encode_as(const S& value, std::size_t depth, encode_preflight bounds = {})
+      constexpr codec_status check_encode_as(const S& value, std::size_t depth, encode_preflight bounds = {})
       {
          if constexpr (::psio::has_invariant_v<T> && std::is_same_v<T, S>)
          {
@@ -1098,14 +1098,14 @@ namespace psio {
             return check_encode_shape_as<T>(value, depth, bounds);
       }
       template <typename S>
-      codec_status check_encode_depth_impl(const S& value, std::size_t depth,
+      constexpr codec_status check_encode_depth_impl(const S& value, std::size_t depth,
                                            encode_preflight bounds = {})
       {
          return check_encode_as<::psio::wire_type_t<S>>(value, depth, bounds);
       }
 
       template <typename T, typename S>
-      codec_status check_encode_shape_as(const S& value, std::size_t depth,
+      constexpr codec_status check_encode_shape_as(const S& value, std::size_t depth,
                                          encode_preflight bounds)
       {
          if (depth > kMaxValidationDepth)
@@ -1244,7 +1244,7 @@ namespace psio {
       // The width parameter is kept for source compatibility with callers of
       // the evolution line; the walk itself is width-independent.
       template <std::size_t W, typename T>
-      codec_status check_encode_depth(const T& value, std::size_t depth = 0)
+      constexpr codec_status check_encode_depth(const T& value, std::size_t depth = 0)
       {
          return check_encode_depth_impl(value, depth);
       }
@@ -1290,7 +1290,7 @@ namespace psio {
       // type declares (encode_preflight::fast). The validated write is
       // encode_checked below.
       template <typename T>
-      void enforce_encodable(const T& value)
+      constexpr void enforce_encodable(const T& value)
       {
          if (auto status = check_encode_depth_impl(value, 0, encode_preflight::fast());
              !status.ok())
@@ -1317,31 +1317,31 @@ namespace psio {
             check->failure = message;
       }
       template <typename P = std::nullptr_t>
-      inline std::size_t checked_add(std::size_t a, std::size_t b, P check = nullptr)
+      constexpr std::size_t checked_add(std::size_t a, std::size_t b, P check = nullptr)
       {
          if (b > std::numeric_limits<std::size_t>::max() - a) [[unlikely]]
             size_fail(check, "pssz: encoded size overflow");
          return a + b;
       }
       template <typename P = std::nullptr_t>
-      inline std::size_t checked_multiply(std::size_t a, std::size_t b, P check = nullptr)
+      constexpr std::size_t checked_multiply(std::size_t a, std::size_t b, P check = nullptr)
       {
          if (a && b > std::numeric_limits<std::size_t>::max() / a) [[unlikely]]
             size_fail(check, "pssz: encoded size overflow");
          return a * b;
       }
-      inline bool wire_span_fits(std::size_t size) noexcept
+      constexpr bool wire_span_fits(std::size_t size) noexcept
       {
          return size <= std::numeric_limits<std::uint32_t>::max();
       }
       template <typename P = std::nullptr_t>
-      inline void enforce_wire_span(std::size_t size, P check = nullptr)
+      constexpr void enforce_wire_span(std::size_t size, P check = nullptr)
       {
          if (!wire_span_fits(size)) [[unlikely]]
             size_fail(check, "pssz: variable payload exceeds 32-bit address space");
       }
       template <std::size_t W, typename P = std::nullptr_t>
-      typename width_info<W>::offset_t checked_offset(std::size_t value, P check = nullptr)
+      constexpr typename width_info<W>::offset_t checked_offset(std::size_t value, P check = nullptr)
       {
          using O = typename width_info<W>::offset_t;
          if (value > std::numeric_limits<O>::max()) [[unlikely]]
@@ -1356,7 +1356,7 @@ namespace psio {
       {
          std::size_t total    = 0;
          bool        overflow = false;
-         void add(std::size_t n) noexcept
+         constexpr void add(std::size_t n) noexcept
          {
             overflow |= __builtin_add_overflow(total, n, &total);
          }
@@ -1366,7 +1366,7 @@ namespace psio {
       // variable payload; offsets only grow — fits the offset width. With
       // 4-byte offsets the 32-bit span check of the total covers the latter.
       template <std::size_t W, typename P>
-      inline void enforce_container(const size_sum& sum, std::size_t last_offset, P check)
+      constexpr void enforce_container(const size_sum& sum, std::size_t last_offset, P check)
       {
          if (sum.overflow) [[unlikely]]
             size_fail(check, "pssz: encoded size overflow");
@@ -1377,7 +1377,7 @@ namespace psio {
          enforce_wire_span(sum.total, check);
       }
       template <typename Sink>
-      void skip_bytes(Sink& sink, std::size_t count)
+      constexpr void skip_bytes(Sink& sink, std::size_t count)
       {
          // Existing sinks accept signed 32-bit skips. Split larger spans rather
          // than narrowing an otherwise representable u32 offset table.
@@ -1414,7 +1414,7 @@ namespace psio {
          else return true;
       }
       template <typename T, typename P = std::nullptr_t>
-      void enforce_fixed_caps(P check = nullptr)
+      constexpr void enforce_fixed_caps(P check = nullptr)
       {
          if constexpr (!fixed_caps_valid<T>())
             size_fail(check, "pssz: fixed payload exceeds a declared maxDynamicData budget");
@@ -1422,16 +1422,16 @@ namespace psio {
 
       template <std::size_t W, bool Auto = false, typename T, typename A = no_ann,
                 typename P = std::nullptr_t>
-      std::size_t size_of_v(const T& v, P check = nullptr);
+      constexpr std::size_t size_of_v(const T& v, P check = nullptr);
 
       template <std::size_t LegacyW, bool Auto, typename T, typename A, typename P, typename S>
-      std::size_t size_of_as(const S& value, P check);
+      constexpr std::size_t size_of_as(const S& value, P check);
       template <std::size_t LegacyW, bool Auto, typename T, typename Sink, typename A, typename S>
-      void encode_as(const S& v, Sink& s);
+      constexpr void encode_as(const S& v, Sink& s);
 
       // T: the wire type; v: a source of it (see "Sources").
       template <std::size_t W, bool Auto, typename T, typename A, typename P, typename S>
-      std::size_t size_of_v_impl(const S& v, P check)
+      constexpr std::size_t size_of_v_impl(const S& v, P check)
       {
          if constexpr (is_ref_wrapper_v<S>)
             return size_of_v_impl<W, Auto, T, A, P>(v.get(), check);
@@ -1624,7 +1624,7 @@ namespace psio {
 
       // The size of `value` encoded as T (T: the wire type).
       template <std::size_t LegacyW, bool Auto, typename T, typename A, typename P, typename S>
-      std::size_t size_of_as(const S& value, P check)
+      constexpr std::size_t size_of_as(const S& value, P check)
       {
          constexpr std::size_t W = [] {
             if constexpr (Auto) return width_for<T, A>();
@@ -1637,7 +1637,7 @@ namespace psio {
       }
       // S: the type of the value, which may be a source of its wire type.
       template <std::size_t LegacyW, bool Auto, typename S, typename A, typename P>
-      std::size_t size_of_v(const S& value, P check)
+      constexpr std::size_t size_of_v(const S& value, P check)
       {
          return size_of_as<LegacyW, Auto, ::psio::wire_type_t<S>, A, P>(value, check);
       }
@@ -1647,7 +1647,7 @@ namespace psio {
       using sink_t = std::vector<char>;
 
       template <std::size_t W, typename Sink>
-      void write_offset(Sink& s, std::size_t pos, std::size_t value)
+      constexpr void write_offset(Sink& s, std::size_t pos, std::size_t value)
       {
          using O = typename width_info<W>::offset_t;
          O ov   = checked_offset<W>(value);
@@ -1656,14 +1656,14 @@ namespace psio {
 
       template <std::size_t LegacyW, bool Auto = false, typename T, typename Sink,
                 typename A = no_ann>
-      void encode_value(const T& v, Sink& s);
+      constexpr void encode_value(const T& v, Sink& s);
 
       // A list (std::vector, psio::bounded) whose offset table is W wide.
       // EA: the carrier of one element.
       // v: a std::vector<E>, or any source of one (a std::span, a vector of
       // sources of E): size(), empty(), operator[] and iteration.
       template <std::size_t W, bool Auto, typename E, typename Sink, typename EA, typename L>
-      [[gnu::always_inline]] inline void encode_list(const L& v, Sink& s)
+      [[gnu::always_inline]] constexpr void encode_list(const L& v, Sink& s)
       {
          if constexpr (is_fixed_v<E>)
          {
@@ -1710,7 +1710,7 @@ namespace psio {
       //
       // T: the wire type; v: a source of it (see "Sources"). W is resolved.
       template <std::size_t W, bool Auto, typename T, typename Sink, typename A, typename S>
-      void encode_value_impl(const S& v, Sink& s)
+      constexpr void encode_value_impl(const S& v, Sink& s)
       {
          if constexpr (is_ref_wrapper_v<S>)
          {
@@ -2072,7 +2072,7 @@ namespace psio {
 
       // Writes `v` encoded as T (T: the wire type).
       template <std::size_t LegacyW, bool Auto, typename T, typename Sink, typename A, typename S>
-      void encode_as(const S& v, Sink& s)
+      constexpr void encode_as(const S& v, Sink& s)
       {
          constexpr std::size_t W = [] {
             if constexpr (Auto) return width_for<T, A>();
@@ -2082,7 +2082,7 @@ namespace psio {
       }
       // S: the type of the value, which may be a source of its wire type.
       template <std::size_t LegacyW, bool Auto, typename S, typename Sink, typename A>
-      void encode_value(const S& v, Sink& s)
+      constexpr void encode_value(const S& v, Sink& s)
       {
          encode_as<LegacyW, Auto, ::psio::wire_type_t<S>, Sink, A>(v, s);
       }
@@ -4853,7 +4853,7 @@ namespace psio {
       }
 
       template <typename T>
-      friend std::vector<char> tag_invoke(decltype(::psio::encode),
+      friend constexpr std::vector<char> tag_invoke(decltype(::psio::encode),
                                           pssz, const T& v)
       {
          constexpr std::size_t W = auto_pssz_width_v<T>;

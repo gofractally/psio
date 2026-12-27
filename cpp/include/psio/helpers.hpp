@@ -260,7 +260,7 @@ namespace psio {
 #define PSIO_FORMAT_HELPERS_AS(NAME, TAG)                                                 \
    template <typename T>                                                                  \
       requires ::psio::detail::helpers::encodes<TAG, T>                                   \
-   [[nodiscard]] auto to_##NAME(const T& v)                                               \
+   [[nodiscard]] constexpr auto to_##NAME(const T& v)                                     \
    {                                                                                      \
       return ::psio::detail::helpers::to_fresh(TAG{}, v);                                 \
    }                                                                                      \
