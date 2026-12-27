@@ -58,25 +58,26 @@ namespace psio::schema_types
    {
       std::unique_ptr<T> value;
 
-      Box() : value(new T()) {}
-      Box(T v) : value(new T(std::move(v))) {}
-      Box(const Box& o) : value(new T(*o.value)) {}
-      Box(Box&&) noexcept            = default;
-      Box& operator=(Box&&) noexcept = default;
-      Box& operator=(const Box& o)
+      constexpr Box() : value(new T()) {}
+      constexpr Box(T v) : value(new T(std::move(v))) {}
+      constexpr Box(const Box& o) : value(new T(*o.value)) {}
+      constexpr Box(Box&&) noexcept            = default;
+      constexpr Box& operator=(Box&&) noexcept = default;
+      constexpr Box& operator=(const Box& o)
       {
          *value = *o.value;
          return *this;
       }
+      constexpr ~Box() = default;
 
-      T&       operator*() noexcept { return *value; }
-      const T& operator*() const noexcept { return *value; }
-      T*       operator->() noexcept { return value.get(); }
-      const T* operator->() const noexcept { return value.get(); }
-      T*       get() noexcept { return value.get(); }
-      const T* get() const noexcept { return value.get(); }
+      constexpr T&       operator*() noexcept { return *value; }
+      constexpr const T& operator*() const noexcept { return *value; }
+      constexpr T*       operator->() noexcept { return value.get(); }
+      constexpr const T* operator->() const noexcept { return value.get(); }
+      constexpr T*       get() noexcept { return value.get(); }
+      constexpr const T* get() const noexcept { return value.get(); }
 
-      friend bool operator==(const Box& a, const Box& b) { return *a == *b; }
+      friend constexpr bool operator==(const Box& a, const Box& b) { return *a == *b; }
    };
 
    // Forward declarations for the cyclic graph.
@@ -348,17 +349,17 @@ namespace psio::schema_types
                              value;
       mutable const AnyType* resolved = nullptr;
 
-      AnyType()                          = default;
-      AnyType(const AnyType& other) : value(other.value) {}
-      AnyType(AnyType&& other) noexcept : value(std::move(other.value))
+      constexpr AnyType()                = default;
+      constexpr AnyType(const AnyType& other) : value(other.value) {}
+      constexpr AnyType(AnyType&& other) noexcept : value(std::move(other.value))
       { other.resolved = nullptr; }
-      AnyType& operator=(const AnyType& other)
+      constexpr AnyType& operator=(const AnyType& other)
       {
          if (this != &other) value = other.value;
          resolved = nullptr;
          return *this;
       }
-      AnyType& operator=(AnyType&& other) noexcept
+      constexpr AnyType& operator=(AnyType&& other) noexcept
       {
          if (this != &other) value = std::move(other.value);
          resolved = nullptr;
@@ -366,25 +367,25 @@ namespace psio::schema_types
          return *this;
       }
 
-      AnyType(Int v) : value(std::move(v)) {}
-      AnyType(Float v) : value(std::move(v)) {}
-      AnyType(Object v) : value(std::move(v)) {}
-      AnyType(Struct v) : value(std::move(v)) {}
-      AnyType(Option v) : value(std::move(v)) {}
-      AnyType(List v) : value(std::move(v)) {}
-      AnyType(BoundedList v) : value(std::move(v)) {}
-      AnyType(Array v) : value(std::move(v)) {}
-      AnyType(Variant v) : value(std::move(v)) {}
-      AnyType(Tuple v) : value(std::move(v)) {}
-      AnyType(Nested v) : value(std::move(v)) {}
-      AnyType(Custom v) : value(std::move(v)) {}
-      AnyType(Resource v) : value(std::move(v)) {}
-      AnyType(Type v) : value(std::move(v)) {}
-      AnyType(Enum v) : value(std::move(v)) {}
-      AnyType(std::string name) : value(Type{std::move(name)}) {}
-      AnyType(const char* name) : value(Type{std::string{name}}) {}
+      constexpr AnyType(Int v) : value(std::move(v)) {}
+      constexpr AnyType(Float v) : value(std::move(v)) {}
+      constexpr AnyType(Object v) : value(std::move(v)) {}
+      constexpr AnyType(Struct v) : value(std::move(v)) {}
+      constexpr AnyType(Option v) : value(std::move(v)) {}
+      constexpr AnyType(List v) : value(std::move(v)) {}
+      constexpr AnyType(BoundedList v) : value(std::move(v)) {}
+      constexpr AnyType(Array v) : value(std::move(v)) {}
+      constexpr AnyType(Variant v) : value(std::move(v)) {}
+      constexpr AnyType(Tuple v) : value(std::move(v)) {}
+      constexpr AnyType(Nested v) : value(std::move(v)) {}
+      constexpr AnyType(Custom v) : value(std::move(v)) {}
+      constexpr AnyType(Resource v) : value(std::move(v)) {}
+      constexpr AnyType(Type v) : value(std::move(v)) {}
+      constexpr AnyType(Enum v) : value(std::move(v)) {}
+      constexpr AnyType(std::string name) : value(Type{std::move(name)}) {}
+      constexpr AnyType(const char* name) : value(Type{std::string{name}}) {}
 
-      friend bool operator==(const AnyType& a, const AnyType& b)
+      friend constexpr bool operator==(const AnyType& a, const AnyType& b)
       {
          return a.value == b.value;
       }
@@ -392,7 +393,7 @@ namespace psio::schema_types
       // Resolve Type-by-name references against a schema's `types`
       // map with bounded alias traversal. Defined below once Schema is
       // complete. The supplied schema always determines the result.
-      const AnyType* resolve(const Schema& schema) const;
+      constexpr const AnyType* resolve(const Schema& schema) const;
    };
    PSIO_REFLECT(AnyType, value)
 
@@ -521,7 +522,7 @@ namespace psio::schema_types
       friend bool operator==(const Schema&, const Schema&) = default;
 
       // Lookup by name; returns nullptr for unknown.
-      const AnyType* get(std::string_view name) const noexcept
+      constexpr const AnyType* get(std::string_view name) const noexcept
       {
          for (const auto& m : types)
             if (m.name == name)
@@ -531,7 +532,7 @@ namespace psio::schema_types
 
       // Insert-or-overwrite by name (vector preserves declaration
       // order; later inserts of the same name update in place).
-      void insert(std::string name, AnyType type)
+      constexpr void insert(std::string name, AnyType type)
       {
          for (auto& m : types)
             if (m.name == name)
@@ -547,7 +548,7 @@ namespace psio::schema_types
    PSIO_REFLECT(Schema, package, interfaces, worlds, uses, types, ir_version)
 
    // AnyType::resolve definition lands here, after Schema is complete.
-   inline const AnyType* AnyType::resolve(const Schema& schema) const
+   constexpr const AnyType* AnyType::resolve(const Schema& schema) const
    {
       const AnyType* result = this;
       // A terminating alias chain cannot visit more aliases than there are
