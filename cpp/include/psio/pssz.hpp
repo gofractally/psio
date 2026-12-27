@@ -4958,10 +4958,19 @@ namespace psio {
    // In a constant expression an object cannot be read as bytes, so each
    // scalar is written from its value (stream.hpp, detail::constant_bytes):
    // integers and enums of up to 64 bits, bool, the character types,
-   // std::byte, float and double. A wider integer is a compile error there.
-   // So is a value that holds a schema_types::Box of a type of the
-   // program's own: only the Box of the schema IR is made in a constant
-   // expression (schema_ir.hpp, Box).
+   // std::byte, float and double. Records, strings, lists, arrays,
+   // optionals, variants and tuples of those are packed there as they are
+   // at run time.
+   //
+   // Not all that psio::to_pssz packs is a constant. Each of these is a
+   // compile error there, and never other bytes: psio::uint128 and long
+   // double; a std::chrono duration; psio::bounded, psio::utf8_string and
+   // psio::nested; std::map and std::set; a schema_types::Box of a type of
+   // the program's own (only the Box of the schema IR is made in a
+   // constant expression: schema_ir.hpp, Box). The compiler names the
+   // first function on the way that is not constexpr, which is not always
+   // the kind that cannot be packed: a constructor, a function of
+   // psio::vector_stream, or detail::not_writable_in_a_constant_expression.
    template <typename T>
       requires detail::helpers::encodes<pssz, T>
    [[nodiscard]] constexpr std::vector<char> to_pssz_constexpr(const T& v)

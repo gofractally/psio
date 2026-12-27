@@ -4,6 +4,11 @@
 // The frame's bytes are written out in full here, and the sections the
 // reader is given are built from that, not with the header's framed(): a
 // change to the magic or the layout in the header fails these tests.
+//
+// PSIO_WASM_SECTION itself is compiled by wasm_section_fail.cpp, in the
+// places it may stand and the places it may not, for the host. No test
+// here compiles it for a wasm target: the assembler text is read in this
+// file as an assembler reads it, not by one.
 
 #include <psio/wasm_section.hpp>
 
@@ -66,9 +71,10 @@ TEST_CASE("wasm section: a frame is the magic, the size, the bytes", "[wasm_sect
        0x03, 0x00, 0x00, 0x00,  // the size of what follows
        0x01, 0x00, 0x02};
    CHECK(bytes(made.begin(), made.end()) == expected);
-   CHECK(expected == frame({0x01, 0x00, 0x02}));
    STATIC_REQUIRE(made.size() == 20 + 3);
-   STATIC_REQUIRE(psio::wasm_section::frame_head_size == 20);
+   // Not a check of the header: the helper of this file, which the cases
+   // below build their sections with, is the bytes written out above.
+   REQUIRE(expected == frame({0x01, 0x00, 0x02}));
 
    static constexpr auto nothing = psio::wasm_section::framed(std::array<char, 0>{});
    CHECK(bytes(nothing.begin(), nothing.end()) == frame({}));
@@ -372,14 +378,8 @@ TEST_CASE("wasm section: the characters and the length of a name", "[wasm_sectio
    CHECK(taken == 92);
 
    // the length: 128 characters and no more
-   STATIC_REQUIRE(psio::wasm_section::max_name_size == 128);
    CHECK(name_ok(std::string(127, 'n')));
    CHECK(name_ok(std::string(128, 'n')));
    CHECK(!name_ok(std::string(129, 'n')));
    CHECK(!name_ok(std::string(1000, 'n')));
 }
-
-// On a target that is not wasm the declaration is nothing: this file is
-// compiled for the host, and the line below must cost it nothing.
-static constexpr std::array<char, 2> host_bytes{'h', 'i'};
-PSIO_WASM_SECTION("psio.test", host_bytes);

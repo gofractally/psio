@@ -38,7 +38,9 @@
 // declaration). On any other target it places nothing, and compiles only
 // where it would on a wasm target: at namespace scope.
 // The declaration leaves the assembler in the text section, where it is
-// when a file begins.
+// when a file begins, and not in a section that assembler text above it
+// had opened: assembler text of the program's own that follows a
+// PSIO_WASM_SECTION says again which section it is for.
 // framed() and unframed() are constexpr functions on every target, for a
 // program to call when it runs too. assembler_text() is consteval on
 // every target: the compiler alone calls it.
@@ -88,6 +90,13 @@ namespace psio::wasm_section
    // space, a quote or a backslash (it is written inside a quoted string of
    // assembler text), of at most max_name_size characters, and not a name
    // the toolchain owns.
+   //
+   // The names other tools read are not refused: "sourceMappingURL",
+   // "external_debug_info", "metadata.code.branch_hint", "__llvm_covfun",
+   // "component-type:...", or ".text" and ".data" as the name of a custom
+   // section. The linker does nothing with them, the section reaches the
+   // module, and a tool that reads it would read the frame. The name is
+   // the program's to choose: one of its own.
    [[nodiscard]] constexpr bool name_ok(std::string_view name) noexcept
    {
       if (name.empty() || name.size() > max_name_size)

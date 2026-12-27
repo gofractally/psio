@@ -63,17 +63,26 @@
 //     (constant_bytes_exceed_constant_capacity). Under clang only a build
 //     that has raised -fconstexpr-steps meets that error: with the limit
 //     as it is unless given, clang's own limits are met first (next).
-//   - The compiler's own limits on one constant expression. clang counts
-//     steps (-fconstexpr-steps=, 1048576 unless given) and refuses an
-//     array of more elements than that number. Making a packed schema
-//     takes about 185 steps a byte (389 thousand for the 2117 bytes of
-//     the first schema of this header's test), so the limit as it is
-//     unless given is enough for a schema of a few kilobytes, and a larger
-//     one needs it raised; so do bytes near constant_capacity, whatever
-//     makes them. It cannot be lowered: the buffer the bytes are held in
-//     has constant_capacity elements. clang also limits call depth
-//     (-fconstexpr-depth=, 512 unless given: types nested about a hundred
-//     deep).
+//   - The compiler's own limits on one constant expression.
+//     clang counts steps (-fconstexpr-steps=, 1048576 unless given) and
+//     refuses an array of more elements than that number. With clang 22
+//     making a packed schema takes about 185 steps a byte: some 390
+//     thousand for the 2117 bytes of the first schema of this header's
+//     test. (Counted with the limit lowered on a static_assert of
+//     interface_schema_bytes<Tag>().size(), the bytes without the buffer
+//     they are held in.) So the limit as it is unless given is enough for
+//     a schema of a few kilobytes, and a larger one needs it raised; so do
+//     bytes near constant_capacity, whatever makes them. It cannot be
+//     lowered: the buffer has constant_capacity elements. clang also
+//     limits call depth (-fconstexpr-depth=, 512 unless given), which a
+//     type nested very deep would meet; lists nested twenty deep do not.
+//     GCC counts operations (-fconstexpr-ops-limit=, 33554432 unless
+//     given) and the turns of one loop (-fconstexpr-loop-limit=, 262144
+//     unless given). With GCC 15 the same schema takes between 3.5 and 4
+//     million operations, so the limits as they are unless given are
+//     enough for a schema several times its size. A constant of more than
+//     262144 bytes needs both raised, whatever makes it; with both raised
+//     GCC meets the capacity error at one byte over constant_capacity.
 
 #include <psio/pssz.hpp>
 #include <psio/schema_builder.hpp>
