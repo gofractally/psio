@@ -505,6 +505,14 @@ TEST_CASE("schema builder: two types with one unqualified name are two nodes",
    CHECK(collisions[0].name == "Config");
    CHECK(collisions[0].types ==
          std::vector<std::string>{"sb_names::a::Config", "sb_names::b::Config"});
+   // Collision is a struct of the builder's class: named with its class
+   // key, and made from a name and a list of types.
+   const struct psio::SchemaBuilder::Collision written{
+       "Config", {"sb_names::a::Config", "sb_names::b::Config"}};
+   CHECK(collisions[0].name == written.name);
+   CHECK(collisions[0].types == written.types);
+   STATIC_REQUIRE(std::is_same_v<decltype(collisions),
+                                 const std::vector<psio::SchemaBuilder::Collision>>);
 
    // The schema describes the value (it did not: the second definition
    // replaced the first).

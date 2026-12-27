@@ -264,13 +264,6 @@ namespace psio::schema_types
          static constexpr auto limit = N;
       };
 
-      // SchemaBuilder::Collision: one type for both names of the builder.
-      struct collision
-      {
-         std::string              name;
-         std::vector<std::string> types;
-      };
-
       // A type the builder knows nothing of, for the two errors that name
       // one. The first is the condition of a static_assert: false for
       // every type, so the compiler prints it with the type. The second is
@@ -529,7 +522,11 @@ namespace psio::schema_types
       // of this schema have, each with the names the types got instead:
       // {"Config", {"a::Config", "b::Config"}}. Not an error: for a caller
       // that wants to know (or to refuse) it.
-      using Collision = sb_detail::collision;
+      struct Collision
+      {
+         std::string              name;
+         std::vector<std::string> types;
+      };
       constexpr std::vector<Collision> collisions() const
       {
          std::vector<Collision> out;
@@ -1774,8 +1771,20 @@ namespace psio::schema_types
 
       codec_status status() const { return rules_.status(); }
 
-      using Collision = sb_detail::collision;
-      std::vector<Collision> collisions() const { return rules_.collisions(); }
+      // A struct of this class, as it has always been: the one the class
+      // of the rules returns, member for member.
+      struct Collision
+      {
+         std::string              name;
+         std::vector<std::string> types;
+      };
+      std::vector<Collision> collisions() const
+      {
+         std::vector<Collision> out;
+         for (auto& found : rules_.collisions())
+            out.push_back(Collision{std::move(found.name), std::move(found.types)});
+         return out;
+      }
 
       Schema build() && { return std::move(rules_).build(); }
 
