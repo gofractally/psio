@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -58,32 +59,32 @@ namespace psio {
 
       // The `n` object-representation bytes of the elements at `src`, for a
       // constant expression: there a pointer cannot be read as bytes, so
-      // each element is written from its value, little-endian — the bytes
-      // memcpy copies on every platform PSIO's binary formats run on.
+      // each element is written from its value, in the byte order of the
+      // platform (`order`): low byte first or high byte first. Those are
+      // the bytes memcpy copies at run time, whichever the platform is.
       // Integers and enums of up to 64 bits, bool, the character types,
-      // std::byte and the IEEE floats; any other type is not a constant
-      // expression.
+      // std::byte, float and double; any other type, or a platform whose
+      // byte order is neither, is not a constant expression.
       template <typename U>
-      constexpr void constant_bytes(char* out, const U* src, std::size_t n)
+      constexpr void constant_bytes(char* out, const U* src, std::size_t n,
+                                    std::endian order = std::endian::native)
       {
          if constexpr (std::is_integral_v<U> || std::is_enum_v<U>)
          {
-            if (sizeof(U) > sizeof(std::uint64_t) || n % sizeof(U) != 0)
+            if (sizeof(U) > sizeof(std::uint64_t) || n % sizeof(U) != 0 ||
+                (order != std::endian::little && order != std::endian::big))
                not_writable_in_a_constant_expression();
             for (std::size_t i = 0; i < n / sizeof(U); ++i)
             {
                auto bits = static_cast<std::uint64_t>(src[i]);
                for (std::size_t b = 0; b < sizeof(U); ++b)
                {
-                  *out++ = static_cast<char>(static_cast<unsigned char>(bits & 0xff));
+                  const std::size_t at = order == std::endian::little ? b : sizeof(U) - 1 - b;
+                  out[i * sizeof(U) + at] =
+                     static_cast<char>(static_cast<unsigned char>(bits & 0xff));
                   bits >>= 8;
                }
             }
-         }
-         else if constexpr (std::is_same_v<U, std::byte>)
-         {
-            for (std::size_t i = 0; i < n; ++i)
-               out[i] = static_cast<char>(src[i]);
          }
          else if constexpr (std::is_same_v<U, float> || std::is_same_v<U, double>)
          {
@@ -95,7 +96,7 @@ namespace psio {
             for (std::size_t i = 0; i < n / sizeof(U); ++i)
             {
                const auto bits = __builtin_bit_cast(Bits, src[i]);
-               constant_bytes(out + i * sizeof(U), &bits, sizeof(U));
+               constant_bytes(out + i * sizeof(U), &bits, sizeof(U), order);
             }
          }
          else

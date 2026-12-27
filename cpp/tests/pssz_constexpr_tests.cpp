@@ -13,8 +13,10 @@
 #include <catch.hpp>
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <string>
@@ -121,4 +123,41 @@ TEST_CASE("pssz constexpr: lists of floats and of doubles", "[pssz][constexpr]")
    static constexpr auto&  made     = psio::constant_bytes<two_floats>;
    CHECK(std::vector<char>(made.begin(), made.end()) == expected);
    CHECK(psio::to_pssz(std::vector<float>{1.0f, -2.0f}) == expected);
+}
+
+// ─── The byte order ──────────────────────────────────────────────────
+//
+// The run-time writer copies a scalar's bytes as the platform holds them,
+// so the compile-time writer tells them in the platform's order. The cases
+// above hold that for the order of the platform the tests run on; the
+// other order is held here, on the function that tells the bytes.
+
+TEST_CASE("pssz constexpr: a scalar's bytes in the platform's order", "[pssz][constexpr]")
+{
+   static constexpr std::uint32_t         word  = 0x11223344u;
+   static constexpr std::array<float, 2>  pair  = {1.0f, -2.0f};
+   static constexpr std::array<double, 1> whole = {1.0};
+
+   static constexpr auto told = [] {
+      std::array<char, 28> out{};
+      psio::detail::constant_bytes(out.data(), &word, 4, std::endian::little);
+      psio::detail::constant_bytes(out.data() + 4, &word, 4, std::endian::big);
+      psio::detail::constant_bytes(out.data() + 8, pair.data(), 8, std::endian::big);
+      psio::detail::constant_bytes(out.data() + 16, whole.data(), 8, std::endian::big);
+      psio::detail::constant_bytes(out.data() + 24, &word, 4);  // the platform's
+      return out;
+   }();
+
+   const std::vector<char> expected = {
+       '\x44', '\x33', '\x22', '\x11',                                   // low byte first
+       '\x11', '\x22', '\x33', '\x44',                                   // high byte first
+       '\x3f', '\x80', '\x00', '\x00', '\xc0', '\x00', '\x00', '\x00',   // 1.0f, -2.0f
+       '\x3f', '\xf0', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00'};  // 1.0
+   CHECK(std::vector<char>(told.begin(), told.begin() + 24) == expected);
+
+   // with no order named: what memcpy copies here
+   std::array<char, 4> copied{};
+   std::memcpy(copied.data(), &word, 4);
+   CHECK(std::vector<char>(told.begin() + 24, told.end()) ==
+         std::vector<char>(copied.begin(), copied.end()));
 }

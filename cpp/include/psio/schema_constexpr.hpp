@@ -54,12 +54,21 @@
 //     construction is not a constant expression (the builder reads the
 //     member's initialiser from a default-constructed record); a naming
 //     error (SchemaBuilder::status()).
-//   - More than constant_capacity bytes.
+//   - More than constant_capacity bytes
+//     (constant_bytes_exceed_constant_capacity). Under clang only a build
+//     that has raised -fconstexpr-steps meets that error: with the limit
+//     as it is unless given, clang's own limits are met first (next).
 //   - The compiler's own limits on one constant expression. clang counts
-//     steps (-fconstexpr-steps=, 1048576 unless given: enough for a schema
-//     of a few kilobytes; a 66 KB schema of 209 types took between 8 and 16
-//     million) and call depth (-fconstexpr-depth=, 512 unless given: types
-//     nested about a hundred deep).
+//     steps (-fconstexpr-steps=, 1048576 unless given) and refuses an
+//     array of more elements than that number. Making a packed schema
+//     takes about 185 steps a byte (389 thousand for the 2117 bytes of
+//     the first schema of this header's test), so the limit as it is
+//     unless given is enough for a schema of a few kilobytes, and a larger
+//     one needs it raised; so do bytes near constant_capacity, whatever
+//     makes them. It cannot be lowered: the buffer the bytes are held in
+//     has constant_capacity elements. clang also limits call depth
+//     (-fconstexpr-depth=, 512 unless given: types nested about a hundred
+//     deep).
 
 #include <psio/pssz.hpp>
 #include <psio/schema_builder.hpp>
