@@ -975,6 +975,13 @@ psio_wasm_section_compile_fail(reloc_name WS_FAIL_RELOC_NAME
 # by the compiler (it was an undefined symbol at link time without -O).
 psio_wasm_section_compile_fail(text_at_run_time WS_FAIL_TEXT_AT_RUN_TIME
    "call to consteval function '[^']*assembler_text")
+# PSIO_WASM_SECTION inside a function or a class is a compile error on the
+# host too; the compiler names the part of the macro that says where the
+# declaration belongs.
+psio_wasm_section_compile_fail(in_a_function WS_FAIL_IN_A_FUNCTION
+   "PSIO_WASM_SECTION_AT_NAMESPACE_SCOPE_ONLY")
+psio_wasm_section_compile_fail(in_a_class WS_FAIL_IN_A_CLASS
+   "PSIO_WASM_SECTION_AT_NAMESPACE_SCOPE_ONLY")
 
 # emit_wit (emit_wit.hpp) — Schema IR → WIT text emitter.
 psio_add_test(psio_emit_wit_tests emit_wit_tests.cpp)

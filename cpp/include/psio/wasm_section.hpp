@@ -220,10 +220,20 @@ namespace psio::wasm_section
 // The custom section NAME (a string literal) of this program, holding
 // BYTES (a std::array<char, N> a constant expression made) as one frame.
 // At namespace scope, once in a program.
+//
+// Inside a function or a class it does not compile, on any target: the
+// declaration begins with one that is allowed at namespace scope only (a
+// linkage specification that holds nothing), and the compiler's error
+// names the macro below. In a function it would otherwise be an asm
+// statement on a wasm target, and its section lines would cut the
+// function's code: a module that links and does not validate.
+#define PSIO_WASM_SECTION_AT_NAMESPACE_SCOPE_ONLY extern "C++" {}
 #if defined(__wasm__)
 #define PSIO_WASM_SECTION(NAME, BYTES)                                                    \
+   PSIO_WASM_SECTION_AT_NAMESPACE_SCOPE_ONLY                                              \
    asm((::psio::wasm_section::assembler_text(NAME, ::psio::wasm_section::framed(BYTES))))
 #else
 #define PSIO_WASM_SECTION(NAME, BYTES)                                                    \
+   PSIO_WASM_SECTION_AT_NAMESPACE_SCOPE_ONLY                                              \
    static_assert(true, "a wasm custom section: nothing on this target")
 #endif
