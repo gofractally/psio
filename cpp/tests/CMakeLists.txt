@@ -899,6 +899,10 @@ psio_add_test(psio_before_reflect_json_tests before_reflect_json_tests.cpp)
 # A schema as a compile-time constant (schema_constexpr.hpp): the bytes the
 # run-time writer packs, made by it in a constant expression.
 psio_add_test(psio_schema_constexpr_tests schema_constexpr_tests.cpp)
+# psio::to_pssz_constexpr: a value packed in a constant expression is the
+# bytes psio::to_pssz writes for it at run time (every scalar, lists of
+# integers, bytes, floats and doubles).
+psio_add_test(psio_pssz_constexpr_tests pssz_constexpr_tests.cpp)
 # The names for a constant expression (psio::ConstexprSchemaBuilder,
 # psio::to_pssz_constexpr) given a type that is not reflected where they are
 # named: a compile error that names the type, never an "unknown" type.

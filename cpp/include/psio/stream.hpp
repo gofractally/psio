@@ -85,19 +85,18 @@ namespace psio {
             for (std::size_t i = 0; i < n; ++i)
                out[i] = static_cast<char>(src[i]);
          }
-         else if constexpr (std::is_same_v<U, float>)
+         else if constexpr (std::is_same_v<U, float> || std::is_same_v<U, double>)
          {
-            if (n != sizeof(U))
+            // each element as the integer that has its bits
+            using Bits = std::conditional_t<std::is_same_v<U, float>, std::uint32_t, std::uint64_t>;
+            static_assert(sizeof(Bits) == sizeof(U));
+            if (n % sizeof(U) != 0)
                not_writable_in_a_constant_expression();
-            const auto bits = __builtin_bit_cast(std::uint32_t, *src);
-            constant_bytes(out, &bits, n);
-         }
-         else if constexpr (std::is_same_v<U, double>)
-         {
-            if (n != sizeof(U))
-               not_writable_in_a_constant_expression();
-            const auto bits = __builtin_bit_cast(std::uint64_t, *src);
-            constant_bytes(out, &bits, n);
+            for (std::size_t i = 0; i < n / sizeof(U); ++i)
+            {
+               const auto bits = __builtin_bit_cast(Bits, src[i]);
+               constant_bytes(out + i * sizeof(U), &bits, sizeof(U));
+            }
          }
          else
             not_writable_in_a_constant_expression();
