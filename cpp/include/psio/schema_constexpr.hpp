@@ -42,6 +42,10 @@
 // from that, because the size of an array must be known before the bytes
 // are made, and making them twice costs twice the compile time.
 //
+// Compilers. The constant has been made with clang 21 and 22, Apple clang
+// 17 and GCC 15, and is the run-time writer's bytes with each. (Placing it
+// in a wasm section is clang's alone: wasm_section.hpp.)
+//
 // Limits. Each is a compile error that names its cause, never other bytes:
 //
 //   - What the writer cannot do in a constant expression: the `default`

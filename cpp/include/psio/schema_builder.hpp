@@ -1345,7 +1345,10 @@ namespace psio::schema_types
          if constexpr ((std::is_arithmetic_v<V> || std::is_enum_v<V>) && sizeof(V) <= 8 &&
                        requires { U{}; })
          {
-            const U    object{};
+            // (Not const: in a constant expression GCC 15 refuses a const
+            // object whose constructor writes its own members, as that of
+            // a std::string member does: "modifying a const object".)
+            U          object{};
             const V    value = object.*(R::template member_pointer<I>);
             const auto text  = schema_scalar_text(value);
             if (!text.empty())
