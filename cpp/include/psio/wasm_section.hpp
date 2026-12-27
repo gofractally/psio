@@ -35,6 +35,8 @@
 // Targets. PSIO_WASM_SECTION places a section on a wasm target only, and
 // there needs a compiler that takes a constant expression as the text of
 // an asm declaration (clang 21). On any other target it is nothing.
+// The declaration leaves the assembler in the text section, where it is
+// when a file begins.
 // framed(), assembler_text() and unframed() are constexpr functions on
 // every target.
 
@@ -151,7 +153,14 @@ namespace psio::wasm_section
    {
       constexpr std::string_view open  = ".section \".custom_section.";
       constexpr std::string_view begin = "\",\"\",@\n.ascii \"";
-      constexpr std::string_view close = "\"\n";
+      // The text ends by leaving the section it opened. Without that the
+      // assembler stays in it, and assembler text later in the file (a
+      // file-scope asm declaration with no section directive of its own)
+      // is written into it. It goes back to the text section, the one the
+      // assembler is in when a file begins: the wasm assembler has no
+      // .pushsection / .popsection / .previous, and its .text does
+      // nothing.
+      constexpr std::string_view close = "\"\n.section .text,\"\",@\n";
 
       const std::string_view section{name, NameSize - 1};
       if (!name_ok(section))

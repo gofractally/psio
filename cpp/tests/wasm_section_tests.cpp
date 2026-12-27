@@ -153,9 +153,12 @@ TEST_CASE("wasm section: the assembler text that places a section", "[wasm_secti
    static constexpr std::array<char, 4> contents{'h', '\0', '\x7f', '\xff'};
    static constexpr auto text = psio::wasm_section::assembler_text("n-1:x.y", contents);
 
+   // The last line leaves the section: assembler text that follows in the
+   // file must not be written into it.
    CHECK(std::string(text.begin(), text.end()) ==
          ".section \".custom_section.n-1:x.y\",\"\",@\n"
-         ".ascii \"\\150\\000\\177\\377\"\n");
+         ".ascii \"\\150\\000\\177\\377\"\n"
+         ".section .text,\"\",@\n");
 
    STATIC_REQUIRE(psio::wasm_section::name_ok("psio.schema"));
    STATIC_REQUIRE(psio::wasm_section::name_ok("component-type:x"));
