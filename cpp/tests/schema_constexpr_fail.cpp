@@ -9,6 +9,7 @@
 #include <psio/schema_constexpr.hpp>
 
 #include <psio/reflect.hpp>
+#include <psio/wit_resource.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -71,6 +72,16 @@ static_assert(psio::ConstexprSchemaBuilder{}.insert<Stranger>("stranger").build(
               2);
 #endif
 
+// a resource: its name in the schema is the one PSIO_REFLECT gives it
+#ifdef SCX_FAIL_RESOURCE_NOT_REFLECTED
+struct StrangerHandle : psio::wit_resource
+{
+   std::uint32_t id = 0;
+};
+static_assert(
+   psio::ConstexprSchemaBuilder{}.insert<StrangerHandle>("handle").build().types.size() == 2);
+#endif
+
 // ─── A record named in its own function, before its PSIO_REFLECT ─────
 //
 // The functions are never called. A compiler that instantiates a constexpr
@@ -89,6 +100,19 @@ struct EarlySchema
    }
 };
 PSIO_REFLECT(EarlySchema, a)
+#endif
+
+#ifdef SCX_FAIL_RESOURCE_BEFORE_REFLECT
+struct EarlyHandle : psio::wit_resource
+{
+   std::uint32_t id = 0;
+
+   static constexpr std::size_t types()
+   {
+      return psio::ConstexprSchemaBuilder{}.insert<EarlyHandle>("handle").build().types.size();
+   }
+};
+PSIO_REFLECT(EarlyHandle, id)
 #endif
 
 #ifdef SCX_FAIL_PACK_BEFORE_REFLECT

@@ -926,6 +926,9 @@ endfunction()
 set(PSIO_SCX_NOT_REFLECTED "psio::ConstexprSchemaBuilder: a type of the schema is not reflected")
 psio_schema_constexpr_compile_fail(not_reflected SCX_FAIL_NOT_REFLECTED
    "known_to_the_schema_builder<Stranger>': ${PSIO_SCX_NOT_REFLECTED}|U = Stranger.*static assertion failed: ${PSIO_SCX_NOT_REFLECTED}")
+set(PSIO_SCX_RESOURCE "psio::ConstexprSchemaBuilder: a resource of the schema is not reflected")
+psio_schema_constexpr_compile_fail(resource_not_reflected SCX_FAIL_RESOURCE_NOT_REFLECTED
+   "known_to_the_schema_builder<StrangerHandle>': ${PSIO_SCX_RESOURCE}|U = StrangerHandle.*static assertion failed: ${PSIO_SCX_RESOURCE}")
 psio_schema_constexpr_compile_fail(unknown_in_constant SCX_FAIL_UNKNOWN_IN_CONSTANT
    "unreflected_type_in_a_constant_schema<Unlisted>|unreflected_type_in_a_constant_schema\\(\\) \\[with T = Unlisted\\]")
 # An enum whose PSIO_REFLECT_ENUM is below the place a schema constant is
@@ -942,6 +945,8 @@ psio_schema_constexpr_compile_fail(enum_below_constant SCX_FAIL_ENUM_BELOW_CONST
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
    psio_schema_constexpr_compile_fail(schema_before_reflect SCX_FAIL_SCHEMA_BEFORE_REFLECT
       "known_to_the_schema_builder<EarlySchema>': ${PSIO_SCX_NOT_REFLECTED}")
+   psio_schema_constexpr_compile_fail(resource_before_reflect SCX_FAIL_RESOURCE_BEFORE_REFLECT
+      "known_to_the_schema_builder<EarlyHandle>': ${PSIO_SCX_RESOURCE}")
    psio_schema_constexpr_compile_fail(pack_before_reflect SCX_FAIL_PACK_BEFORE_REFLECT
       "sizeof\\(EarlyPack\\) == 0': psio::pssz: unsupported type")
    psio_schema_constexpr_compile_fail(enum_below_builder SCX_FAIL_ENUM_BELOW_BUILDER

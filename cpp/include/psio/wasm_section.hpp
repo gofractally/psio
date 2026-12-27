@@ -34,7 +34,9 @@
 //
 // Targets. PSIO_WASM_SECTION places a section on a wasm target only, and
 // there needs a compiler that takes a constant expression as the text of
-// an asm declaration (clang 21). On any other target it is nothing.
+// an asm declaration (clang 21; an older clang is told so at the
+// declaration). On any other target it places nothing, and compiles only
+// where it would on a wasm target: at namespace scope.
 // The declaration leaves the assembler in the text section, where it is
 // when a file begins.
 // framed() and unframed() are constexpr functions on every target, for a
@@ -46,6 +48,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
 #include <span>
 #include <string>
@@ -100,10 +103,13 @@ namespace psio::wasm_section
       // Reached in a constant expression by a section name the toolchain
       // owns (name_reserved), by any other name that name_ok refuses, or
       // by bytes whose number does not fit the frame's size: not
-      // constexpr, so the compiler names them.
-      void section_name_belongs_to_the_toolchain();
-      void section_name_is_not_usable();
-      void section_bytes_do_not_fit_a_frame();
+      // constexpr, so the compiler names them. (Defined, as every function
+      // that is named must be. Only the last can be reached when a program
+      // runs, by framed() of more bytes than a frame's size can say: it
+      // stops the program.)
+      [[noreturn]] inline void section_name_belongs_to_the_toolchain() { std::abort(); }
+      [[noreturn]] inline void section_name_is_not_usable() { std::abort(); }
+      [[noreturn]] inline void section_bytes_do_not_fit_a_frame() { std::abort(); }
    }  // namespace detail
 
    // `bytes` as the one frame of a section.
@@ -228,7 +234,17 @@ namespace psio::wasm_section
 // statement on a wasm target, and its section lines would cut the
 // function's code: a module that links and does not validate.
 #define PSIO_WASM_SECTION_AT_NAMESPACE_SCOPE_ONLY extern "C++" {}
-#if defined(__wasm__)
+#if defined(__wasm__) && defined(__clang__) && __clang_major__ < 21
+// An older clang takes a string literal only as the text of an asm
+// declaration. Its own error at the declaration does not say what is
+// missing ("expected string literal in 'asm'"); this one does. The rest
+// of the header is as usable with it as with any compiler.
+#define PSIO_WASM_SECTION(NAME, BYTES)                                                    \
+   PSIO_WASM_SECTION_AT_NAMESPACE_SCOPE_ONLY                                              \
+   static_assert(false, "PSIO_WASM_SECTION needs clang 21 or later: it gives the "       \
+                        "compiler a constant expression as the text of an asm "           \
+                        "declaration")
+#elif defined(__wasm__)
 #define PSIO_WASM_SECTION(NAME, BYTES)                                                    \
    PSIO_WASM_SECTION_AT_NAMESPACE_SCOPE_ONLY                                              \
    asm((::psio::wasm_section::assembler_text(NAME, ::psio::wasm_section::framed(BYTES))))

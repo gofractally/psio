@@ -55,7 +55,9 @@ namespace psio {
    {
       // Reached in a constant expression by a write of a type whose bytes
       // cannot be told there: not constexpr, so the compiler names it.
-      void not_writable_in_a_constant_expression();
+      // (Defined, as every function that is named must be. The code that
+      // names it is compiled for run time too, where nothing reaches it.)
+      [[noreturn]] inline void not_writable_in_a_constant_expression() { std::abort(); }
 
       // The `n` object-representation bytes of the elements at `src`, for a
       // constant expression: there a pointer cannot be read as bytes, so

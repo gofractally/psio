@@ -107,6 +107,7 @@
 #include <tuple>
 #include <variant>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <string>
@@ -268,9 +269,13 @@ namespace psio::schema_types
       // one. The first is the condition of a static_assert: false for
       // every type, so the compiler prints it with the type. The second is
       // reached in a constant expression: not constexpr, so the compiler
-      // names it, and the type.
+      // names it, and the type. (Defined, as every function that is named
+      // must be; it is named where only a constant expression goes.)
       template <typename T> inline constexpr bool known_to_the_schema_builder = false;
-      template <typename T> void unreflected_type_in_a_constant_schema();
+      template <typename T> [[noreturn]] void unreflected_type_in_a_constant_schema()
+      {
+         std::abort();
+      }
 
       // An enum the constant builder wrote as its integer: it had no
       // PSIO_REFLECT_ENUM where the builder was named. That is what a plain
@@ -1053,7 +1058,16 @@ namespace psio::schema_types
             // interface_info<U> if the user PSIO_INTERFACE'd it
             // (the resource type itself acts as its own tag).
             Resource r;
-            r.name = std::string{reflect<U>::name};
+            // Its name is the one PSIO_REFLECT gives it. A resource the
+            // constant builder is given above its PSIO_REFLECT has none
+            // yet: an error that says so (see KnownTypesOnly, above the
+            // class).
+            if constexpr (KnownTypesOnly && !Reflected<U>)
+               static_assert(sb_detail::known_to_the_schema_builder<U>,
+                             "psio::ConstexprSchemaBuilder: a resource of the schema is not "
+                             "reflected (PSIO_REFLECT) where the builder is named");
+            else
+               r.name = std::string{reflect<U>::name};
             if constexpr (requires { ::psio::detail::interface_info<U>::name; })
                r.methods = build_funcs<U>();
             return r;

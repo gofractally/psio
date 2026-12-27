@@ -80,6 +80,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdlib>
 #include <vector>
 
 namespace psio
@@ -102,7 +103,9 @@ namespace psio
    {
       // Reached in a constant expression by bytes that do not fit
       // constant_capacity: not constexpr, so the compiler names it.
-      void constant_bytes_exceed_constant_capacity();
+      // (Defined, as every function that is named must be; the function
+      // that names it runs in the compiler only.)
+      [[noreturn]] inline void constant_bytes_exceed_constant_capacity() { std::abort(); }
 
       struct held_bytes
       {
