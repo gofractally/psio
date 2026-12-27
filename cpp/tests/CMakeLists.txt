@@ -933,6 +933,26 @@ endif()
 # one frame a custom section holds, the reader that takes a section only
 # if it is exactly that frame, and the assembler text that places it.
 psio_add_test(psio_wasm_section_tests wasm_section_tests.cpp)
+# A section name that cannot be used is a compile error that names the
+# reason: not a name at all, or a name the toolchain owns.
+set(PSIO_WS_FAIL_COMMAND
+    ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+    -I${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME psio_wasm_section_control_compiles
+         COMMAND ${PSIO_WS_FAIL_COMMAND} ${CMAKE_CURRENT_SOURCE_DIR}/wasm_section_fail.cpp)
+function(psio_wasm_section_compile_fail NAME DEFINE MESSAGE)
+   add_test(NAME psio_wasm_section_${NAME}_compile_fail
+            COMMAND ${PSIO_WS_FAIL_COMMAND} -D${DEFINE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/wasm_section_fail.cpp)
+   set_tests_properties(psio_wasm_section_${NAME}_compile_fail PROPERTIES
+      PASS_REGULAR_EXPRESSION "${MESSAGE}")
+endfunction()
+psio_wasm_section_compile_fail(name_with_a_space WS_FAIL_NAME_WITH_A_SPACE
+   "section_name_is_not_usable")
+psio_wasm_section_compile_fail(name_of_the_toolchain WS_FAIL_NAME_OF_THE_TOOLCHAIN
+   "section_name_belongs_to_the_toolchain")
+psio_wasm_section_compile_fail(reloc_name WS_FAIL_RELOC_NAME
+   "section_name_belongs_to_the_toolchain")
 
 # emit_wit (emit_wit.hpp) — Schema IR → WIT text emitter.
 psio_add_test(psio_emit_wit_tests emit_wit_tests.cpp)

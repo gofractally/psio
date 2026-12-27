@@ -60,9 +60,26 @@ namespace psio::wasm_section
 
    inline constexpr std::size_t max_name_size = 128;
 
+   // A section name the toolchain owns: the compiler and the linker write
+   // sections of these names themselves, and the linker reads them. Bytes
+   // a program declared under one are joined to the toolchain's or read as
+   // its own: the link fails with a message about something else
+   // ("name", "linking", "target_features", "dylink", "dylink.0",
+   // "reloc.*"), the linker stops ("producers"), or the debug information
+   // is spoiled without a word (".debug_*").
+   [[nodiscard]] constexpr bool name_reserved(std::string_view name) noexcept
+   {
+      for (const std::string_view own :
+           {"name", "linking", "producers", "target_features", "dylink", "dylink.0"})
+         if (name == own)
+            return true;
+      return name.starts_with("reloc.") || name.starts_with(".debug_");
+   }
+
    // A section name PSIO_WASM_SECTION takes: printable ASCII without a
    // space, a quote or a backslash (it is written inside a quoted string of
-   // assembler text).
+   // assembler text), of at most max_name_size characters, and not a name
+   // the toolchain owns.
    [[nodiscard]] constexpr bool name_ok(std::string_view name) noexcept
    {
       if (name.empty() || name.size() > max_name_size)
@@ -70,14 +87,16 @@ namespace psio::wasm_section
       for (const char c : name)
          if (c < 0x21 || c > 0x7e || c == '"' || c == '\\')
             return false;
-      return true;
+      return !name_reserved(name);
    }
 
    namespace detail
    {
-      // Reached in a constant expression by a section name that name_ok
-      // refuses, or by bytes whose number does not fit the frame's size:
-      // not constexpr, so the compiler names them.
+      // Reached in a constant expression by a section name the toolchain
+      // owns (name_reserved), by any other name that name_ok refuses, or
+      // by bytes whose number does not fit the frame's size: not
+      // constexpr, so the compiler names them.
+      void section_name_belongs_to_the_toolchain();
       void section_name_is_not_usable();
       void section_bytes_do_not_fit_a_frame();
    }  // namespace detail
@@ -163,7 +182,9 @@ namespace psio::wasm_section
       constexpr std::string_view close = "\"\n.section .text,\"\",@\n";
 
       const std::string_view section{name, NameSize - 1};
-      if (!name_ok(section))
+      if (name_reserved(section))
+         detail::section_name_belongs_to_the_toolchain();
+      else if (!name_ok(section))
          detail::section_name_is_not_usable();
 
       // every byte as a backslash and three octal digits

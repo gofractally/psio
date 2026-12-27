@@ -169,6 +169,33 @@ TEST_CASE("wasm section: the assembler text that places a section", "[wasm_secti
    STATIC_REQUIRE(!psio::wasm_section::name_ok(std::string_view{"a\0b", 3}));
 }
 
+TEST_CASE("wasm section: the names the toolchain owns are refused", "[wasm_section]")
+{
+   using psio::wasm_section::name_ok;
+   using psio::wasm_section::name_reserved;
+
+   // sections the compiler and the linker write, and the linker reads
+   for (const std::string_view name :
+        {"name", "linking", "producers", "target_features", "dylink", "dylink.0", "reloc.CODE",
+         "reloc.DATA", "reloc..debug_info", "reloc.", ".debug_info", ".debug_line", ".debug_"})
+   {
+      INFO(name);
+      CHECK(name_reserved(name));
+      CHECK(!name_ok(name));
+   }
+   // names that only look like them
+   for (const std::string_view name :
+        {"names", "name.x", "my.name", "linking2", "producer", "target-features", "dylink.1",
+         "reloc", "relocation", "debug_info", "x.debug_info", "psio.schema"})
+   {
+      INFO(name);
+      CHECK(!name_reserved(name));
+      CHECK(name_ok(name));
+   }
+   STATIC_REQUIRE(!name_ok("producers"));
+   STATIC_REQUIRE(name_ok("psio.schema"));
+}
+
 // On a target that is not wasm the declaration is nothing: this file is
 // compiled for the host, and the line below must cost it nothing.
 static constexpr std::array<char, 2> host_bytes{'h', 'i'};
