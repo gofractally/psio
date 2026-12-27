@@ -196,6 +196,187 @@ TEST_CASE("wasm section: the names the toolchain owns are refused", "[wasm_secti
    STATIC_REQUIRE(name_ok("psio.schema"));
 }
 
+TEST_CASE("wasm section: every byte value goes through the escape", "[wasm_section]")
+{
+   static constexpr auto every = []
+   {
+      std::array<char, 256> out{};
+      for (std::size_t i = 0; i < out.size(); ++i)
+         out[i] = static_cast<char>(static_cast<unsigned char>(i));
+      return out;
+   }();
+   static constexpr auto  text = psio::wasm_section::assembler_text("psio.test", every);
+   const std::string_view all{text.data(), text.size()};
+
+   const std::string_view before = ".section \".custom_section.psio.test\",\"\",@\n.ascii \"";
+   const std::string_view after  = "\"\n.section .text,\"\",@\n";
+   REQUIRE(all.starts_with(before));
+   REQUIRE(all.ends_with(after));
+   const std::string_view quoted =
+       all.substr(before.size(), all.size() - before.size() - after.size());
+
+   // Read here as an assembler reads it, and not with the header: between
+   // the quotes each byte is a backslash and three octal digits, so no
+   // byte of the contents can end the string or the line.
+   REQUIRE(quoted.size() == 4 * every.size());
+   bytes read;
+   for (std::size_t at = 0; at < quoted.size(); at += 4)
+   {
+      REQUIRE(quoted[at] == '\\');
+      unsigned value = 0;
+      for (std::size_t digit = 1; digit < 4; ++digit)
+      {
+         const char c = quoted[at + digit];
+         REQUIRE((c >= '0' && c <= '7'));
+         value = value * 8 + static_cast<unsigned>(c - '0');
+      }
+      REQUIRE(value < 256);
+      read.push_back(static_cast<std::uint8_t>(value));
+   }
+   bytes expected;
+   for (int i = 0; i < 256; ++i)
+      expected.push_back(static_cast<std::uint8_t>(i));
+   CHECK(read == expected);
+}
+
+TEST_CASE("wasm section: bytes that begin with the magic are taken whole", "[wasm_section]")
+{
+   // A second frame is looked for after the bytes the first one counts,
+   // never inside them: the bytes of a frame may be anything, the magic
+   // and a whole frame included.
+   for (const bytes& contents :
+        {magic, magic + of("x"), magic + magic, magic + u32le(0), frame({}), frame(of("inner")),
+         frame(of("one")) + frame(of("two"))})
+   {
+      INFO(contents.size());
+      const bytes section = frame(contents);
+      const auto  result  = take(section);
+      REQUIRE(result);
+      CHECK(bytes(result->begin(), result->end()) == contents);
+   }
+
+   // a frame made by framed() as the bytes of another
+   static constexpr auto inner = psio::wasm_section::framed(std::array<char, 2>{'i', 'n'});
+   static constexpr auto outer = psio::wasm_section::framed(inner);
+   const auto            first = psio::wasm_section::unframed(std::span<const char>{outer});
+   REQUIRE(first);
+   CHECK(bytes(first->begin(), first->end()) == bytes(inner.begin(), inner.end()));
+   const auto second = psio::wasm_section::unframed(*first);
+   REQUIRE(second);
+   CHECK(bytes(second->begin(), second->end()) == of("in"));
+}
+
+TEST_CASE("wasm section: every byte of the size is written and read", "[wasm_section]")
+{
+   // framed() with a size whose second byte is not zero, and one whose
+   // third is not. (The fourth needs sixteen megabytes in an array: no
+   // test here holds it for framed().)
+   static constexpr std::array<char, 300> small = []
+   {
+      std::array<char, 300> out{};
+      for (std::size_t i = 0; i < out.size(); ++i)
+         out[i] = static_cast<char>(static_cast<unsigned char>(i * 7 + 1));
+      return out;
+   }();
+   static constexpr auto made_small = psio::wasm_section::framed(small);
+   const bytes           small_bytes(small.begin(), small.end());
+   CHECK(bytes(made_small.begin(), made_small.end()) ==
+         magic + bytes{0x2c, 0x01, 0x00, 0x00} + small_bytes);
+   CHECK(bytes(made_small.begin(), made_small.end()) == frame(small_bytes));
+
+   std::array<char, 70'000> large{};
+   for (std::size_t i = 0; i < large.size(); ++i)
+      large[i] = static_cast<char>(static_cast<unsigned char>(i * 13 + 5));
+   const auto  made_large = psio::wasm_section::framed(large);
+   const bytes large_bytes(large.begin(), large.end());
+   CHECK(bytes(made_large.begin(), made_large.end()) ==
+         magic + bytes{0x70, 0x11, 0x01, 0x00} + large_bytes);
+
+   // unframed() takes each of them whole
+   for (const bytes& contents : {small_bytes, large_bytes})
+   {
+      INFO(contents.size());
+      const bytes section = frame(contents);
+      const auto  result  = take(section);
+      REQUIRE(result);
+      CHECK(bytes(result->begin(), result->end()) == contents);
+   }
+
+   // The two high bytes of the size are part of it. A size of 8 with one
+   // of them set is not 8: the 8 bytes that follow are a section cut
+   // short, and a reader that left the high bytes out would take them.
+   const bytes eight = of("12345678");
+   REQUIRE(take(magic + u32le(8) + eight));  // the control
+   CHECK(refused_for(take(magic + u32le(0x00000108u) + eight), "cut short"));
+   CHECK(refused_for(take(magic + u32le(0x00010008u) + eight), "cut short"));
+   CHECK(refused_for(take(magic + u32le(0x01000008u) + eight), "cut short"));
+   CHECK(refused_for(take(magic + u32le(0x80000008u) + eight), "cut short"));
+   CHECK(refused_for(take(magic + u32le(0x00010008u) + eight), "65544 bytes follow"));
+   CHECK(refused_for(take(magic + u32le(0x01000008u) + eight), "16777224 bytes follow"));
+
+   // and a size whose fourth byte is set is read where it stands
+   bytes huge = magic + bytes{0x03, 0x00, 0x00, 0x01};
+   huge.resize(huge.size() + 0x01000003u, 0x5a);
+   const auto taken = take(huge);
+   REQUIRE(taken);
+   CHECK(taken->size() == 0x01000003u);
+   CHECK(taken->data() == huge.data() + 20);
+   huge.pop_back();
+   CHECK(refused_for(take(huge), "cut short"));
+   huge.push_back(0x5a);
+   huge.push_back(0x5a);
+   CHECK(refused_for(take(huge), "bytes after the frame"));
+}
+
+TEST_CASE("wasm section: the characters and the length of a name", "[wasm_section]")
+{
+   using psio::wasm_section::name_ok;
+
+   // characters that would end the line or the string of the assembler
+   // text, or that are not ASCII at all
+   STATIC_REQUIRE(!name_ok("a\nb"));
+   STATIC_REQUIRE(!name_ok("a\tb"));
+   STATIC_REQUIRE(!name_ok("a\rb"));
+   STATIC_REQUIRE(!name_ok("a\x7f"));
+   STATIC_REQUIRE(!name_ok("a\x80"));
+   STATIC_REQUIRE(!name_ok("a\xff"));
+   STATIC_REQUIRE(!name_ok("\nab"));
+   STATIC_REQUIRE(!name_ok("ab\n"));
+   // the first and the last that are taken
+   STATIC_REQUIRE(!name_ok("a\x20"));
+   STATIC_REQUIRE(name_ok("a\x21"));
+   STATIC_REQUIRE(name_ok("a\x7e"));
+
+   // Each byte value in turn as one character of a name: 94 are printable
+   // ASCII without the space, and two of those are the quote and the
+   // backslash.
+   int taken = 0;
+   for (int value = 0; value < 256; ++value)
+   {
+      const char        c = static_cast<char>(static_cast<unsigned char>(value));
+      const std::string in_the_middle{'a', c, 'b'};
+      const std::string first{c, 'a', 'b'};
+      const std::string last{'a', 'b', c};
+      INFO(value);
+      CHECK(name_ok(first) == name_ok(in_the_middle));
+      CHECK(name_ok(last) == name_ok(in_the_middle));
+      if (name_ok(in_the_middle))
+      {
+         ++taken;
+         CHECK(value >= 0x21);
+         CHECK(value <= 0x7e);
+      }
+   }
+   CHECK(taken == 92);
+
+   // the length: 128 characters and no more
+   STATIC_REQUIRE(psio::wasm_section::max_name_size == 128);
+   CHECK(name_ok(std::string(127, 'n')));
+   CHECK(name_ok(std::string(128, 'n')));
+   CHECK(!name_ok(std::string(129, 'n')));
+   CHECK(!name_ok(std::string(1000, 'n')));
+}
+
 // On a target that is not wasm the declaration is nothing: this file is
 // compiled for the host, and the line below must cost it nothing.
 static constexpr std::array<char, 2> host_bytes{'h', 'i'};
