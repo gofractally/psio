@@ -312,6 +312,7 @@ pub mod key;
 pub mod compress_name;
 pub mod interface;
 pub mod time;
+pub mod wasm_section;
 pub mod pssz;
 #[doc(hidden)]
 pub mod pssz_checked;
