@@ -888,6 +888,105 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
    target_compile_options(psio_schema_builder_identity_test PRIVATE -fno-exceptions -fno-rtti)
 endif()
 add_test(NAME psio_schema_builder_identity_test COMMAND psio_schema_builder_identity_test)
+# PSIO named inside a record, before the PSIO_REFLECT that follows it: a
+# function of the record that builds its schema or packs it gets what a
+# use after PSIO_REFLECT gets, and leaves the record a reflected type for
+# the rest of the file. One file each: two of them are held by compiling.
+psio_add_test(psio_before_reflect_schema_tests before_reflect_schema_tests.cpp)
+psio_add_test(psio_before_reflect_pack_tests before_reflect_pack_tests.cpp)
+psio_add_test(psio_before_reflect_json_tests before_reflect_json_tests.cpp)
+# A type that is not complete yet where the library is given it: a Box of
+# it assigned, compared and allocated, and a fast_buf_stream told to put
+# it, in functions written above the type's definition. Held by compiling.
+psio_add_test(psio_incomplete_type_tests incomplete_type_tests.cpp)
+
+# A schema as a compile-time constant (schema_constexpr.hpp): the bytes the
+# run-time writer packs, made by it in a constant expression.
+psio_add_test(psio_schema_constexpr_tests schema_constexpr_tests.cpp)
+# psio::to_pssz_constexpr: a value packed in a constant expression is the
+# bytes psio::to_pssz writes for it at run time (every scalar, lists of
+# integers, bytes, floats and doubles).
+psio_add_test(psio_pssz_constexpr_tests pssz_constexpr_tests.cpp)
+# The names for a constant expression (psio::ConstexprSchemaBuilder,
+# psio::to_pssz_constexpr) given a type that is not reflected where they are
+# named: a compile error that names the type, never an "unknown" type.
+set(PSIO_SCX_FAIL_COMMAND
+    ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -DPSIO_EXCEPTIONS_ENABLED=1
+    -I${CMAKE_CURRENT_SOURCE_DIR}/../include -I${PSIO_BOOST_INCLUDES})
+add_test(NAME psio_schema_constexpr_control_compiles
+         COMMAND ${PSIO_SCX_FAIL_COMMAND} ${CMAKE_CURRENT_SOURCE_DIR}/schema_constexpr_fail.cpp)
+function(psio_schema_constexpr_compile_fail NAME DEFINE MESSAGE)
+   add_test(NAME psio_schema_constexpr_${NAME}_compile_fail
+            COMMAND ${PSIO_SCX_FAIL_COMMAND} -D${DEFINE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/schema_constexpr_fail.cpp)
+   set_tests_properties(psio_schema_constexpr_${NAME}_compile_fail PROPERTIES
+      PASS_REGULAR_EXPRESSION "${MESSAGE}")
+endfunction()
+# (the first spelling of each is clang's, the second GCC's)
+set(PSIO_SCX_NOT_REFLECTED "psio::ConstexprSchemaBuilder: a type of the schema is not reflected")
+psio_schema_constexpr_compile_fail(not_reflected SCX_FAIL_NOT_REFLECTED
+   "known_to_the_schema_builder<Stranger>': ${PSIO_SCX_NOT_REFLECTED}|U = Stranger.*static assertion failed: ${PSIO_SCX_NOT_REFLECTED}")
+set(PSIO_SCX_RESOURCE "psio::ConstexprSchemaBuilder: a resource of the schema is not reflected")
+psio_schema_constexpr_compile_fail(resource_not_reflected SCX_FAIL_RESOURCE_NOT_REFLECTED
+   "known_to_the_schema_builder<StrangerHandle>': ${PSIO_SCX_RESOURCE}|U = StrangerHandle.*static assertion failed: ${PSIO_SCX_RESOURCE}")
+psio_schema_constexpr_compile_fail(unknown_in_constant SCX_FAIL_UNKNOWN_IN_CONSTANT
+   "unreflected_type_in_a_constant_schema<Unlisted>|unreflected_type_in_a_constant_schema\\(\\) \\[with T = Unlisted\\]")
+# An enum whose PSIO_REFLECT_ENUM is below the place a schema constant is
+# named: the constant would hold the enum as its integer, without its
+# names. An error that names the enum, raised at the end of the file.
+set(PSIO_SCX_ENUM_BELOW "psio::ConstexprSchemaBuilder: an enum of the schema has its PSIO_REFLECT_ENUM below")
+psio_schema_constexpr_compile_fail(enum_below_constant SCX_FAIL_ENUM_BELOW_CONSTANT
+   "${PSIO_SCX_ENUM_BELOW}.*enum_written_as_its_integer<Late>|E = Late\\].*static assertion failed: ${PSIO_SCX_ENUM_BELOW}")
+# A record named in its own function, before its PSIO_REFLECT, and the
+# builder named in a function between an enum and its PSIO_REFLECT_ENUM:
+# errors under a compiler that instantiates a constexpr function template
+# where it is first named. GCC instantiates it later and has no fault to
+# refuse.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+   psio_schema_constexpr_compile_fail(schema_before_reflect SCX_FAIL_SCHEMA_BEFORE_REFLECT
+      "known_to_the_schema_builder<EarlySchema>': ${PSIO_SCX_NOT_REFLECTED}")
+   psio_schema_constexpr_compile_fail(resource_before_reflect SCX_FAIL_RESOURCE_BEFORE_REFLECT
+      "known_to_the_schema_builder<EarlyHandle>': ${PSIO_SCX_RESOURCE}")
+   psio_schema_constexpr_compile_fail(pack_before_reflect SCX_FAIL_PACK_BEFORE_REFLECT
+      "sizeof\\(EarlyPack\\) == 0': psio::pssz: unsupported type")
+   psio_schema_constexpr_compile_fail(enum_below_builder SCX_FAIL_ENUM_BELOW_BUILDER
+      "${PSIO_SCX_ENUM_BELOW}.*enum_written_as_its_integer<LateColor>")
+endif()
+# Bytes a wasm module carries outside its memory (wasm_section.hpp): the
+# one frame a custom section holds, the reader that takes a section only
+# if it is exactly that frame, and the assembler text that places it.
+psio_add_test(psio_wasm_section_tests wasm_section_tests.cpp)
+# A section name that cannot be used is a compile error that names the
+# reason: not a name at all, or a name the toolchain owns.
+set(PSIO_WS_FAIL_COMMAND
+    ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only
+    -I${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME psio_wasm_section_control_compiles
+         COMMAND ${PSIO_WS_FAIL_COMMAND} ${CMAKE_CURRENT_SOURCE_DIR}/wasm_section_fail.cpp)
+function(psio_wasm_section_compile_fail NAME DEFINE MESSAGE)
+   add_test(NAME psio_wasm_section_${NAME}_compile_fail
+            COMMAND ${PSIO_WS_FAIL_COMMAND} -D${DEFINE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/wasm_section_fail.cpp)
+   set_tests_properties(psio_wasm_section_${NAME}_compile_fail PROPERTIES
+      PASS_REGULAR_EXPRESSION "${MESSAGE}")
+endfunction()
+psio_wasm_section_compile_fail(name_with_a_space WS_FAIL_NAME_WITH_A_SPACE
+   "section_name_is_not_usable")
+psio_wasm_section_compile_fail(name_of_the_toolchain WS_FAIL_NAME_OF_THE_TOOLCHAIN
+   "section_name_belongs_to_the_toolchain")
+psio_wasm_section_compile_fail(reloc_name WS_FAIL_RELOC_NAME
+   "section_name_belongs_to_the_toolchain")
+# assembler_text is consteval: called when the program runs, it is refused
+# by the compiler (it was an undefined symbol at link time without -O).
+psio_wasm_section_compile_fail(text_at_run_time WS_FAIL_TEXT_AT_RUN_TIME
+   "call to consteval function '[^']*assembler_text")
+# PSIO_WASM_SECTION inside a function or a class is a compile error on the
+# host too; the compiler names the part of the macro that says where the
+# declaration belongs.
+psio_wasm_section_compile_fail(in_a_function WS_FAIL_IN_A_FUNCTION
+   "PSIO_WASM_SECTION_AT_NAMESPACE_SCOPE_ONLY")
+psio_wasm_section_compile_fail(in_a_class WS_FAIL_IN_A_CLASS
+   "PSIO_WASM_SECTION_AT_NAMESPACE_SCOPE_ONLY")
 
 # emit_wit (emit_wit.hpp) — Schema IR → WIT text emitter.
 psio_add_test(psio_emit_wit_tests emit_wit_tests.cpp)
