@@ -333,6 +333,8 @@ macro_rules! ssz_struct {
         $crate::__paste::paste! {
             pub trait [<$Ty SszAccessors>]<'a> {
                 $(
+                    // One accessor per field: a caller need not use them all.
+                    #[allow(dead_code)]
                     fn $field(&self) -> $crate::ssz_view::SszView<'a, $FTy>;
                 )+
             }
