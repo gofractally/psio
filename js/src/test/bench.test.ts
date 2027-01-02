@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  PsszSchema, bool, list, optional, record, u32, u64, utf8, type Infer, type ListView, type PsszType, type RecordView,
+  PsszSchema, bool, list, optional, record, u32, u64, utf8, type Infer, type ListView, type PsszCursor, type PsszType, type RecordView,
 } from '../index.js';
 
 const Account = record('Account', {
@@ -52,6 +52,11 @@ test('benchmark: encode / decode / view, typed and schema-driven (reported)', ()
     // Both paths give the same bytes and values.
     assert.deepEqual(rec.encode(single), oneBytes);
     assert.deepEqual(recs.decode(manyBytes), many);
+    const reader = recs.validatedReader();
+    const readOne = (rows: PsszCursor) => { sink += rows.at(500).get('balance').bigint(); };
+    const readAll = (rows: PsszCursor) => {
+      for (let i = 0; i < rows.length; ++i) sink += rows.at(i).get('balance').bigint();
+    };
     const results: [string, number][] = [
       ['record encode', measure(() => rec.encode(single), 2000)],
       ['record decode', measure(() => rec.decode(oneBytes), 2000)],
@@ -73,6 +78,8 @@ test('benchmark: encode / decode / view, typed and schema-driven (reported)', ()
         if (!recs.validate(manyBytes).ok) throw Error('invalid fixture');
         sink += ((recs.view(manyBytes) as ListView).at(500) as RecordView).get('balance') as bigint;
       }, 10)],
+      ['list[1000] reused reader, read one', measure(() => reader.read(manyBytes, readOne), 10)],
+      ['list[1000] reused reader, all balances', measure(() => reader.read(manyBytes, readAll), 10)],
       ['list[1000] validatedView, read one', measure(() => {
         sink += ((recs.validatedView(manyBytes) as ListView).at(500) as RecordView).get('balance') as bigint;
       }, 10)],

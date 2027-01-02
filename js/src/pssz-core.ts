@@ -900,6 +900,11 @@ export class ViewIndex {
     return signed ? view.getBigInt64(at, true) : view.getBigUint64(at, true);
   }
 
+  reset(): void {
+    this.used = 0;
+    this.words = undefined;
+  }
+
   append(value: number): void {
     this.slots[this.used++] = value;
   }
@@ -1648,6 +1653,11 @@ export class Codec {
   }
 
   layout(node: Node): Layout {
+    // Keep allocation of the computation closure on the cache-miss path.
+    return node.layoutMemo?.value ?? this.computeLayout(node);
+  }
+
+  private computeLayout(node: Node): Layout {
     return this.memoized(node, 'layoutMemo', () => {
       const child = (n: Node) => {
         const value = this.layout(n);
@@ -1698,6 +1708,10 @@ export class Codec {
 
   /** Whether a value of the type can encode to zero bytes (spec 5.5). */
   canBeEmpty(node: Node): boolean {
+    return node.emptyMemo?.value ?? this.computeEmpty(node);
+  }
+
+  private computeEmpty(node: Node): boolean {
     return this.memoized(node, 'emptyMemo', () => {
       switch (node.kind) {
         case 'list':
@@ -2359,10 +2373,14 @@ export class Codec {
   // one position to another, under a position cap).
   fieldLayouts(node: Node, w: number): FieldLayout[] {
     const memo = (node.fields ??= []);
-    return (memo[w] ??= node.members.map((member) => {
+    return (memo[w] ??= this.computeFields(node, w));
+  }
+
+  private computeFields(node: Node, w: number): FieldLayout[] {
+    return node.members.map((member) => {
       const info = this.layout(member.node);
       return { fixedSize: info.fixed ? info.size : w, variable: !info.fixed, optional: info.optional };
-    }));
+    });
   }
 
   // ── Encode ────────────────────────────────────────────────────────────────

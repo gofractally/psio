@@ -20,7 +20,7 @@ import {
 import type { JsonFormat } from './pssz-json.js';
 import {
   PsszSchema, type PsszDecodeOptions, type PsszInterface, type PsszKeyValidation, type PsszNestedBytes, type PsszType,
-  type PsszValidation, type PsszValidatedViewOptions, type PsszWidth,
+  type PsszValidation, type PsszValidatedViewOptions, type PsszReader, type PsszWidth,
 } from './pssz.js';
 import type { ListView, RecordView, TupleView, VariantView } from './pssz-view.js';
 import { timeSchemaId, timeUnitPeriod, type TimeUnit } from './time.js';
@@ -944,6 +944,10 @@ export class TypeDef<T, V = T> {
     } catch (e) {
       return { ok: false, error: e as PsszError };
     }
+  }
+  /** A reusable, synchronous reader for streams of independently validated frames. */
+  validatedReader(options?: { rejectUnknown?: boolean }): PsszReader {
+    return this.type().validatedReader(options);
   }
   /** Validate once and read in place. Keep the input immutable (see `PsszType.validatedView`). */
   validatedView(bytes: Uint8Array, options?: PsszValidatedViewOptions): V {

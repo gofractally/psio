@@ -36,6 +36,8 @@ export {
   type PsszNestedBytes,
   type PsszDecodeOptions,
   type PsszValidatedViewOptions,
+  type PsszReader,
+  type PsszCursor,
   type PsszReadLimits,
   DEFAULT_ZERO_SIZE_ELEMENTS,
   READ_LIMIT_MESSAGE,

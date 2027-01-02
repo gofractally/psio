@@ -44,6 +44,8 @@ import { jsonToValue, valueToJson, type JsonFormat } from './pssz-json.js';
 import { reservedTimeId } from './time.js';
 import { decodeKey, encodeKey, encodeKeyPrefix, keyPrefixUpperBound as upperBound } from './pssz-key.js';
 import { viewAt } from './pssz-view.js';
+import { createReader, type PsszReader } from './pssz-reader.js';
+export type { PsszReader, PsszCursor } from './pssz-reader.js';
 
 export {
   PsszError, PsszNaN, PsszNegativeZero, PsszJsonText, IR_VERSION,
@@ -331,6 +333,12 @@ export class PsszType<T = unknown, V = unknown> {
       });
       return viewAt(this.codec, this.ref, input, 0, input.length, 0, null, this.count) as V;
     });
+  }
+
+  /** A reusable, synchronous reader for streams of independently validated frames. */
+  validatedReader(options?: { rejectUnknown?: boolean }): PsszReader {
+    return createReader(this.codec, this.node, !options?.rejectUnknown, !this.root?.bound && !this.root?.order,
+      (input, ctx) => this.read(input, ctx), asBytes);
   }
 
   /**

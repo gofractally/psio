@@ -82,6 +82,7 @@ Transfer.view(bytes).get('amount');                   // 18446744073709551615n, 
 | `type.decode(bytes, { rejectUnknown, borrowBytes })` | Validates and decodes in one pass. Unknown appended optional fields are dropped unless `rejectUnknown`. Byte fields are owned by default. With `borrowBytes: true`, raw strings, hex and opaque nested bytes can reference the input. Keep the input immutable through the last use of the result. Custom checks receive independent values. Packed bit fields stay owned. |
 | `type.validate(bytes)` | `{ ok: true, hasUnknown }` or `{ ok: false, error }`. Checks the whole encoding without retaining a result. Constraints and custom checks can still require decoded values. Never throws. |
 | `type.view(bytes)` | Read only the paths you use ([views](#views)). |
+| `type.validatedReader({ rejectUnknown })` | Create a reusable reader for streaming input. Each `reader.read(bytes, visit, limits?)` validates before invoking the synchronous visitor. |
 | `type.validatedView(bytes, { rejectUnknown, limits })` | Validate the entire frame, retain its offsets and return a view with the same type as `view`. Throws `PsszError` on failure. |
 | `type.jsonToPssz(text, format)` / `type.psszToJson(bytes, format)` | Text to bytes and back; `format` is `'ijson'` (default) or `'json'`. |
 | `type.jsonToValue(text, format)` / `type.valueToJson(value, format)` | Text to value and back. |
@@ -926,6 +927,55 @@ length bounds, text validity of unread fields, the order of a map / set, the
 invariants of custom types (a handler's `check`) — are those of `validate` /
 `decode` (and of `toValue()` for the value it decodes). For bytes from an untrusted source whose canonical form matters
 (anything that is hashed or signed), use `validatedView` or `decode`.
+
+### Reusing the index for a stream
+
+For a synchronous consumer, create one reader per independent stream and
+reuse it for many frames. Both typed definitions and types from a reflected
+schema expose this API. It applies full validation to each frame, including
+unknown-field policy, custom invariants and read limits. A failed validation
+never calls the visitor.
+
+```typescript
+import type { PsszCursor } from 'psio';
+
+const reader = Order.validatedReader({ rejectUnknown: true });
+
+function totalQuantity(order: PsszCursor) {
+  const lines = order.get('lines');
+  let total = 0;
+  for (let i = 0; i < lines.length; ++i) {
+    total += lines.at(i).get('qty').uint32(0);  // qty is a u32
+  }
+  return total;
+}
+
+const total = reader.read(orderBytes, totalQuantity);
+```
+
+The reader reuses its flat index and creates cursors on first access to each
+path. `get(name)` selects a record member. `at(i)` selects an element of a
+list, array or tuple. `optional()` returns the payload cursor or null, including
+for pruned fields. `tag` gives the selected variant name. `inner()` follows a
+variant or a typed nested encoding. A cursor can inspect `byteLength`, read
+`byte(i)`, `uint16(i)` or `uint32(i)` at a byte offset in the current encoding,
+and compare the span with `equals(bytes)`. Word reads are little-endian and
+cannot cross field boundaries. `bigint()` reads a signed or unsigned 64-bit
+integer according to the schema. `bytes()` creates a subarray sharing the
+input.
+
+Keep the input immutable. Use cursors only inside the current visitor.
+They expire on return and can be rebound on a later call. Avoid returning
+or storing a cursor. A reader rejects recursive reads and asynchronous
+visitors. Use separate readers for nested work. Copy the bytes needed for
+asynchronous processing or use `validatedView` over an independently owned
+buffer. The reader drops its input reference even on an exception.
+
+Index capacity and accessed paths stay allocated for reuse. Drop the reader
+to release that storage after an unusually large workload. First visits to
+new paths, growing the index, materializing values for constraints, creating
+byte views, and converting integers or text can still allocate. For a low
+allocation loop, reuse the same visitor and inspect spans directly.
 
 **No in-place mutation.** A PSSZ encoding is canonical: offset widths follow
 from the type, trailing absent optionals are pruned, and a value has exactly

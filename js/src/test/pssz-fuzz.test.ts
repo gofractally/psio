@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   ListView, PsszError, PsszNaN, PsszNegativeZero, PsszSchema, PsszView, RecordView, TupleView, VariantView,
-  type JsonFormat, type PsszType, type PsszWidth,
+  type JsonFormat, type PsszType, type PsszReader, type PsszWidth,
 } from '../index.js';
 import { TypedFixture, type TypeSource } from './support/typed-from-ir.js';
 
@@ -88,6 +88,9 @@ function show(v: unknown): string {
   });
 }
 
+// Exercise the same workspace across consecutive accepted and rejected frames.
+const readers = new WeakMap<PsszType, PsszReader>();
+
 // The contract of a view over arbitrary bytes.
 function checkView(type: PsszType, bytes: Uint8Array, valid: boolean, what: string): void {
   let walked: unknown;
@@ -95,6 +98,15 @@ function checkView(type: PsszType, bytes: Uint8Array, valid: boolean, what: stri
   const padded = new Uint8Array(bytes.length + 16).fill(0xa5);
   padded.set(bytes, 8);
   const frame = padded.subarray(8, 8 + bytes.length);
+  let reader = readers.get(type);
+  if (!reader) readers.set(type, reader = type.validatedReader());
+  let visited = false;
+  const readError = typed(() => reader!.read(frame, root => {
+    visited = true;
+    assert.equal(root.byteLength, frame.length);
+  }), `${what}: validatedReader`);
+  assert.equal(visited, valid, `${what}: reader callback`);
+  assert.equal(!readError, valid, `${what}: validatedReader disagrees with validate`);
   let indexed: unknown;
   const rejected = typed(() => {
     indexed = type.validatedView(frame);
