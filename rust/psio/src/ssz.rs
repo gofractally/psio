@@ -1104,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_bitvector_rejects_bits_past_N() {
+    fn validate_bitvector_rejects_bits_past_n() {
         // N=12 → bytes 1.byte[1] uses bits 8..11. bits 12..15 must be zero.
         // 0x09 0x08 = bit 0, 3, 11 set — valid.
         assert!(validate_ssz::<Bitvector<12>>(&hex("0908")).is_ok());
