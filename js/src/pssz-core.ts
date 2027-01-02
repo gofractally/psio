@@ -874,10 +874,45 @@ export function checkAttributes(values: IrAttribute[], site: Site, caps: boolean
 export interface DecodeContext {
   allowUnknown: boolean;
   hasUnknown: boolean;
+  /** Byte fields may share the input for the lifetime of this read. */
+  borrowBytes?: boolean;
+  /** Omit values that no enclosing constraint or callback needs. */
+  discard?: boolean;
+  /** One view per input buffer for 64-bit integers. */
+  words?: DataView;
   /** A "json" node decodes to its stored text (a `PsszJsonText`), for the text walk. */
   jsonText?: boolean;
   /** What the read may still do; absent: the defaults, for this read alone. */
   limits?: PsszReadLimits;
+}
+
+// Keep one traversal for validation and decoding. Constraints on a complete
+// value need that subtree. A user callback must never gain a writable view
+// into the input, even when its caller opted into borrowing.
+function withValue<T>(ctx: DecodeContext, owned: boolean, read: () => T): T {
+  const { discard, borrowBytes } = ctx;
+  ctx.discard = false;
+  if (owned) ctx.borrowBytes = false;
+  try {
+    return read();
+  } finally {
+    ctx.discard = discard;
+    ctx.borrowBytes = borrowBytes;
+  }
+}
+
+function checked64(value: unknown, signed: boolean): bigint {
+  if (typeof value === 'number' && Number.isSafeInteger(value)) value = BigInt(value);
+  if (typeof value !== 'bigint') return valueError('pssz IR: integer value required');
+  if (signed) {
+    if (BigInt.asIntN(64, value) !== value) valueError('pssz IR: signed integer overflow');
+  } else if (BigInt.asUintN(64, value) !== value) valueError('pssz IR: unsigned integer overflow');
+  return value;
+}
+
+function byteField(ctx: DecodeContext, bytes: Uint8Array, start: number, end: number): Uint8Array | undefined {
+  if (ctx.discard) return;
+  return ctx.borrowBytes ? bytes.subarray(start, end) : bytes.slice(start, end);
 }
 
 function bytesError(message: string): never {
@@ -2362,6 +2397,11 @@ export class Codec {
     this.checkDepth(n, valueError);
     switch (node.kind) {
       case 'int': {
+        if (node.bits === 64) {
+          const out = new Uint8Array(8);
+          new DataView(out.buffer).setBigUint64(0, checked64(value, node.signed), true);
+          return out;
+        }
         let v: bigint;
         if (typeof value === 'bigint') v = value;
         else if (typeof value === 'number' && Number.isSafeInteger(value)) v = BigInt(value);
@@ -2569,6 +2609,16 @@ export class Codec {
     const info = this.layout(node.child);
     if (!node.exact && info.fixed && !info.size && value.length)
       valueError('pssz IR: ambiguous zero-size list');
+    // A dense integer array needs one buffer, without per-item encodings.
+    const element = node.textChild;
+    if (element.kind === 'int' && element.bits === 64 && value.length) {
+      this.checkDepth(n + 1, valueError);
+      const out = new Uint8Array(value.length * 8);
+      const view = new DataView(out.buffer);
+      for (let i = 0; i < out.length / 8; ++i)
+        view.setBigUint64(i * 8, checked64(value[i], element.signed), true);
+      return out;
+    }
     const parts: Uint8Array[] = [];
     const layouts: Layout[] = [];
     for (let i = 0; i < value.length; ++i) {
@@ -2675,9 +2725,13 @@ export class Codec {
     for (let i = 0; i < fields.length; ++i) {
       const member = node.members[i];
       // A field the writer did not store is an absent optional.
-      const value = present[i]
-        ? this.decodeAt(member.text, bytes, begins[i], ends[i], n + 1, ctx, beneath, boundCount(member.bound))
-        : null;
+      let value: unknown = null;
+      if (present[i]) {
+        const count = boundCount(member.bound);
+        value = ctx.discard && (member.bound || member.order)
+          ? withValue(ctx, false, () => this.decodeAt(member.text, bytes, begins[i], ends[i], n + 1, ctx, beneath, count))
+          : this.decodeAt(member.text, bytes, begins[i], ends[i], n + 1, ctx, beneath, count);
+      }
       // Pruning is mandatory: the last slot a writer emits is never an
       // absent optional. A frame with unknown appended slots is not judged.
       if (
@@ -2694,7 +2748,7 @@ export class Codec {
       )
         bytesError('pssz IR: member length bound violated');
       if (member.order) this.checkOrder(member, value, bytesError);
-      values.push(value);
+      if (!ctx.discard) values.push(value);
     }
     return values;
   }
@@ -2733,9 +2787,20 @@ export class Codec {
         if (!(count <= limits.zeroSizeElements)) throw new PsszError('limit', READ_LIMIT_MESSAGE);
         limits.zeroSizeElements -= count;
       }
+      // The span and element count are checked. Every 64-bit pattern
+      // is valid. A wrapped type still takes the full handler path.
+      if (node.textChild.kind === 'int' && node.textChild.bits === 64 && count) {
+        this.checkDepth(n + 1, bytesError);
+        if (ctx.discard) return out;
+        const view = new DataView(bytes.buffer, bytes.byteOffset + start, size);
+        for (let i = 0; i < count; ++i)
+          out.push(node.textChild.signed ? view.getBigInt64(i * 8, true) : view.getBigUint64(i * 8, true));
+        return out;
+      }
       for (let i = 0; i < count; ++i) {
         const at = start + i * info.size;
-        out.push(this.decodeAt(node.textChild, bytes, at, at + info.size, n + 1, ctx, cap));
+        const value = this.decodeAt(node.textChild, bytes, at, at + info.size, n + 1, ctx, cap);
+        if (!ctx.discard) out.push(value);
       }
     } else {
       if (count > Math.floor(size / w) || (!count && size)) bytesError('pssz IR: list table span mismatch');
@@ -2746,7 +2811,8 @@ export class Codec {
         const stop = i + 1 < count ? this.readOffset(bytes, start + (i + 1) * w, w) : size;
         if ((!i && begin !== table) || begin < previous || begin > stop || stop > size)
           bytesError('pssz IR: invalid list offsets');
-        out.push(this.decodeAt(node.textChild, bytes, start + begin, start + stop, n + 1, ctx, cap));
+        const value = this.decodeAt(node.textChild, bytes, start + begin, start + stop, n + 1, ctx, cap);
+        if (!ctx.discard) out.push(value);
         previous = begin;
       }
     }
@@ -2769,6 +2835,12 @@ export class Codec {
             bytesError('pssz IR: one-bit integer overflow');
           if (node.signed && bytes[end - 1] & 0x80) raw -= 2 ** (node.size * 8);
           return node.time ? BigInt(raw) : raw;
+        }
+        if (ctx.discard) return;
+        if (node.size === 8) {
+          if (ctx.words?.buffer !== bytes.buffer) ctx.words = new DataView(bytes.buffer);
+          const at = bytes.byteOffset + start;
+          return node.signed ? ctx.words.getBigInt64(at, true) : ctx.words.getBigUint64(at, true);
         }
         let raw = 0n;
         for (let i = node.size - 1; i >= 0; --i) raw = (raw << 8n) | BigInt(bytes[start + i]);
@@ -2793,14 +2865,14 @@ export class Codec {
       case 'string':
         this.boundBytes(node.child, size, bytesError);
         // "string" is raw bytes; "utf8" is validated.
-        if (node.raw) return bytes.slice(start, end);
+        if (node.raw) return byteField(ctx, bytes, start, end);
         if (node.json) return jsonTextValue(bytes.subarray(start, end), ctx.jsonText === true, bytesError);
         if (!utf8Valid(bytes, start, end)) bytesError('pssz IR: string is not valid UTF-8');
-        return utf8Decode(bytes, start, end);
+        return ctx.discard ? undefined : utf8Decode(bytes, start, end);
       case 'hex':
         this.boundBytes(node.child, size, bytesError);
         if (size) this.checkDepth(n + 1, bytesError);
-        return bytes.slice(start, end);
+        return byteField(ctx, bytes, start, end);
       case 'bitvector':
       case 'bitlist': {
         let count = node.size;
@@ -2815,6 +2887,7 @@ export class Codec {
           if (count % 8 && bytes[end - 1] & ~((1 << (count % 8)) - 1))
             bytesError('pssz IR: packed bits above logical count');
         }
+        if (ctx.discard) return;
         const data = bytes.slice(start, start + packedByteCount(count));
         if (node.kind === 'bitlist' && count % 8) data[data.length - 1] &= (1 << (count % 8)) - 1;
         const value: BitsValue = { bytes: data, bitCount: count };
@@ -2835,6 +2908,7 @@ export class Codec {
       case 'record': {
         if (this.overCap(node, size)) bytesError('pssz IR: encoded size exceeds maxDynamicData cap');
         const values = this.decodeMembers(node, bytes, start, end, node.stable, n, ctx, cap);
+        if (ctx.discard) return;
         // A positional argument list is the array of its arguments.
         if (node.tuple === 'positional') return values;
         const out: Record<string, unknown> = {};
@@ -2845,7 +2919,7 @@ export class Codec {
         return this.decodeMembers(node, bytes, start, end, false, n, ctx, cap);
       case 'list':
       case 'array':
-        if (node.assoc) return this.decodeAssoc(node, bytes, start, end, n, ctx, cap, count);
+        if (node.assoc) return withValue(ctx, false, () => this.decodeAssoc(node, bytes, start, end, n, ctx, cap, count));
         return this.decodeSequence(node, bytes, start, end, n, ctx, cap, count);
       case 'variant': {
         if (size === 0) bytesError('pssz IR: variant selector missing');
@@ -2861,14 +2935,16 @@ export class Codec {
       case 'nested':
         if (this.isOpaque(node)) {
           if (size) this.checkDepth(n + 1, bytesError);
-          return bytes.slice(start, end);
+          return byteField(ctx, bytes, start, end);
         }
         // The bytes are read as the inner type, in the automatic profile,
         // under the same unknown-field rule; its root is one level below.
         return this.auto.decodeAt(node.textChild, bytes, start, end, n + 1, ctx);
       case 'custom': {
         // The values inside were checked as they were read; then this one.
-        const value = this.decodeAt(node.inner!, bytes, start, end, n, ctx, cap, count);
+        const value = node.handler?.check && (ctx.borrowBytes || ctx.discard)
+          ? withValue(ctx, true, () => this.decodeAt(node.inner!, bytes, start, end, n, ctx, cap, count))
+          : this.decodeAt(node.inner!, bytes, start, end, n, ctx, cap, count);
         this.checkCustom(node, value, (message, invariant) => {
           throw new PsszError('bytes', message, undefined, invariant);
         });

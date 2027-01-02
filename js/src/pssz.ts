@@ -100,6 +100,12 @@ export interface PsszTypeOptions extends PsszSchemaOptions {
 }
 export interface PsszDecodeOptions {
   /**
+   * Borrow raw byte strings, hex and opaque nested bytes from the input.
+   * Keep the input immutable while using the result. Subtrees passed to a
+   * custom check and packed bit values remain owned. Default: copy.
+   */
+  borrowBytes?: boolean;
+  /**
    * Reject a record that carries appended optional fields this schema does
    * not know (default: accept and drop them, as `validate` reports).
    */
@@ -288,7 +294,10 @@ export class PsszType<T = unknown, V = unknown> {
   decode(bytes: Uint8Array, options?: PsszDecodeOptions): T {
     return validating(() => {
       const input = asBytes(bytes);
-      const ctx: DecodeContext = { allowUnknown: !options?.rejectUnknown, hasUnknown: false, limits: options?.limits };
+      const ctx: DecodeContext = {
+        allowUnknown: !options?.rejectUnknown, hasUnknown: false,
+        limits: options?.limits, borrowBytes: options?.borrowBytes,
+      };
       return this.read(input, ctx) as T;
     });
   }
@@ -324,7 +333,10 @@ export class PsszType<T = unknown, V = unknown> {
   validate(bytes: Uint8Array): PsszValidation {
     try {
       const input = asBytes(bytes);
-      const ctx: DecodeContext = { allowUnknown: true, hasUnknown: false };
+      const ctx: DecodeContext = {
+        allowUnknown: true, hasUnknown: false, borrowBytes: true,
+        discard: !this.root?.bound && !this.root?.order,
+      };
       validating(() => this.read(input, ctx));
       return { ok: true, hasUnknown: ctx.hasUnknown };
     } catch (e) {
