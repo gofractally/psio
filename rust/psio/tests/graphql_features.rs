@@ -49,7 +49,9 @@ struct Item {
     tags: Vec<String>,
     #[graphql(flatten)]
     stats: Stats,
+    // Never read: the tests show that no query reaches it.
     #[graphql(skip)]
+    #[allow(dead_code)]
     secret: String,
     note: Option<String>,
 }
