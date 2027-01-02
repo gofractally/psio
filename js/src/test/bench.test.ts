@@ -57,12 +57,28 @@ test('benchmark: encode / decode / view, typed and schema-driven (reported)', ()
       ['record decode', measure(() => rec.decode(oneBytes), 2000)],
       ['record validate', measure(() => rec.validate(oneBytes), 2000)],
       ['record view, 1 field', measure(() => { sink += (rec.view(oneBytes) as RecordView).get('balance') as bigint; }, 2000)],
+      ['record validatedView, 1 field', measure(() => {
+        sink += (rec.validatedView(oneBytes) as RecordView).get('balance') as bigint;
+      }, 2000)],
       ['record to I-JSON', measure(() => rec.psszToJson(oneBytes), 1000)],
       ['list[1000] encode', measure(() => recs.encode(many), 5)],
       ['list[1000] decode', measure(() => recs.decode(manyBytes), 5)],
       ['list[1000] view, 1 field of 1 element', measure(() => {
         sink += ((recs.view(manyBytes) as ListView).at(500) as RecordView).get('balance') as bigint;
       }, 2000)],
+      ['list[1000] decode + read one', measure(() => {
+        sink += (recs.decode(manyBytes, { borrowBytes: true }) as Account[])[500].balance;
+      }, 10)],
+      ['list[1000] validate + view, read one', measure(() => {
+        if (!recs.validate(manyBytes).ok) throw Error('invalid fixture');
+        sink += ((recs.view(manyBytes) as ListView).at(500) as RecordView).get('balance') as bigint;
+      }, 10)],
+      ['list[1000] validatedView, read one', measure(() => {
+        sink += ((recs.validatedView(manyBytes) as ListView).at(500) as RecordView).get('balance') as bigint;
+      }, 10)],
+      ['list[1000] validatedView, all balances', measure(() => {
+        for (const row of recs.validatedView(manyBytes) as ListView<unknown, RecordView>) sink += row.get('balance') as bigint;
+      }, 10)],
       ['list[1000] view, 1 field of every element', measure(() => {
         for (const row of recs.view(manyBytes) as ListView<unknown, RecordView>) sink += row.get('balance') as bigint;
       }, 20)],

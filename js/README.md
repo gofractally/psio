@@ -81,7 +81,8 @@ Transfer.view(bytes).get('amount');                   // 18446744073709551615n, 
 | `type.encodeChecked(value)` | The **validated write**: the canonical bytes, or a `PsszError` for a value `validate` would refuse the bytes of. `encodeKeyChecked`, `valueToJsonChecked`, `method.resultToPsszChecked` likewise. Use it where the bytes leave the program. |
 | `type.decode(bytes, { rejectUnknown, borrowBytes })` | Validates and decodes in one pass. Unknown appended optional fields are dropped unless `rejectUnknown`. Byte fields are owned by default. With `borrowBytes: true`, raw strings, hex and opaque nested bytes can reference the input. Keep the input immutable through the last use of the result. Custom checks receive independent values. Packed bit fields stay owned. |
 | `type.validate(bytes)` | `{ ok: true, hasUnknown }` or `{ ok: false, error }`. Checks the whole encoding without retaining a result. Constraints and custom checks can still require decoded values. Never throws. |
-| `type.view(bytes)` | The value read in place ([views](#views)). |
+| `type.view(bytes)` | Read only the paths you use ([views](#views)). |
+| `type.validatedView(bytes, { rejectUnknown, limits })` | Validate the entire frame, retain its offsets and return a view with the same type as `view`. Throws `PsszError` on failure. |
 | `type.jsonToPssz(text, format)` / `type.psszToJson(bytes, format)` | Text to bytes and back; `format` is `'ijson'` (default) or `'json'`. |
 | `type.jsonToValue(text, format)` / `type.valueToJson(value, format)` | Text to value and back. |
 | `type.encodeKey(value)` / `type.decodeKey(bytes)` / `type.validateKey(bytes)` | The `key` format ([keys](#keys)). |
@@ -858,6 +859,32 @@ automatic width profile.
 
 ## Views
 
+Use `type.validatedView(bytes)` when you need a complete check and in-place
+access. It runs the same validation as a checked decode, including custom
+invariants, order constraints, the read budget and unknown-field handling.
+Set `rejectUnknown: true` to reject unknown appended fields at any depth.
+Method `resultView` uses this path too.
+
+```typescript
+const order = Order.validatedView(orderBytes, { rejectUnknown: true });
+const lines = order.get('lines');
+const sku = lines.length ? lines.at(lines.length - 1).get('sku') : undefined;
+```
+
+The root and its subviews share a flat index built during validation. It
+holds record spans, list boundaries and selectors. Fixed-width scalar lists
+use just a count and stride. Reading fields and elements reuses that index.
+It costs space for the index and for view wrappers as you access them. Byte
+fields borrow the input. Keep that buffer immutable and attached for as long
+as any view or byte field is in use. Copy any data you need to retain
+independently.
+
+Values needed by constraints or custom handlers can still be materialized.
+Calling `toValue()` requests a separate checked decode of that subtree. For a
+consumer that uses most fields once, consider `decode` with `borrowBytes: true`.
+For a trusted frame with just a field or two of interest, a lazy view avoids
+building an index for the entire frame.
+
 `type.view(bytes)` reads a value in place. A record view finds one field
 from the record's header and slots, a list view one element from its offset
 table; nothing else is decoded or allocated.
@@ -890,7 +917,7 @@ inner value over the inner bytes (the bytes themselves when deferred /
 opaque); a transparent or custom type is its member's / wire type's view. From a fetched schema the views are
 the same objects, untyped (`schema.type('Order').view(bytes) as RecordView`).
 
-**What a view checks.** Every frame on the path to what is read (header,
+**What a lazy view checks.** Every frame on the path to what is read (header,
 slot, offset, selector, span, cap) and the value read, with the errors
 `decode` gives: corrupt bytes are a `PsszError` when they are reached, never
 a wrong value from outside the frame. A view does not look at what it is not
@@ -898,7 +925,7 @@ asked for, so the whole-value rules — trailing optionals pruned, member
 length bounds, text validity of unread fields, the order of a map / set, the
 invariants of custom types (a handler's `check`) — are those of `validate` /
 `decode` (and of `toValue()` for the value it decodes). For bytes from an untrusted source whose canonical form matters
-(anything that is hashed or signed), call `validate` first.
+(anything that is hashed or signed), use `validatedView` or `decode`.
 
 **No in-place mutation.** A PSSZ encoding is canonical: offset widths follow
 from the type, trailing absent optionals are pruned, and a value has exactly

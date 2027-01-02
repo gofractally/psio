@@ -10,7 +10,9 @@
 // of its inner value over the inner bytes; a transparent or custom type is
 // its member's / wire type's view.
 //
-// A view checks what it reads and nothing more: every frame on the path to
+// A validatedView checks the full frame first and carries the index computed
+// by that walk. Accessing a field consults the saved offsets. A plain
+// view checks what it reads and nothing more: every frame on the path to
 // an accessed value (header, slot, offset, selector, span) and the value
 // itself, with the same errors as `decode`. It does not see the fields it is
 // not asked for, so rules that need the whole value (trailing optionals
@@ -26,7 +28,7 @@
 //
 // This file is internal. The public API is `pssz.ts`.
 
-import { Codec, Node, PsszError, boundCount, wrapSome, type DecodeContext } from './pssz-core.js';
+import { Codec, Node, PsszError, boundCount, wrapSome, type DecodeContext, type ViewIndex } from './pssz-core.js';
 import type { PsszDecodeOptions } from './pssz.js';
 
 function bytesError(message: string): never {
@@ -55,6 +57,10 @@ export abstract class PsszView<T = unknown> {
     protected readonly cap: bigint | null = null,
     /** @internal The `lengthBound` count of the record member this value is. */
     protected readonly memberCount: bigint | null = null,
+    /** @internal Only a validated view has an index. All its subviews share it. */
+    protected readonly indexData?: ViewIndex,
+    /** @internal Position of this frame in the index. */
+    protected readonly position = 0,
   ) {}
 
   /** The encoding of this value: a subarray of the input, not a copy. */
@@ -86,13 +92,12 @@ function guarded<R>(run: () => R): R {
   }
 }
 
-type Spans = ReturnType<Codec['recordSpans']>;
-
 abstract class MembersView<T> extends PsszView<T> {
-  private spans?: Spans;
+  private spans?: number[];
 
   /** @internal The record frame, parsed once. */
-  protected frame(): Spans {
+  protected frame(): number[] {
+    if (this.indexData) return this.indexData.slots;
     if (this.spans) return this.spans;
     return guarded(() => {
       const { codec, node } = this;
@@ -100,21 +105,24 @@ abstract class MembersView<T> extends PsszView<T> {
       if (record && codec.overCap(node, this.end - this.start))
         bytesError('pssz IR: encoded size exceeds maxDynamicData cap');
       const w = codec.widthOf(node, this.cap);
-      return (this.spans = codec.recordSpans(
-        this.input, this.start, this.end, w, record && node.stable, codec.fieldLayouts(node, w),
-      ));
+      const spans: number[] = [];
+      codec.recordSpans(this.input, this.start, this.end, w, record && node.stable, codec.fieldLayouts(node, w), spans);
+      return (this.spans = spans);
     });
   }
 
   /** @internal Member `i`: null when the writer did not store it. */
   protected member(i: number): unknown {
-    const spans = this.frame();
-    if (!spans.present[i]) return null;
+    const spans = this.indexData?.slots ?? this.frame();
+    const pos = this.position + 1 + 3 * i;
+    if (spans[pos] < 0) return null;
     const member = this.node.members[i];
+    if (this.indexData && (member.node.kind === 'hex' || (member.node.kind === 'string' && member.node.raw)))
+      return this.input.subarray(spans[pos], spans[pos + 1]);
     // A record's members lie beneath its cap, or beneath none.
     return viewAt(
-      this.codec, member.text, this.input, spans.begins[i], spans.ends[i], this.depth + 1,
-      this.codec.capBeneath(this.node, this.cap), boundCount(member.bound),
+      this.codec, member.text, this.input, spans[pos], spans[pos + 1], this.depth + 1,
+      this.codec.capBeneath(this.node, this.cap), boundCount(member.bound), this.indexData, spans[pos + 2],
     );
   }
 }
@@ -138,7 +146,7 @@ export class RecordView<T = unknown, F = Record<string, unknown>> extends Member
 
   /** The writer appended optional fields this type does not know. */
   get hasUnknown(): boolean {
-    return this.frame().unknown;
+    return this.frame()[this.position] !== 0;
   }
 }
 
@@ -164,6 +172,7 @@ export class ListView<T = unknown, E = unknown> extends PsszView<T> {
   private w = 0;
 
   private measure(): number {
+    if (this.indexData) return this.indexData.slots[this.position];
     if (this.count >= 0) return this.count;
     return guarded(() => {
       const { codec, node } = this;
@@ -202,9 +211,30 @@ export class ListView<T = unknown, E = unknown> extends PsszView<T> {
 
   /** One element. Only its offset-table entries and the element are read. */
   at(index: number): E {
-    const count = this.measure();
+    const count = this.indexData ? this.indexData.slots[this.position] : this.measure();
     if (!Number.isInteger(index) || index < 0 || index >= count)
       return valueError('pssz view: list index out of range');
+    if (this.indexData) {
+      const { slots } = this.indexData;
+      const size = slots[this.position + 1];
+      const base = this.position + 2;
+      const element = this.node.textChild;
+      if (size >= 0) {
+        const at = this.start + index * size;
+        if (element.kind === 'int' && element.bits === 64)
+          return this.indexData.read64(this.input, at, element.signed) as E;
+        const child = this.node.indexedChild ? slots[base + (size ? index : 0)] : 0;
+        return viewAt(this.codec, element, this.input, at, at + size, this.depth + 1, this.cap, null,
+          this.indexData, child) as E;
+      }
+      const pos = base + 2 * index;
+      return viewAt(this.codec, element, this.input, slots[pos], slots[pos + 2], this.depth + 1, this.cap, null,
+        this.indexData, slots[pos + 1]) as E;
+    }
+    return this.lazyAt(index, count);
+  }
+
+  private lazyAt(index: number, count: number): E {
     return guarded(() => {
       const { codec, input, start, w } = this;
       const element = this.node.textChild;
@@ -232,6 +262,7 @@ export class ListView<T = unknown, E = unknown> extends PsszView<T> {
  */
 export class VariantView<T = unknown, K extends string = string, V = unknown> extends PsszView<T> {
   private selector(): number {
+    if (this.indexData) return this.indexData.slots[this.position];
     if (this.end === this.start) bytesError('pssz IR: variant selector missing');
     const selector = this.input[this.start];
     if (selector >= this.node.members.length) bytesError('pssz IR: variant selector out of range');
@@ -259,58 +290,79 @@ export class VariantView<T = unknown, K extends string = string, V = unknown> ex
  */
 export function viewAt(
   codec: Codec, ref: Node, bytes: Uint8Array, start: number, end: number, n: number,
-  cap: bigint | null = null, count: bigint | null = null,
+  cap: bigint | null = null, count: bigint | null = null, index?: ViewIndex, pos = 0,
 ): unknown {
-  return guarded(() => {
-    codec.checkDepth(n, bytesError);
-    // A custom type, a box: the view of the wire type.
-    const node = codec.wireOf(ref).node;
-    switch (node.kind) {
-      case 'record':
-        return new RecordView(codec, node, bytes, start, end, n, ref, cap, count);
-      case 'tuple':
-        return new TupleView(codec, node, bytes, start, end, n, ref, cap, count);
-      case 'list':
-      case 'array':
-        return new ListView(codec, node, bytes, start, end, n, ref, cap, count);
-      case 'variant':
-        return new VariantView(codec, node, bytes, start, end, n, ref, cap, count);
-      case 'nested':
-        // The view of the inner value over the inner bytes (the automatic
-        // profile, one node level below, a root of its own: no position
-        // cap reaches into it); opaque: the bytes.
-        if (codec.isOpaque(node)) {
-          if (end > start) codec.checkDepth(n + 1, bytesError);
-          return bytes.subarray(start, end);
-        }
-        return viewAt(codec.auto, node.textChild, bytes, start, end, n + 1);
-      case 'option': {
-        const size = end - start;
-        if (codec.canBeEmpty(node.child)) {
-          if (size === 0) bytesError('pssz IR: optional selector missing');
-          if (bytes[start] === 0) {
-            if (size !== 1) bytesError('pssz IR: trailing None bytes');
-            return null;
-          }
-          if (bytes[start] !== 1) bytesError('pssz IR: invalid optional selector');
-          ++start;
-        } else if (size === 0) return null;
-        return wrapSome(node, viewAt(codec, node.textChild, bytes, start, end, n + 1, cap, count));
-      }
-      case 'hex':
-        codec.boundBytes(node.child, end - start, bytesError);
-        if (end > start) codec.checkDepth(n + 1, bytesError);
+  try {
+    return readAt(codec, ref, bytes, start, end, n, cap, count, index, index ? pos : 0);
+  } catch (e) {
+    if (e instanceof PsszError) throw e;
+    throw new PsszError('internal', e instanceof Error ? e.message : String(e));
+  }
+}
+
+function readAt(
+  codec: Codec, ref: Node, bytes: Uint8Array, start: number, end: number, n: number,
+  cap: bigint | null, count: bigint | null, index?: ViewIndex, pos = 0,
+): unknown {
+  if (!index) codec.checkDepth(n, bytesError);
+  // A custom type, a box: the view of the wire type.
+  const node = ref.kind === 'custom' ? codec.wireOf(ref).node : ref;
+  switch (node.kind) {
+    case 'int':
+      if (index && node.size === 8) return index.read64(bytes, start, node.signed);
+      break;
+    case 'record':
+      return new RecordView(codec, node, bytes, start, end, n, ref, cap, count, index, pos);
+    case 'tuple':
+      return new TupleView(codec, node, bytes, start, end, n, ref, cap, count, index, pos);
+    case 'list':
+    case 'array':
+      return new ListView(codec, node, bytes, start, end, n, ref, cap, count, index, pos);
+    case 'variant':
+      return new VariantView(codec, node, bytes, start, end, n, ref, cap, count, index, pos);
+    case 'nested':
+      // The view of the inner value over the inner bytes (the automatic
+      // profile, one node level below, a root of its own: no position
+      // cap reaches into it); opaque: the bytes.
+      if (codec.isOpaque(node)) {
+        if (!index && end > start) codec.checkDepth(n + 1, bytesError);
         return bytes.subarray(start, end);
-      case 'string':
-        if (node.raw) {
-          codec.boundBytes(node.child, end - start, bytesError);
-          return bytes.subarray(start, end);
+      }
+      return viewAt(codec.auto, node.textChild, bytes, start, end, n + 1, null, null, index, pos);
+    case 'option': {
+      if (index) {
+        const at = index.slots[pos];
+        return at < 0 ? null : wrapSome(node, viewAt(codec, node.textChild, bytes, at, end, n + 1, cap, count, index, pos + 1));
+      }
+      const size = end - start;
+      if (codec.canBeEmpty(node.child)) {
+        if (size === 0) bytesError('pssz IR: optional selector missing');
+        if (bytes[start] === 0) {
+          if (size !== 1) bytesError('pssz IR: trailing None bytes');
+          return null;
         }
-        break;
-      default:
-        break;
+        if (bytes[start] !== 1) bytesError('pssz IR: invalid optional selector');
+        ++start;
+      } else if (size === 0) return null;
+      return wrapSome(node, viewAt(codec, node.textChild, bytes, start, end, n + 1, cap, count));
     }
-    // Scalars, text and bit types: the value itself (no handler runs).
-    return codec.quietly(() => codec.decodeAt(node, bytes, start, end, n, { allowUnknown: true, hasUnknown: false }));
-  });
+    case 'hex':
+      if (!index) codec.boundBytes(node.child, end - start, bytesError);
+      if (!index && end > start) codec.checkDepth(n + 1, bytesError);
+      return bytes.subarray(start, end);
+    case 'string':
+      if (node.raw) {
+        if (!index) codec.boundBytes(node.child, end - start, bytesError);
+        return bytes.subarray(start, end);
+      }
+      break;
+    default:
+      break;
+  }
+  // Scalars, text and bit types: the value itself (no handler runs).
+  return scalar(codec, node, bytes, start, end, n);
+}
+
+function scalar(codec: Codec, node: Node, bytes: Uint8Array, start: number, end: number, n: number) {
+  return codec.quietly(() => codec.decodeAt(node, bytes, start, end, n, { allowUnknown: true, hasUnknown: false }));
 }

@@ -704,6 +704,12 @@ export class Node {
   get childBoxed(): boolean {
     return (this.wireChild ??= strip(this.textChild)).boxed;
   }
+  /** Whether a fixed element needs a position in a validated view index. */
+  get indexedChild(): boolean {
+    const kind = this.child.kind;
+    return kind === 'record' || kind === 'tuple' || kind === 'list' || kind === 'array' ||
+      kind === 'variant' || kind === 'nested' || kind === 'option';
+  }
   /** string: raw bytes (Custom "string"), not validated as UTF-8 ("utf8"). */
   raw = false;
   /**
@@ -870,8 +876,39 @@ export function checkAttributes(values: IrAttribute[], site: Site, caps: boolean
   }
 }
 
+/**
+ * A validated view owns one flat offset table. Its entries are relative to
+ * the input Uint8Array, including when the input is a subarray.
+ *
+ * Record: unknown flag, then [begin, end, child index] per declared field.
+ * List: count and stride. Variable elements have [begin, child index] and
+ * a final end. Fixed composite elements have just a child index. Fixed
+ * scalars need no entries. An option records the payload start or -1.
+ * A variant records its selector. Transparent wrappers add no entries.
+ */
+export class ViewIndex {
+  readonly slots: number[];
+  used = 0;
+  private words?: DataView;
+
+  constructor(capacity: number) {
+    this.slots = new Array<number>(capacity);
+  }
+
+  read64(bytes: Uint8Array, at: number, signed: boolean): bigint {
+    const view = this.words ??= new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return signed ? view.getBigInt64(at, true) : view.getBigUint64(at, true);
+  }
+
+  append(value: number): void {
+    this.slots[this.used++] = value;
+  }
+}
+
 /** Per-call decode state. */
 export interface DecodeContext {
+  /** Present only for validatedView. Shared by nested codecs. */
+  index?: ViewIndex;
   allowUnknown: boolean;
   hasUnknown: boolean;
   /** Byte fields may share the input for the lifetime of this read. */
@@ -884,21 +921,6 @@ export interface DecodeContext {
   jsonText?: boolean;
   /** What the read may still do; absent: the defaults, for this read alone. */
   limits?: PsszReadLimits;
-}
-
-// Keep one traversal for validation and decoding. Constraints on a complete
-// value need that subtree. A user callback must never gain a writable view
-// into the input, even when its caller opted into borrowing.
-function withValue<T>(ctx: DecodeContext, owned: boolean, read: () => T): T {
-  const { discard, borrowBytes } = ctx;
-  ctx.discard = false;
-  if (owned) ctx.borrowBytes = false;
-  try {
-    return read();
-  } finally {
-    ctx.discard = discard;
-    ctx.borrowBytes = borrowBytes;
-  }
 }
 
 function checked64(value: unknown, signed: boolean): bigint {
@@ -2264,7 +2286,7 @@ export class Codec {
     node: Node, bytes: Uint8Array, start: number, end: number, n: number, ctx: DecodeContext,
     cap: bigint | null, count: bigint | null,
   ): unknown {
-    const items = this.decodeSequence(node, bytes, start, end, n, ctx, cap, count);
+    const items = this.decodeSequence(node, bytes, start, end, n, ctx, cap, count)!;
     // The order is that of the bytes read. A decoded Nested value stands
     // for its canonical encoding, which is not what a compatible read saw
     // when the inner bytes carry unknown fields: keys holding a Nested node
@@ -2273,7 +2295,7 @@ export class Codec {
     if (this.keyHasNested(node) && !this.opaqueNested && this.state.opaque === 0) {
       keys = this.rawly(() => {
         const raw: DecodeContext = { allowUnknown: ctx.allowUnknown, hasUnknown: false, limits: (ctx.limits ??= defaultReadLimits()) };
-        return this.assocKeys(node, this.decodeSequence(node, bytes, start, end, n, raw, cap, count));
+        return this.assocKeys(node, this.decodeSequence(node, bytes, start, end, n, raw, cap, count)!);
       });
     } else keys = this.assocKeys(node, items);
     for (let i = 1; i < keys.length; ++i)
@@ -2638,24 +2660,23 @@ export class Codec {
 
   // ── Decode ────────────────────────────────────────────────────────────────
 
+  // Offsets and small integers occupy 1, 2 or 4 little-endian bytes.
   readOffset(bytes: Uint8Array, at: number, w: number): number {
-    let out = 0;
-    for (let i = 0; i < w; ++i) out += bytes[at + i] * 2 ** (8 * i);
-    return out;
+    if (w === 1) return bytes[at];
+    const lo = bytes[at] | bytes[at + 1] << 8;
+    if (w === 2) return lo;
+    return (lo | bytes[at + 2] << 16 | bytes[at + 3] << 24) >>> 0;
   }
 
   /**
-   * A port of `pssz_record_spans`. Returns, per field, `[begin, end)` and
-   * whether the writer stored it; `unknown` when the writer appended slots
-   * this reader does not know.
+   * A port of `pssz_record_spans`. Append one frame to the offset table.
+   * An absent optional has begin -1. The return value flags unknown slots.
    */
   recordSpans(
     bytes: Uint8Array, begin: number, end: number, w: number, stable: boolean, fields: FieldLayout[],
-  ): { begins: number[]; ends: number[]; present: boolean[]; unknown: boolean } {
+    slots: number[], base = 1,
+  ): boolean {
     const count = fields.length;
-    const begins = new Array<number>(count).fill(0);
-    const ends = new Array<number>(count).fill(0);
-    const present = new Array<boolean>(count).fill(false);
     let knownSize = 0;
     for (const field of fields) knownSize += field.fixedSize;
     let fixedStart = begin;
@@ -2669,86 +2690,112 @@ export class Codec {
     if (fixedSize > knownSize && (fixedSize - knownSize) % w !== 0)
       bytesError('pssz: partial unknown optional slot');
     const unknown = fixedSize > knownSize;
+    slots[base - 1] = unknown ? 1 : 0;
 
     const payloadSize = end - fixedStart;
-    let previousField = count;
+    let previousEnd = -1;
     let previousOffset = fixedSize;
-    let seenVariable = false;
-    const acceptOffset = (offset: number, index: number) => {
-      if (offset > payloadSize || offset < previousOffset || (!seenVariable && offset !== fixedSize))
-        bytesError('pssz: invalid record payload offset');
-      if (previousField !== count) ends[previousField] = fixedStart + offset;
-      if (index !== count) begins[index] = fixedStart + offset;
-      previousField = index;
-      previousOffset = offset;
-      seenVariable = true;
-    };
-
     let cursor = 0;
     let missing = false;
-    for (let i = 0; i < count; ++i) {
-      const field = fields[i];
-      if (missing || field.fixedSize > fixedSize - cursor) {
-        if (cursor !== fixedSize) bytesError('pssz: header cuts a known field');
-        if (!field.optional || stable) bytesError('pssz: required record field missing');
-        missing = true;
-        continue;
+    // Appended, unknown optionals still participate in offset validation.
+    const total = unknown ? count + (fixedSize - knownSize) / w : count;
+    for (let i = 0; i < total; ++i) {
+      const pos = base + 3 * i;
+      if (i < count) {
+        const field = fields[i];
+        if (missing || field.fixedSize > fixedSize - cursor) {
+          if (cursor !== fixedSize) bytesError('pssz: header cuts a known field');
+          if (!field.optional || stable) bytesError('pssz: required record field missing');
+          missing = true;
+          slots[pos] = -1;
+          continue;
+        }
+        if (!field.variable) {
+          slots[pos] = fixedStart + cursor;
+          cursor += field.fixedSize;
+          slots[pos + 1] = fixedStart + cursor;
+          continue;
+        }
       }
-      present[i] = true;
-      if (field.variable) acceptOffset(this.readOffset(bytes, fixedStart + cursor, w), i);
-      else {
-        begins[i] = fixedStart + cursor;
-        ends[i] = begins[i] + field.fixedSize;
-      }
-      cursor += field.fixedSize;
+      const offset = this.readOffset(bytes, fixedStart + cursor, w);
+      if (offset > payloadSize || offset < previousOffset || (previousEnd === -1 && offset !== fixedSize))
+        bytesError('pssz: invalid record payload offset');
+      if (previousEnd >= 0) slots[previousEnd] = fixedStart + offset;
+      if (i < count) slots[pos] = fixedStart + offset;
+      // -1 = no variable fields yet. -2 = an unknown variable field.
+      previousEnd = i < count ? pos + 1 : -2;
+      previousOffset = offset;
+      cursor += w;
     }
-    if (unknown)
-      for (let offset = knownSize; offset < fixedSize; offset += w)
-        acceptOffset(this.readOffset(bytes, fixedStart + offset, w), count);
-    if (previousField !== count) ends[previousField] = end;
-    if (!seenVariable && payloadSize !== fixedSize) bytesError('pssz: fixed record has trailing payload');
-    return { begins, ends, present, unknown };
+    if (previousEnd >= 0) slots[previousEnd] = end;
+    if (previousEnd === -1 && payloadSize !== fixedSize) bytesError('pssz: fixed record has trailing payload');
+    return unknown;
+  }
+
+  // Only checks which require the actual value materialize a subtree.
+  // A custom checker must never gain a writable view into the input.
+  private materialize(
+    node: Node, bytes: Uint8Array, start: number, end: number, n: number, ctx: DecodeContext,
+    cap: bigint | null, count: bigint | null, mode: 'value' | 'owned' | 'assoc',
+  ): unknown {
+    const { discard, borrowBytes } = ctx;
+    ctx.discard = false;
+    if (mode === 'owned') ctx.borrowBytes = false;
+    try {
+      if (mode === 'assoc') return this.decodeAssoc(node, bytes, start, end, n, ctx, cap, count);
+      return this.decodeAt(node, bytes, start, end, n, ctx, cap, count);
+    } finally {
+      ctx.discard = discard;
+      ctx.borrowBytes = borrowBytes;
+    }
   }
 
   private decodeMembers(
     node: Node, bytes: Uint8Array, start: number, end: number, stable: boolean, n: number,
     ctx: DecodeContext, cap: bigint | null,
-  ): unknown[] {
+  ): unknown[] | undefined {
     const w = this.widthOf(node, cap);
     // A record's members lie beneath its cap, or beneath none.
     const beneath = this.capBeneath(node, cap);
     const fields = this.fieldLayouts(node, w);
-    const { begins, ends, present, unknown } = this.recordSpans(bytes, start, end, w, stable, fields);
+    const size = 1 + 3 * fields.length;
+    const slots = ctx.index?.slots ?? new Array<number>(size);
+    const base = (ctx.index?.used ?? 0) + 1;
+    if (ctx.index) ctx.index.used += size;
+    const unknown = this.recordSpans(bytes, start, end, w, stable, fields, slots, base);
     if (unknown && !ctx.allowUnknown) bytesError('pssz IR: unknown fields in exact decode');
     if (unknown) ctx.hasUnknown = true;
-    const values: unknown[] = [];
+    const values: unknown[] | undefined = ctx.discard ? undefined : [];
     for (let i = 0; i < fields.length; ++i) {
       const member = node.members[i];
+      const pos = base + 3 * i;
+      const begin = slots[pos], stop = slots[pos + 1];
       // A field the writer did not store is an absent optional.
       let value: unknown = null;
-      if (present[i]) {
+      if (begin >= 0) {
+        if (ctx.index) slots[pos + 2] = ctx.index.used;
         const count = boundCount(member.bound);
         value = ctx.discard && (member.bound || member.order)
-          ? withValue(ctx, false, () => this.decodeAt(member.text, bytes, begins[i], ends[i], n + 1, ctx, beneath, count))
-          : this.decodeAt(member.text, bytes, begins[i], ends[i], n + 1, ctx, beneath, count);
+          ? this.materialize(member.text, bytes, begin, stop, n + 1, ctx, beneath, count, 'value')
+          : this.decodeAt(member.text, bytes, begin, stop, n + 1, ctx, beneath, count);
       }
       // Pruning is mandatory: the last slot a writer emits is never an
       // absent optional. A frame with unknown appended slots is not judged.
       if (
-        !stable && !unknown && present[i] && fields[i].optional &&
-        !(i + 1 < fields.length && present[i + 1]) && value === null
+        !stable && !unknown && begin >= 0 && fields[i].optional &&
+        !(i + 1 < fields.length && slots[pos + 3] >= 0) && value === null
       )
         bytesError('pssz IR: trailing absent optional field was not pruned');
       if (member.bound && !memberBoundAdmits(member.bound, member.node, value))
         bytesError('pssz IR: member length bound violated');
       // A nested member's bound counts its encoded bytes.
       if (
-        member.bound && present[i] && nestedMember(member.node) &&
-        !this.nestedBoundAdmits(member.bound, member.node, bytes, begins[i], ends[i])
+        member.bound && begin >= 0 && nestedMember(member.node) &&
+        !this.nestedBoundAdmits(member.bound, member.node, bytes, begin, stop)
       )
         bytesError('pssz IR: member length bound violated');
       if (member.order) this.checkOrder(member, value, bytesError);
-      if (!ctx.discard) values.push(value);
+      values?.push(value);
     }
     return values;
   }
@@ -2756,7 +2803,7 @@ export class Codec {
   private decodeSequence(
     node: Node, bytes: Uint8Array, start: number, end: number, n: number, ctx: DecodeContext,
     cap: bigint | null, count_: bigint | null,
-  ): unknown[] {
+  ): unknown[] | undefined {
     const element = node.child;
     const w = this.widthOf(node, cap, count_);
     const info = this.layout(element);
@@ -2777,7 +2824,8 @@ export class Codec {
     }
     if (node.bounded && (node.exact ? count !== node.countNum : count > node.countNum))
       bytesError('pssz IR: sequence bound exceeded');
-    const out: unknown[] = [];
+    const out: unknown[] | undefined = ctx.discard ? undefined : [];
+    const index = ctx.index;
     if (info.fixed) {
       // The count is checked against the input before anything is built.
       if (count * info.size !== size) bytesError('pssz IR: fixed sequence span mismatch');
@@ -2787,11 +2835,23 @@ export class Codec {
         if (!(count <= limits.zeroSizeElements)) throw new PsszError('limit', READ_LIMIT_MESSAGE);
         limits.zeroSizeElements -= count;
       }
+      const composite = index && node.indexedChild;
+      const table = index?.used ?? 0;
+      if (index) {
+        index.append(count);
+        index.append(info.size);
+        if (composite) {
+          // All zero-width elements have the same frame, even for a huge
+          // declared array. Their validation still consumes the read budget.
+          const entries = info.size ? count : Math.min(count, 1);
+          index.used += entries;
+        }
+      }
       // The span and element count are checked. Every 64-bit pattern
       // is valid. A wrapped type still takes the full handler path.
       if (node.textChild.kind === 'int' && node.textChild.bits === 64 && count) {
         this.checkDepth(n + 1, bytesError);
-        if (ctx.discard) return out;
+        if (!out) return;
         const view = new DataView(bytes.buffer, bytes.byteOffset + start, size);
         for (let i = 0; i < count; ++i)
           out.push(node.textChild.signed ? view.getBigInt64(i * 8, true) : view.getBigUint64(i * 8, true));
@@ -2799,21 +2859,35 @@ export class Codec {
       }
       for (let i = 0; i < count; ++i) {
         const at = start + i * info.size;
+        if (index && composite) {
+          if (info.size || !i) index.slots[table + 2 + i] = index.used;
+          else index.used = index.slots[table + 2];
+        }
         const value = this.decodeAt(node.textChild, bytes, at, at + info.size, n + 1, ctx, cap);
-        if (!ctx.discard) out.push(value);
+        out?.push(value);
       }
     } else {
       if (count > Math.floor(size / w) || (!count && size)) bytesError('pssz IR: list table span mismatch');
       const table = count * w;
-      let previous = table;
+      const base = (index?.used ?? 0) + 2;
+      if (index) {
+        index.append(count);
+        index.append(-1);
+        index.used += 2 * count;
+        index.append(end);
+      }
+      let begin = count && node.exact ? this.readOffset(bytes, start, w) : table;
+      if (begin !== table) bytesError('pssz IR: invalid list offsets');
       for (let i = 0; i < count; ++i) {
-        const begin = this.readOffset(bytes, start + i * w, w);
         const stop = i + 1 < count ? this.readOffset(bytes, start + (i + 1) * w, w) : size;
-        if ((!i && begin !== table) || begin < previous || begin > stop || stop > size)
-          bytesError('pssz IR: invalid list offsets');
+        if (begin > stop || stop > size) bytesError('pssz IR: invalid list offsets');
+        if (index) {
+          index.slots[base + 2 * i] = start + begin;
+          index.slots[base + 2 * i + 1] = index.used;
+        }
         const value = this.decodeAt(node.textChild, bytes, start + begin, start + stop, n + 1, ctx, cap);
-        if (!ctx.discard) out.push(value);
-        previous = begin;
+        out?.push(value);
+        begin = stop;
       }
     }
     return out;
@@ -2898,17 +2972,23 @@ export class Codec {
           if (size === 0) bytesError('pssz IR: optional selector missing');
           if (bytes[start] === 0) {
             if (size !== 1) bytesError('pssz IR: trailing None bytes');
+            ctx.index?.append(-1);
             return null;
           }
           if (bytes[start] !== 1) bytesError('pssz IR: invalid optional selector');
           ++start;
-        } else if (size === 0) return null;
-        return wrapSome(node, this.decodeAt(node.textChild, bytes, start, end, n + 1, ctx, cap, count));
+        } else if (size === 0) {
+          ctx.index?.append(-1);
+          return null;
+        }
+        ctx.index?.append(start);
+        const inner = this.decodeAt(node.textChild, bytes, start, end, n + 1, ctx, cap, count);
+        return ctx.discard && node.child.kind === 'option' ? undefined : wrapSome(node, inner);
       }
       case 'record': {
         if (this.overCap(node, size)) bytesError('pssz IR: encoded size exceeds maxDynamicData cap');
         const values = this.decodeMembers(node, bytes, start, end, node.stable, n, ctx, cap);
-        if (ctx.discard) return;
+        if (!values) return;
         // A positional argument list is the array of its arguments.
         if (node.tuple === 'positional') return values;
         const out: Record<string, unknown> = {};
@@ -2919,18 +2999,17 @@ export class Codec {
         return this.decodeMembers(node, bytes, start, end, false, n, ctx, cap);
       case 'list':
       case 'array':
-        if (node.assoc) return withValue(ctx, false, () => this.decodeAssoc(node, bytes, start, end, n, ctx, cap, count));
+        if (node.assoc) return this.materialize(node, bytes, start, end, n, ctx, cap, count, 'assoc');
         return this.decodeSequence(node, bytes, start, end, n, ctx, cap, count);
       case 'variant': {
         if (size === 0) bytesError('pssz IR: variant selector missing');
         const selector = bytes[start];
         if (selector >= node.members.length) bytesError('pssz IR: variant selector out of range');
         const member = node.members[selector];
-        const value: VariantValue = {
-          type: member.name,
-          value: this.decodeAt(member.text, bytes, start + 1, end, n + 1, ctx, cap),
-        };
-        return value;
+        ctx.index?.append(selector);
+        const value = this.decodeAt(member.text, bytes, start + 1, end, n + 1, ctx, cap);
+        if (!ctx.discard) return { type: member.name, value };
+        return;
       }
       case 'nested':
         if (this.isOpaque(node)) {
@@ -2943,7 +3022,7 @@ export class Codec {
       case 'custom': {
         // The values inside were checked as they were read; then this one.
         const value = node.handler?.check && (ctx.borrowBytes || ctx.discard)
-          ? withValue(ctx, true, () => this.decodeAt(node.inner!, bytes, start, end, n, ctx, cap, count))
+          ? this.materialize(node.inner!, bytes, start, end, n, ctx, cap, count, 'owned')
           : this.decodeAt(node.inner!, bytes, start, end, n, ctx, cap, count);
         this.checkCustom(node, value, (message, invariant) => {
           throw new PsszError('bytes', message, undefined, invariant);

@@ -33,7 +33,7 @@
 //   const to   = keyPrefixUpperBound(from);         // ... lies in [from, to)
 
 import {
-  Codec, MemberInfo, Node, PsszError, boundCount, checkAttributes, checkIrVersion, findAttribute,
+  Codec, MemberInfo, Node, PsszError, ViewIndex, boundCount, checkAttributes, checkIrVersion, findAttribute,
   fastWrite, validating as inValidatingMode, memberBoundAdmits, nestedMember, normalizeMember, normalizeSchema, normalizeType, parseCap, parseLengthBound,
   parseMaxFields, reservedCustomId, settleMember,
   type DecodeContext, type IrAnyType, type IrAttribute, type IrFunc, type IrFunctionType, type IrInterface, type IrSchema,
@@ -116,6 +116,7 @@ export interface PsszDecodeOptions {
    */
   limits?: PsszReadLimits;
 }
+export type PsszValidatedViewOptions = Pick<PsszDecodeOptions, 'rejectUnknown' | 'limits'>;
 export interface PsszToJsonOptions extends PsszDecodeOptions {
   /**
    * Write an `untagged` variant even when a reader could not tell its
@@ -172,6 +173,9 @@ export class PsszType<T = unknown, V = unknown> {
   // The type on the wire: "box" and custom text wrappers looked through.
   private readonly node: Node;
   private readonly boxed: boolean;
+  // Use only a bounded allocation hint from the last successful read.
+  // Index contents are private to each call. The table can grow as needed.
+  #viewSlots = 0;
 
   // The count a root length bound gives the list it holds (its offset width).
   private readonly count: bigint | null;
@@ -316,8 +320,8 @@ export class PsszType<T = unknown, V = unknown> {
    * bytes as a subarray of `bytes`, a record / tuple / list / variant as a
    * view (`RecordView`, `TupleView`, `ListView`, `VariantView`) that reads
    * one field or element at a time. A view checks the frames and values it
-   * reads, not the rest: use `validate` first when the whole encoding must
-   * be known to be canonical.
+   * reads. Use `validatedView` to check the entire frame first and retain
+   * the offsets computed by the validator.
    */
   view(bytes: Uint8Array): V {
     return guarded(() => {
@@ -326,6 +330,24 @@ export class PsszType<T = unknown, V = unknown> {
         throw new PsszError('bytes', m);
       });
       return viewAt(this.codec, this.ref, input, 0, input.length, 0, null, this.count) as V;
+    });
+  }
+
+  /**
+   * Validate the complete frame and retain its offsets for in-place reads.
+   * The input and its backing storage must remain immutable for the lifetime
+   * of the view, its subviews and any byte fields returned by them.
+   */
+  validatedView(bytes: Uint8Array, options?: PsszValidatedViewOptions): V {
+    return validating(() => {
+      const input = asBytes(bytes);
+      const index = new ViewIndex(Math.min(this.#viewSlots, input.length));
+      this.read(input, {
+        index, allowUnknown: !options?.rejectUnknown, hasUnknown: false,
+        limits: options?.limits, borrowBytes: true, discard: !this.root?.bound && !this.root?.order,
+      });
+      this.#viewSlots = Math.min(index.used, 1024);
+      return viewAt(this.codec, this.ref, input, 0, input.length, 0, null, this.count, index) as V;
     });
   }
 
@@ -815,9 +837,10 @@ export class PsszMethod<A = unknown, R = unknown> {
    * returns nothing.
    */
   resultView<V = unknown>(bytes: Uint8Array): V {
+    if (this.result) return this.result.validatedView(bytes) as V;
     const checked = this.validateResult(bytes);
     if (!checked.ok) throw checked.error;
-    return (this.result ? this.result.view(bytes) : undefined) as V;
+    return undefined as V;
   }
 }
 

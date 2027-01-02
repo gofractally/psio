@@ -95,6 +95,11 @@ function checkView(type: PsszType, bytes: Uint8Array, valid: boolean, what: stri
   const padded = new Uint8Array(bytes.length + 16).fill(0xa5);
   padded.set(bytes, 8);
   const frame = padded.subarray(8, 8 + bytes.length);
+  let indexed: unknown;
+  const rejected = typed(() => {
+    indexed = type.validatedView(frame);
+  }, `${what}: validatedView`);
+  assert.equal(!rejected, valid, `${what}: validatedView disagrees with validate`);
   let root: unknown;
   const error = typed(() => {
     root = type.view(frame);
@@ -115,6 +120,7 @@ function checkView(type: PsszType, bytes: Uint8Array, valid: boolean, what: stri
   }
   if (valid) {
     assert.equal(show(walked), show(type.decode(bytes)), `${what}: view differs from decode`);
+    assert.equal(show(walk(indexed)), show(walked), `${what}: indexed and lazy views disagree`);
     ++stats.viewWalked;
   } else ++stats.viewLazyAccepted; // structurally readable, not canonical
 }
