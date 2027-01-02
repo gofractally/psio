@@ -698,7 +698,6 @@ fn system_time_conversions_are_exact_or_fail() {
 
 #[test]
 fn time_json_and_pssz() {
-    use psio::json::{self, IJson, Json};
     use psio::pssz::{from_pssz, to_pssz, decode, Pssz, PsszPack};
 
     let t = TimePoint::<Millis>::from_ticks(1795342530123);
@@ -742,7 +741,7 @@ fn time_json_and_pssz() {
 
 mod monotonic {
     use super::Minutes;
-    use psio::json::{self, IJson, Json};
+    use psio::json::{IJson, Json};
     use psio::key::{from_key, to_key, validate_key};
     use psio::pssz::schema_ir::{schema_for, AnyValue, ToPsszSchema};
     use psio::pssz::{try_to_pssz, 

@@ -801,7 +801,7 @@ fn check_rust_ir<T: Val<Json> + Val<IJson> + ToPsszSchema>(
     // Shadow the plain entry points: every call below goes through the
     // registry.
     mod dynamic {
-        pub use psio::pssz::dynamic::{auto_width, validate_pssz};
+        pub use psio::pssz::dynamic::validate_pssz;
         pub use psio::pssz::dynamic::{
             json_to_pssz_with as json_to_pssz, pssz_to_json_with as pssz_to_json,
         };

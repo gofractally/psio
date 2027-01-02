@@ -1,3 +1,7 @@
+// The structs below are only type arguments of `schema_for`: their fields
+// describe a schema and are never read.
+#![allow(dead_code)]
+
 use psio::pssz::{schema_ir::*, upgrade::validate_optional_upgrade};
 use psio::ToPsszSchema;
 

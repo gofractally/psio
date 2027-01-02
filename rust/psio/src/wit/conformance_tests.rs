@@ -145,7 +145,7 @@ mod tests {
         let buf = s.wit_pack();
         // Root record is 8 bytes, no trailing data
         assert_eq!(buf.len(), 8);
-        let ptr = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let _ptr = u32::from_le_bytes(buf[0..4].try_into().unwrap());
         let len = u32::from_le_bytes(buf[4..8].try_into().unwrap());
         assert_eq!(len, 0);
         // ptr can be anything for empty string; just verify roundtrip

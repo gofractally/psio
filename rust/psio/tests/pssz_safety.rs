@@ -1,6 +1,5 @@
 //! Safe public traits are wire contracts, not permission to reinterpret memory.
 use psio::pssz::*;
-use psio::pssz_view::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CheckedByte(u8);

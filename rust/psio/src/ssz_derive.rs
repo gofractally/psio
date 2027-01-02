@@ -333,6 +333,8 @@ macro_rules! ssz_struct {
         $crate::__paste::paste! {
             pub trait [<$Ty SszAccessors>]<'a> {
                 $(
+                    // One accessor per field: a caller need not use them all.
+                    #[allow(dead_code)]
                     fn $field(&self) -> $crate::ssz_view::SszView<'a, $FTy>;
                 )+
             }
@@ -391,7 +393,7 @@ macro_rules! ssz_struct {
 
 #[cfg(test)]
 mod tests {
-    use crate::ssz::{SszPack, SszUnpack, from_ssz, to_ssz};
+    use crate::ssz::{from_ssz, to_ssz};
 
     // Reflected struct with mixed fixed + variable fields — matches the
     // C++ `Named` test struct from the C++ benchmark fixtures.

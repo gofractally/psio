@@ -9,11 +9,11 @@
 //!   in the schema, and only the UTF-8 one is validated;
 //! * `pssz_evolves_from` tells an integer from a time value.
 
-use psio::json::{self, IJson, Json};
+use psio::json::{IJson, Json};
 use psio::key::{from_key, to_key, validate_key};
 use psio::pssz::dynamic::{self, CustomHandlers};
 use psio::pssz::schema_ir::{schema_for, AnyType, AnyValue, Custom, Int, List, Member, Schema};
-use psio::pssz::{try_to_pssz, pssz_evolves_from, try_encode, Pssz, RawString};
+use psio::pssz::{try_to_pssz, pssz_evolves_from, Pssz, RawString};
 use psio::time::{Duration, Micros, Millis, Seconds, TimePoint};
 
 #[derive(

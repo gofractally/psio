@@ -666,13 +666,18 @@ fn gen_wit_pack_enum(
             let accum = accumulate_tokens_enum(&cls, mod_path, &field_expr, field_ty);
             quote! { #name::#var_ident(field_0) => { #accum } }
         } else if var.is_named {
-            let field_names = &var.field_names;
             let accum_stmts: Vec<_> = var.field_names.iter().zip(var.field_types.iter()).map(|(fname, fty)| {
                 let cls = classify_type(fty);
                 let field_expr = quote!(#fname);
                 accumulate_tokens_enum(&cls, mod_path, &field_expr, fty)
             }).collect();
-            quote! { #name::#var_ident { #(#field_names),* } => { #(#accum_stmts)* } }
+            // A field with nothing to accumulate is matched as `name: _`. The
+            // name is the caller's own, so a binding left unused would be
+            // reported as an unused variable in the caller's code.
+            let field_pats: Vec<_> = var.field_names.iter().zip(accum_stmts.iter()).map(|(fname, accum)| {
+                if accum.is_empty() { quote!(#fname: _) } else { quote!(#fname) }
+            }).collect();
+            quote! { #name::#var_ident { #(#field_pats),* } => { #(#accum_stmts)* } }
         } else {
             let binding_names: Vec<_> = (0..var.field_types.len()).map(|i| {
                 syn::Ident::new(&format!("field_{}", i), proc_macro2::Span::call_site())

@@ -958,7 +958,6 @@ pub fn f16_bits_to_f64(bits: u16) -> f64 {
 mod tests {
     use super::*;
     use serde_json::Value as JValue;
-    use crate::pjson::{from_pjson, to_pjson};
 
     #[test]
     fn round_trip_simple_object() {

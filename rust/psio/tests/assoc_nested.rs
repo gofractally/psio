@@ -3,7 +3,7 @@
 //! builds for them, the bounded forms, the unordered containers, `ByKey`,
 //! and the agreement of the typed codecs with the schema-driven ones.
 
-use psio::json::{self, IJson, Json};
+use psio::json::{IJson, Json};
 use psio::key::{from_key, key_bytes, to_key, try_to_key, ByKey};
 use psio::pssz::schema_ir::{schema_for, AnyValue};
 use psio::pssz::{from_pssz, try_to_pssz, 

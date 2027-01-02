@@ -33,7 +33,7 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if measuring() {
             // (Saturating: a block made before the window may be freed in it.)
-            let _ = LIVE.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(layout.size())));
+            let _ = LIVE.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(layout.size())));
         }
         System.dealloc(ptr, layout)
     }
@@ -44,7 +44,7 @@ unsafe impl GlobalAlloc for Counting {
             let live = LIVE.fetch_add(new_size, Relaxed) + new_size;
             PEAK.fetch_max(live, Relaxed);
             COUNT.fetch_add(1, Relaxed);
-            let _ = LIVE.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(layout.size())));
+            let _ = LIVE.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(layout.size())));
         }
         System.realloc(ptr, layout, new_size)
     }
