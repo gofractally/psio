@@ -160,16 +160,9 @@ pub const fn framed_array<const FRAMED: usize>(bytes: &[u8]) -> [u8; FRAMED] {
         "the array is not the size of the frame"
     );
     let mut out = [0u8; FRAMED];
-    let mut at = 0;
-    while at < head.len() {
-        out[at] = head[at];
-        at += 1;
-    }
-    let mut byte = 0;
-    while byte < bytes.len() {
-        out[at + byte] = bytes[byte];
-        byte += 1;
-    }
+    let (before, after) = out.split_at_mut(FRAME_HEAD_SIZE);
+    before.copy_from_slice(&head);
+    after.copy_from_slice(bytes);
     out
 }
 

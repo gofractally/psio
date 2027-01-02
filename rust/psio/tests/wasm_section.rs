@@ -11,8 +11,13 @@ use psio::wasm_section::{
 
 const PINNED: &[u8] = include_bytes!("../../../conformance/wasm-section-frame.bin");
 
+const VECTORS: &[u8] = include_bytes!("../../../conformance/pssz-vectors.json");
+const FOUR_MEBIBYTES: &[u8] = &[0xa5; 4 << 20];
+
 psio::wasm_section!("psio.test", b"bytes of a test");
 psio::wasm_section!("psio.test.file", PINNED,);
+psio::wasm_section!("psio.test.file.large", VECTORS);
+psio::wasm_section!("psio.test.four-mebibytes", FOUR_MEBIBYTES);
 
 fn magic() -> Vec<u8> {
     PINNED[..16].to_vec()
@@ -50,6 +55,17 @@ fn a_frame_is_the_magic_the_size_the_bytes() {
     const NOTHING: [u8; FRAME_HEAD_SIZE] = framed_array(&[]);
     assert_eq!(NOTHING.to_vec(), frame(&[]));
     assert_eq!(framed(&[]), frame(&[]));
+}
+
+#[test]
+fn a_frame_of_mebibytes_is_made_at_compile_time() {
+    static OF_A_FILE: [u8; FRAME_HEAD_SIZE + VECTORS.len()] = framed_array(VECTORS);
+    static OF_FOUR: [u8; FRAME_HEAD_SIZE + FOUR_MEBIBYTES.len()] = framed_array(FOUR_MEBIBYTES);
+    assert!(VECTORS.len() > 1 << 20);
+    assert!(OF_A_FILE[..] == frame(VECTORS)[..]);
+    assert!(OF_FOUR[..] == frame(FOUR_MEBIBYTES)[..]);
+    assert!(unframed(&OF_A_FILE) == Ok(VECTORS));
+    assert_eq!(unframed(&OF_FOUR).map(<[u8]>::len), Ok(4 << 20));
 }
 
 #[test]
