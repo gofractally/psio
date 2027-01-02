@@ -33,7 +33,7 @@
 //   const to   = keyPrefixUpperBound(from);         // ... lies in [from, to)
 
 import {
-  Codec, IR_VERSION, MemberInfo, Node, PsszError, boundCount, checkAttributes, checkIrVersion, findAttribute,
+  Codec, MemberInfo, Node, PsszError, boundCount, checkAttributes, checkIrVersion, findAttribute,
   fastWrite, validating as inValidatingMode, memberBoundAdmits, nestedMember, normalizeMember, normalizeSchema, normalizeType, parseCap, parseLengthBound,
   parseMaxFields, reservedCustomId, settleMember,
   type DecodeContext, type IrAnyType, type IrAttribute, type IrFunc, type IrFunctionType, type IrInterface, type IrSchema,
