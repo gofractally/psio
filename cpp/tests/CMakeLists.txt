@@ -956,6 +956,10 @@ endif()
 # one frame a custom section holds, the reader that takes a section only
 # if it is exactly that frame, and the assembler text that places it.
 psio_add_test(psio_wasm_section_tests wasm_section_tests.cpp)
+# The frame both languages are held by (rust/psio/tests/wasm_section.rs
+# reads the same file).
+target_compile_definitions(psio_wasm_section_tests PRIVATE
+   PSIO_WASM_SECTION_FRAME="${CMAKE_SOURCE_DIR}/conformance/wasm-section-frame.bin")
 # A section name that cannot be used is a compile error that names the
 # reason: not a name at all, or a name the toolchain owns.
 set(PSIO_WS_FAIL_COMMAND

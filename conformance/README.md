@@ -286,3 +286,20 @@ of five variants — reflected records, scalars, generic types, one type held
 twice, stated labels — the Schema IR that names each alternative by its
 label, and one value per alternative with its bytes and its text keyed by
 the label.
+
+## The frame of a wasm custom section
+
+`wasm-section-frame.bin` is one frame as `psio::wasm_section` writes and
+reads it (`cpp/include/psio/wasm_section.hpp`,
+`rust/psio/src/wasm_section.rs`): the 16 bytes of the magic, the size
+`03 00 00 00` (a `u32`, little-endian) and the three bytes `01 00 02` the
+frame holds, 23 bytes in all.
+
+Both languages' tests read this one file, and neither writes the magic a
+second time: `cpp/tests/wasm_section_tests.cpp` (ctest
+`psio_wasm_section_tests`, given the path as `PSIO_WASM_SECTION_FRAME`) and
+`rust/psio/tests/wasm_section.rs`. Each holds its own language to the file:
+the magic constant is the file's first 16 bytes, the frame its writer makes
+of `01 00 02` is the file, and the sections its reader is given are built
+from the file's magic. A change to the magic or to the layout in one
+language fails that language's tests.

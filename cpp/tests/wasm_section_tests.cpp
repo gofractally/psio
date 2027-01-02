@@ -1,9 +1,12 @@
 // Tests for psio/wasm_section.hpp — bytes a wasm module carries outside its
 // memory, as one frame in a custom section.
 //
-// The frame's bytes are written out in full here, and the sections the
-// reader is given are built from that, not with the header's framed(): a
-// change to the magic or the layout in the header fails these tests.
+// The frame's bytes are written out in full in
+// conformance/wasm-section-frame.bin (the frame of the three bytes
+// 01 00 02), which the Rust tests read too
+// (rust/psio/tests/wasm_section.rs). The sections the reader is given are
+// built from that file, not with the header's framed(): a change to the
+// magic or the layout in the header fails these tests.
 //
 // PSIO_WASM_SECTION itself is compiled by wasm_section_fail.cpp, in the
 // places it may stand and the places it may not, for the host. No test
@@ -17,7 +20,10 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <fstream>
+#include <iterator>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,8 +40,21 @@ namespace
       return a;
    }
 
-   const bytes magic = {0x7f, 'p', 's', 'i', 'o', '.', 's', 'e',
-                        'c',  't', 'i', 'o', 'n', 0xc3, 0x28, 0x01};
+   // The frame both languages are held by: 16 bytes of magic, the size 3
+   // as four bytes, the bytes 01 00 02.
+   bytes pinned_frame()
+   {
+      std::ifstream file(PSIO_WASM_SECTION_FRAME, std::ios::binary);
+      if (!file)
+         throw std::runtime_error("cannot read " PSIO_WASM_SECTION_FRAME);
+      const bytes read{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+      if (read.size() != 23)
+         throw std::runtime_error(PSIO_WASM_SECTION_FRAME " is not the 23 bytes of the frame");
+      return read;
+   }
+
+   const bytes pinned = pinned_frame();
+   const bytes magic(pinned.begin(), pinned.begin() + 16);
 
    bytes u32le(std::uint32_t v)
    {
@@ -66,14 +85,13 @@ TEST_CASE("wasm section: a frame is the magic, the size, the bytes", "[wasm_sect
    static constexpr std::array<char, 3> contents{'\x01', '\x00', '\x02'};
    static constexpr auto                made = psio::wasm_section::framed(contents);
 
-   const bytes expected = {
-       0x7f, 'p',  's',  'i',  'o',  '.',  's',  'e',  'c',  't',  'i',  'o',  'n',  0xc3, 0x28, 0x01,
-       0x03, 0x00, 0x00, 0x00,  // the size of what follows
-       0x01, 0x00, 0x02};
+   const bytes& expected = pinned;
    CHECK(bytes(made.begin(), made.end()) == expected);
+   CHECK(bytes(psio::wasm_section::frame_magic.begin(), psio::wasm_section::frame_magic.end()) ==
+         magic);
    STATIC_REQUIRE(made.size() == 20 + 3);
    // Not a check of the header: the helper of this file, which the cases
-   // below build their sections with, is the bytes written out above.
+   // below build their sections with, gives the bytes of the shared file.
    REQUIRE(expected == frame({0x01, 0x00, 0x02}));
 
    static constexpr auto nothing = psio::wasm_section::framed(std::array<char, 0>{});
